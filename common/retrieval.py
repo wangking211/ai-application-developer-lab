@@ -3,7 +3,8 @@ import re
 from collections import Counter
 
 def terms(text: str) -> list[str]:
-    return re.findall(r"[A-Za-z0-9_]+|[\\u4e00-\\u9fff]", text.lower())
+    # Chinese is tokenized character-by-character for a dependency-free teaching baseline.
+    return re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]", text.lower())
 
 def search(query: str, documents: list[dict], top_k: int = 3) -> list[dict]:
     if top_k < 1:
