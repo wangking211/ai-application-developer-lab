@@ -51,10 +51,20 @@ class SQLiteStateStore:
                 ON state_records(tenant_id, namespace, updated_at)
             """)
 
+    @contextmanager
     def _connect(self):
-        db = sqlite3.connect(self.database_path, timeout=10, isolation_level="IMMEDIATE")
+        db = sqlite3.connect(self.database_path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
-        return db
+        try:
+            yield db
+            if db.in_transaction:
+                db.commit()
+        except Exception:
+            if db.in_transaction:
+                db.rollback()
+            raise
+        finally:
+            db.close()
 
     @staticmethod
     def _validate(value: str, name: str) -> str:
@@ -75,6 +85,7 @@ class SQLiteStateStore:
         if idempotency_key is not None:
             idempotency_key = self._validate(idempotency_key, "idempotency_key")
         with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if idempotency_key:
                 row = db.execute(
                     "SELECT record_id FROM idempotency_records WHERE tenant_id=? AND namespace=? AND idempotency_key=?",
