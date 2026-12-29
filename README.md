@@ -269,3 +269,17 @@ PostgreSQL 后端新增：
 生产环境必须由宿主应用实现 tenant-scoped RBAC、审批策略和不可篡改审计；不能将测试依赖或静态身份用于生产。当前 heartbeat 在 worker 轮询循环内刷新，长时间阻塞 handler 的独立心跳续期仍是后续改进项。
 
 详见 `docs/LAB-005H-06_Worker心跳与DeadLetter运维.md`。
+
+
+## LAB-005H-07 独立心跳、租约续期与 Prometheus
+
+- Runtime 将 dispatcher 与 heartbeat 拆分为独立 asyncio task。
+- Heartbeat 周期性写入 Worker 状态，并通过 PostgreSQL 更新该 Worker 正在处理事件的 lease_until，避免正常长任务因固定租约过期被重复领取。
+- PostgreSQL 提供 Prometheus text exposition：Worker 状态与租户队列状态。
+- 仅在注入 admin_authorizer 后挂载 `GET /admin/github-delivery/metrics/prometheus`。
+- 可注入 alert_handler；内置 Dead Letter 与队列积压阈值告警，并有冷却时间。
+- 提供批量受限的 processed 事件保留清理接口；默认不自动调度，需由经批准的 scheduler 调用。
+
+默认 heartbeat 10 秒、lease 60 秒；租约必须大于心跳间隔两倍。租约续期不等于 exactly-once，业务 handler 仍需实现幂等和下游 fencing/reconciliation。
+
+详见 `docs/LAB-005H-07_独立心跳Prometheus与保留策略.md`。
