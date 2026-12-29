@@ -95,17 +95,18 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
                 approved_by="admin@example.test")
 
     def test_worker_lease_renewal_extends_only_owned_processing_events(self):
-        event = self.queue.claim_next(tenant_id=self.tenant, worker_id="worker-a")
+        worker_id = "lease-test-" + uuid.uuid4().hex
+        event = self.queue.claim_next(tenant_id=self.tenant, worker_id=worker_id)
         before = event["lease_until"]
         renewed = self.store.renew_worker_leases(
-            worker_id="worker-a", lease_seconds=120)
+            worker_id=worker_id, lease_seconds=120)
         self.assertEqual(renewed, 1)
         current = self.store.get(
             tenant_id=self.tenant, namespace="github_webhook_events",
             record_id=self.delivery)
         self.assertGreater(current["lease_until"], before)
         self.assertEqual(self.store.renew_worker_leases(
-            worker_id="other-worker", lease_seconds=120), 0)
+            worker_id="other-worker-" + uuid.uuid4().hex, lease_seconds=120), 0)
 
     def test_prometheus_metrics_include_queue_and_worker_states(self):
         self.store.heartbeat_worker(
