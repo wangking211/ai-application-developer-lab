@@ -119,6 +119,17 @@ class QualityTests(unittest.TestCase):
             self.manager.create_repair_proposal(
                 evidence_id=evidence["evidence_id"], tenant_id="tenant-a")
 
+    def test_quality_tool_router_rejects_unregistered_evidence_workspace(self):
+        failed = self.ingest_failures()
+        router = build_quality_tool_router(
+            self.manager, {"some-other-workspace": {"tenant_id": "tenant-a"}})
+        lead = ActorContext("lead-a", "tenant-a", ("engineering_lead",))
+        with self.assertRaises(PermissionError):
+            router.submit("quality_create_repair_proposal", {
+                "evidence_id": failed["evidence_id"], "instructions": "",
+            }, lead)
+        self.assertEqual(len(router.executions), 0)
+
     def test_quality_tool_router_limits_tenant_and_role(self):
         failed = self.ingest_failures()
         router = build_quality_tool_router(
