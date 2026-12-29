@@ -73,6 +73,18 @@ class GitHubDeliveryRuntimeTests(unittest.TestCase):
         self.assertIs(app.state.github_delivery_runtime, runtime)
         self.assertIsNone(runtime._task)
 
+    def test_metrics_route_is_mounted_only_with_admin_authorizer(self):
+        app = FastAPI()
+        install_github_delivery_runtime(
+            app, state_store=self.store, webhook_secret=self.secret,
+            tenant_resolver=lambda _: "tenant-a",
+            tenant_ids_provider=lambda: ["tenant-a"], handlers={},
+            admin_authorizer=lambda: {"role": "delivery_admin"})
+        with TestClient(app) as client:
+            response = client.get("/admin/github-delivery/metrics")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["tenants"]["tenant-a"]["queued"], 0)
+
     def test_requires_trusted_tenant_registry_provider(self):
         app = FastAPI()
         with self.assertRaises(ValueError):
