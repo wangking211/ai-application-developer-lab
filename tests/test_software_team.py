@@ -5,7 +5,9 @@ from lab_app.agent.software_team import (
     decide_software_delivery,
     run_software_team,
     verify_artifact_integrity,
+    build_software_tool_router,
 )
+from lab_app.agent.tool_router import ActorContext
 
 
 def sample_request():
@@ -120,6 +122,35 @@ class SoftwareTeamTests(unittest.TestCase):
                          "roles": ["reviewer"]}, approved=True,
             )
         self.assertEqual(result["review_gate"]["status"], "pending")
+
+
+    def test_tool_router_gates_workspace_intent_after_delivery_review(self):
+        result = run_software_team(sample_request())
+        reviewer = {"user_id": "reviewer-01", "tenant_id": "school-a",
+                    "roles": ["reviewer"]}
+        decide_software_delivery(result, reviewer, approved=True)
+        router = build_software_tool_router({result["run_id"]: result})
+        engineer = ActorContext("lead-01", "school-a", ("engineering_lead",))
+        approver = ActorContext("approver-01", "school-a", ("approver",))
+        status = router.submit("get_software_delivery_status",
+                               {"run_id": result["run_id"]}, engineer)
+        self.assertEqual(status["status"], "succeeded")
+        pending = router.submit("request_workspace_initialization",
+                                {"run_id": result["run_id"]}, engineer)
+        self.assertEqual(pending["status"], "awaiting_approval")
+        self.assertIsNone(pending["result"])
+        completed = router.decide(pending["approval_id"], approver, approved=True)
+        self.assertEqual(completed["status"], "succeeded")
+        self.assertFalse(completed["result"]["side_effects_executed"])
+        self.assertEqual(completed["result"]["next_stage"], "LAB-005B")
+
+    def test_tool_router_prevents_cross_tenant_delivery_lookup(self):
+        result = run_software_team(sample_request())
+        router = build_software_tool_router({result["run_id"]: result})
+        other_tenant = ActorContext("user-b", "school-b", ("engineering_lead",))
+        with self.assertRaises(PermissionError):
+            router.submit("get_software_delivery_status",
+                          {"run_id": result["run_id"]}, other_tenant)
 
     def test_rejection_never_authorizes_release(self):
         result = run_software_team(sample_request())
