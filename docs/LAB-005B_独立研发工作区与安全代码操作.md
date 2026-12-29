@@ -113,7 +113,25 @@ print(pending["status"])
 
 由另一位同租户、具备 ToolRouter approver/admin 权限的审核人调用 `router.decide(..., approved=True)` 后，ToolRouter 才会执行文件写入。生产应用还应配置 `resolve_actor`，在审批时重新解析审核人的当前身份和角色。
 
-## 5. 关键 API
+## 5. 与 LAB-005A 的端到端衔接
+
+`create_workspace_for_approved_delivery(...)` 是可信应用层桥接函数。它检查 LAB-005A 的审核状态、交付状态、可信 tenant 上下文，以及登记仓库的 project 归属；全部通过后才创建独立 Worktree。它不是 Agent 可直接调用的工具，不能接受 Agent 自报的 tenant/project 作为授权依据。
+
+```python
+from lab_app.agent.workspace import create_workspace_for_approved_delivery
+
+workspace = create_workspace_for_approved_delivery(
+    manager,
+    approved_lab005a_result,
+    repository_id="course-service",
+    tenant_id=trusted_actor.tenant_id,
+    task_id="implement-course-archive",
+)
+```
+
+未审核、被拒绝、跨租户或项目不匹配的交付都不能创建工作区。
+
+## 6. 关键 API
 
 | API | 用途 |
 |---|---|
@@ -125,7 +143,7 @@ print(pending["status"])
 | `git_status` | 获取任务 Worktree 状态和 diff stat |
 | `remove_worktree` | 删除隔离 Worktree 与任务分支，必须经审批 |
 
-## 6. 安全策略
+## 7. 安全策略
 
 - 所有 Worktree 由服务端生成 workspace_id 和分支名。
 - Worktree 必须位于管理员配置的 workspace_root 内。
@@ -139,7 +157,7 @@ print(pending["status"])
 
 **教学实现的限制：** 当前 Worktree 注册表、租户映射和 ToolRouter 审批状态保存在内存中；路径检查与文件 I/O 之间仍存在并发竞态窗口，不适合对抗恶意本机进程。生产环境应使用独立容器/OS 用户、只读挂载、原子安全文件操作、持久化授权记录、仓库级访问凭据隔离和更严格的沙箱策略。
 
-## 7. 测试覆盖
+## 8. 测试覆盖
 
 `tests/test_workspace.py` 覆盖：
 
@@ -154,7 +172,7 @@ print(pending["status"])
 - 跨租户 ToolRouter 访问拒绝。
 - Worktree 受控删除。
 
-## 8. 下一阶段 LAB-005C
+## 9. 下一阶段 LAB-005C
 
 在本阶段安全工作区基础上接入 Codex / OpenCode 等真实研发 Agent：
 
@@ -167,7 +185,7 @@ print(pending["status"])
 7. 不向 Agent 暴露主仓库凭据，不允许 Agent 自行创建任意工作区。
 8. 代码执行沙箱和测试执行权限另设审批与资源限制。
 
-## 9. 验收标准
+## 10. 验收标准
 
 - [ ] 本地仓库可登记并读取基线信息。
 - [ ] 不同任务生成不同 Worktree 和分支。
