@@ -6,14 +6,22 @@ import unittest
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
+try:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from lab_app.github_webhook_api import create_github_webhook_router
+    FASTAPI_AVAILABLE = True
+except ImportError:
+    FastAPI = None
+    TestClient = None
+    create_github_webhook_router = None
+    FASTAPI_AVAILABLE = False
 
 from lab_app.agent.github_webhook import GitHubWebhookIngress
 from lab_app.agent.state_store import SQLiteStateStore
-from lab_app.github_webhook_api import create_github_webhook_router
 
 
+@unittest.skipUnless(FASTAPI_AVAILABLE, "FastAPI optional dependency is not installed")
 class GitHubWebhookAPITests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
