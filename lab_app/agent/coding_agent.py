@@ -265,6 +265,15 @@ def build_coding_agent_tool_router(runner: CodingAgentRunner,
     """Expose agent execution only as an independently approved high-risk tool."""
     from lab_app.agent.tool_router import ToolDefinition, ToolRouter
 
+    if not isinstance(workspace_registry, dict) or not workspace_registry:
+        raise ValueError("workspace registry must contain at least one assigned workspace")
+    allowed_tenants = tuple(sorted({
+        item.get("tenant_id") for item in workspace_registry.values()
+        if isinstance(item, dict) and isinstance(item.get("tenant_id"), str)
+        and item.get("tenant_id")
+    }))
+    if not allowed_tenants:
+        raise ValueError("workspace registry has no valid tenant assignments")
     router = ToolRouter(max_calls_per_actor=30, max_executions=500)
 
     def execute(actor, agent_id, workspace_id, prompt):
@@ -283,5 +292,6 @@ def build_coding_agent_tool_router(runner: CodingAgentRunner,
         risk_level="high",
         with_actor=True,
         allow_idempotency=False,
+        allowed_tenants=allowed_tenants,
     ))
     return router
