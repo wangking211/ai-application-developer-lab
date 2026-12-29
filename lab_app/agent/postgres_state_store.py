@@ -103,6 +103,12 @@ class PostgresStateStore:
                         (tenant_id,namespace,idempotency_key,record_id)
                         VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING
                     """, (tenant_id, namespace, idempotency_key, record_id))
+                    bound = conn.execute("""
+                        SELECT record_id FROM idempotency_records
+                        WHERE tenant_id=%s AND namespace=%s AND idempotency_key=%s
+                    """, (tenant_id, namespace, idempotency_key)).fetchone()
+                    if bound is None or bound["record_id"] != record_id:
+                        raise ValueError("idempotency key is already bound to another record")
         return {"tenant_id": tenant_id, "namespace": namespace, "record_id": record_id}
 
     def get(self, *, tenant_id: str, namespace: str, record_id: str) -> dict:
