@@ -209,3 +209,12 @@ python -m unittest discover -s tests -p 'test_git_delivery.py' -v
 ```
 
 - LAB-005F：Git 变更集、交付清单与独立代码审核
+
+## LAB-005G GitHub PR 受控交付
+为已审核的 LAB-005F manifest 提供 GitHub Draft PR handoff 契约。创建前校验租户、仓库、质量证据、独立审核、远端 head SHA 与 base/head 比较；只创建 Draft PR，不 push/merge/release/deploy。当前使用注入式 GitProvider，测试采用 FakeProvider，尚未接入真实 GitHub App OAuth、push transport 或 webhook。详见 `docs/LAB-005G_GitHub_PR受控交付.md`。
+
+```bash
+python -m unittest discover -s tests -p 'test_github_handoff.py' -v
+```
+
+- LAB-005G：GitHub PR 受控交付
