@@ -95,6 +95,16 @@ python -m unittest discover -s tests -p 'test_mcp_registry.py' -v
 ```
 提供管理员配置的 MCP Server 注册、命令白名单、工作目录限制、异步 stdio 连接池、工具发现和显式调用门槛。工具发现不等于授权；生产调用必须接入 ToolRouter。详见 `docs/LAB-004G_MCP注册发现与客户端连接池.md`。
 
+## LAB-004H 统一工具治理与安全执行
+```bash
+python -m lab_app.agent.governance_demo
+python -m unittest discover -s tests -p 'test_tool_governance.py' -v
+# 可选：真实本地 MCP
+pip install -r requirements-mcp.txt
+python -m lab_app.agent.governance_demo --mcp
+```
+统一治理本地业务工具、ACL 知识检索和固定 MCP 绑定，补齐独立审批、单一执行 ID、用户级幂等冲突检查、次数预算、输入输出上限和元数据轨迹。详见 `docs/LAB-004H_统一工具治理与安全执行.md`。当前仍为进程内教学实现，未接入真实 LLM Team 或公网 API。
+
 ## 目录
 - `chapters/ch01` ... `chapters/ch15`：章节实验指导
 - `common/`：基础工具、工作流与评测
@@ -117,6 +127,7 @@ python -m unittest discover -s tests -p 'test_mcp_registry.py' -v
 - LAB-004E：真实模型多 Agent 端到端执行
 - LAB-004F：RAG 与多 Agent 知识增强
 - LAB-004G：MCP 注册发现与客户端连接池
+- LAB-004H：统一工具治理与安全执行
 
 ## 安全边界
 1. 模型输出不是身份、授权或业务规则的依据。
@@ -142,3 +153,4 @@ python -m unittest discover -s tests -p 'test_mcp_registry.py' -v
 - V2.0：LAB-004E LLM-backed 多 Agent 研究团队与端到端 trace。
 - V2.1：LAB-004F ACL-aware RAG 检索、证据清单与 Agent 团队集成。
 - V2.2：LAB-004G MCP Server 注册、工具发现与异步客户端连接池。
+- V2.3：LAB-004H 统一工具治理、知识 / MCP 适配、安全执行与回归验证。

@@ -45,16 +45,22 @@ class MCPClientPool:
             stdio_context = stdio_client(params)
             read_stream, write_stream = await stdio_context.__aenter__()
             session_context = ClientSession(read_stream, write_stream)
+            session_entered = False
             try:
                 session = await session_context.__aenter__()
+                session_entered = True
                 await session.initialize()
                 response = await session.list_tools()
                 tools = [{"name": tool.name, "description": tool.description or "",
                           "input_schema": tool.inputSchema} for tool in response.tools]
                 self._connections[name] = MCPConnection(name, session, tools, stdio_context, session_context)
                 return list(tools)
-            except Exception:
-                await stdio_context.__aexit__(None, None, None)
+            except BaseException:
+                try:
+                    if session_entered:
+                        await session_context.__aexit__(None, None, None)
+                finally:
+                    await stdio_context.__aexit__(None, None, None)
                 raise
     async def list_tools(self, name: str) -> list[dict]:
         if name not in self._connections:
@@ -76,8 +82,10 @@ class MCPClientPool:
         connection = self._connections.pop(name, None)
         if connection is None:
             return
-        await connection._session_context.__aexit__(None, None, None)
-        await connection._stdio_context.__aexit__(None, None, None)
+        try:
+            await connection._session_context.__aexit__(None, None, None)
+        finally:
+            await connection._stdio_context.__aexit__(None, None, None)
     async def close_all(self) -> None:
-        for name in list(self._connections):
+        for name in reversed(list(self._connections)):
             await self.close(name)
