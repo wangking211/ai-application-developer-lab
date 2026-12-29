@@ -100,6 +100,7 @@ class ContainerTestRunner:
         return [
             self.engine, "run", "--rm",
             "--network=none",
+            "--pull=never",
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
