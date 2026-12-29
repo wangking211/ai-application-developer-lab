@@ -52,21 +52,28 @@
 - worker_id 所有权校验。
 - 当前是单 worker process 协调原型；多实例生产部署需 PostgreSQL 行锁或专用消息队列，不能依赖 SQLite 的进程内锁。
 
-### 2.6 FastAPI Webhook HTTP Router（github_webhook_api.py）
+### 2.6 GitHub Delivery Runtime（github_delivery_runtime.py）
+- 提供 `install_github_delivery_runtime(app, ...)` 组合入口，将 HTTP Router、Webhook Ingress、持久化 Queue 与 Dispatcher 组装到 FastAPI 应用。
+- 应用 startup 自动启动后台 worker，shutdown 停止并回收 worker。
+- 租户轮询列表由可信 `tenant_ids_provider` 注入；租户映射由可信 `tenant_resolver` 注入；业务 handler 由服务端代码显式注册。
+- 不从环境请求、Webhook payload 或 Agent 输入读取 secret、租户列表或 handler。
+- 当前 worker 适用于单进程教学/小规模部署；多实例生产必须迁移到 PostgreSQL 行锁或专用队列，避免 SQLite 进程内锁的协调限制。
+
+### 2.7 FastAPI Webhook HTTP Router（github_webhook_api.py）
 - 提供 `POST /webhooks/github` 路由工厂，接入已配置的 GitHubWebhookIngress。
 - 从原始请求流读取 body，超过 1 MiB 立即返回 413。
 - 读取 GitHub 标准签名、Delivery ID 和 Event headers。
 - 无效签名返回 403，格式或事件错误返回 400，内部故障返回通用 503。
 - Router 不负责创建 secret、租户映射或授权；由服务端 bootstrap 注入。
 
-### 2.7 GitHubWebhookDispatcher（github_webhook_dispatcher.py）
+### 2.8 GitHubWebhookDispatcher（github_webhook_dispatcher.py）
 - 将已验签并入队的事件交给可信应用层注入的 handler。
 - 成功后 acknowledge；handler 抛错或返回 False 时进入 retry。
 - 未注册的事件不会被静默确认，会进入重试并最终死信。
 - 不从 webhook payload 读取租户授权或角色，不执行任意命令。
 - handler 应实现自身幂等，并对事件顺序与 GitHub 当前状态做 reconciliation。
 
-### 2.8 GitHubPullRequestSyncManager（github_sync.py）
+### 2.9 GitHubPullRequestSyncManager（github_sync.py）
 只读同步：
 - PR 状态、Draft/Merged 状态。
 - Base / Head branch 与 SHA。
@@ -94,12 +101,12 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 
 应用应进一步采用按仓库最小权限授权；不要把 App installation token 交给 Coding Agent。权限读取与写入应分别封装，PR 状态同步模块只需要只读权限。
 
-### 2.9 PR Event Handler（github_pr_event_handler.py）
+### 2.10 PR Event Handler（github_pr_event_handler.py）
 - 将已验签的 pull_request 事件交给 PR Sync Manager。
 - reviewed head SHA 必须从可信 ChangeManifest resolver 获取，不能信任 webhook payload 的 head SHA 作为已审核 SHA。
 - manifest 尚不可用时保留重试，不确认事件成功。
 
-### 2.10 PR Readiness Policy（github_pr_policy.py）
+### 2.11 PR Readiness Policy（github_pr_policy.py）
 - 综合 PR open/draft/merged、manifest head SHA、未解决 review threads、最新 reviewer 决策、必需审批人数与 required status checks。
 - Branch protection 未能读取、必需规则缺失、必需检查未成功时一律 blocked。
 - 只输出 `ready_for_human_approval` 或 `blocked`；不执行自动合并。
@@ -126,6 +133,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
     python -m unittest discover -s tests -p 'test_github_webhook_api.py' -v
     python -m unittest discover -s tests -p 'test_github_app_auth.py' -v
     python -m unittest discover -s tests -p 'test_github_pr_policy.py' -v
+    python -m unittest discover -s tests -p 'test_github_delivery_runtime.py' -v
     python -m unittest discover -s tests -v
 
 覆盖：
@@ -140,7 +148,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 
 - 将 Workspace、Quality、Manifest、Review 全量迁移至 SQLite / PostgreSQL。
 - 在目标部署环境配置 GitHub App private key / App ID / Installation ID，并验证最小权限。
-- 在生产服务挂载 Webhook Router，注入 secret manager 与租户映射，启用真实业务 handlers、告警与死信运营。
+- 在目标部署环境调用 Delivery Runtime 安装函数，注入 Secret Manager、租户映射、租户注册表和真实业务 handlers；补齐告警与死信运营。
 - 解决当前连接身份读取 Branch Protection 的 403，接入 required checks / CODEOWNERS 受控配置。
 - Git push transport。
 - Review thread 评论到修复任务的映射。
