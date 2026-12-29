@@ -211,7 +211,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(router.approvals), 0)
         self.assertEqual(
             (Path(self.record["worktree_path"]) / "README.md").read_text(),
-            "# Demo\\n",
+            "# Demo\",
         )
 
     def test_worktree_can_be_removed_by_governed_manager(self):
