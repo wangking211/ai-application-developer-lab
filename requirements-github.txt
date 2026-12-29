@@ -1,2 +1,4 @@
 # Optional GitHub App authentication provider dependencies.
 PyJWT[crypto]>=2.8,<3
+# Optional PostgreSQL state store and concurrent queue backend.
+psycopg[binary]>=3.1,<4
