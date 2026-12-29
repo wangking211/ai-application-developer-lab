@@ -127,14 +127,13 @@ class CodingAgentTests(unittest.TestCase):
         ])
         router = build_coding_agent_tool_router(runner, self.registry)
         outsider = ActorContext("lead-2", "tenant-b", ("engineering_lead",))
-        denied = router.submit("coding_agent_execute", {
-            "agent_id": "python-test",
-            "workspace_id": self.workspace["workspace_id"],
-            "prompt": "do not run",
-        }, outsider)
-        self.assertEqual(denied["status"], "failed")
-        self.assertEqual(denied["error"], "PermissionError")
-        self.assertIsNone(denied["approval_id"])
+        with self.assertRaises(PermissionError):
+            router.submit("coding_agent_execute", {
+                "agent_id": "python-test",
+                "workspace_id": self.workspace["workspace_id"],
+                "prompt": "do not run",
+            }, outsider)
+        self.assertEqual(len(router.approvals), 0)
         self.assertEqual(len(runner.records), 0)
 
 
