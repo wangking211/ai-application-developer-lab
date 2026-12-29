@@ -112,7 +112,7 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
             worker_id="metrics-worker", instance_id="metrics-instance",
             status="running")
         exposition = self.store.prometheus_metrics()
-        self.assertIn("github_delivery_workers{state=\\"running\\"}", exposition)
+        self.assertIn('github_delivery_workers{state="running"}', exposition)
         self.assertIn('github_delivery_queue_events{tenant_id="', exposition)
         self.assertTrue(exposition.endswith("\n"))
 
