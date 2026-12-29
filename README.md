@@ -191,3 +191,12 @@ python -m unittest discover -s tests -p 'test_sandbox.py' -v
 ```
 
 - LAB-005D：容器化代码测试沙箱与自动化质量验证（受控测试 profile）
+
+## LAB-005E 测试证据分析与有界自动修复规划
+解析 JUnit / Cobertura 证据、执行质量门禁、分类失败并生成有预算上限的修复提案。提案不直接执行代码修改；修复仍需 LAB-005C 审批，测试仍需 LAB-005D 审批。当前诊断使用确定性规则，证据与预算为内存教学实现。详见 `docs/LAB-005E_测试证据分析与有界自动修复规划.md`。
+
+```bash
+python -m unittest discover -s tests -p 'test_quality.py' -v
+```
+
+- LAB-005E：测试证据分析、质量门禁与有界自动修复规划
