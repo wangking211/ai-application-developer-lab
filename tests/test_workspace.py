@@ -131,10 +131,12 @@ class WorkspaceTests(unittest.TestCase):
         router = build_workspace_tool_router(
             self.manager, {self.record["workspace_id"]: self.record})
         outsider = ActorContext("dev-2", "tenant-b", ("developer",))
-        with self.assertRaises(PermissionError):
-            router.submit("workspace_read_file", {
-                "workspace_id": self.record["workspace_id"], "relative_path": "README.md",
-            }, outsider)
+        denied = router.submit("workspace_read_file", {
+            "workspace_id": self.record["workspace_id"], "relative_path": "README.md",
+        }, outsider)
+        self.assertEqual(denied["status"], "failed")
+        self.assertEqual(denied["error"], "PermissionError")
+        self.assertIsNone(denied["result"])
 
     def test_worktree_can_be_removed_by_governed_manager(self):
         result = self.manager.remove_worktree(
