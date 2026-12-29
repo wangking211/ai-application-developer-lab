@@ -10,6 +10,8 @@ import asyncio
 import logging
 import uuid
 
+from fastapi import APIRouter, Depends
+
 from lab_app.agent.github_webhook import GitHubWebhookIngress
 from lab_app.agent.github_webhook_dispatcher import GitHubWebhookDispatcher
 from lab_app.agent.github_webhook_queue import GitHubWebhookQueue
@@ -125,7 +127,8 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
                                     tenant_resolver, tenant_ids_provider,
                                     handlers: dict,
                                     poll_interval_seconds: float = 1.0,
-                                    worker_id: str | None = None):
+                                    worker_id: str | None = None,
+                                    admin_authorizer=None):
     """Mount POST /webhooks/github and manage the background dispatcher."""
     runtime = GitHubDeliveryRuntime(
         state_store=state_store, webhook_secret=webhook_secret,
@@ -133,6 +136,19 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
         tenant_ids_provider=tenant_ids_provider, handlers=handlers,
         poll_interval_seconds=poll_interval_seconds, worker_id=worker_id)
     app.include_router(create_github_webhook_router(runtime.ingress))
+    # Metrics are intentionally absent unless the host supplies an explicit
+    # authentication/authorization dependency. Never expose tenant queue state
+    # on the public webhook ingress.
+    if admin_authorizer is not None:
+        if not callable(admin_authorizer):
+            raise ValueError("admin_authorizer must be callable")
+        admin_router = APIRouter()
+
+        @admin_router.get("/admin/github-delivery/metrics")
+        def github_delivery_metrics(_principal=Depends(admin_authorizer)):
+            return runtime.metrics_snapshot()
+
+        app.include_router(admin_router)
     app.state.github_delivery_runtime = runtime
     # Register on the router's lifecycle hooks for compatibility with current
     # FastAPI versions where the legacy app.add_event_handler API may be absent.
