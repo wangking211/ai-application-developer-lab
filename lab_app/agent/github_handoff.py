@@ -46,10 +46,12 @@ class PullRequestHandoff:
 class GitHubHandoffManager:
     """Create an idempotent draft PR handoff for an already-pushed branch."""
 
-    def __init__(self, delivery_manager, quality_manager, provider: GitProvider):
+    def __init__(self, delivery_manager, quality_manager, provider: GitProvider,
+                 state_store=None):
         self.delivery_manager = delivery_manager
         self.quality_manager = quality_manager
         self.provider = provider
+        self.state_store = state_store
         self.handoffs: dict[str, PullRequestHandoff] = {}
         self.by_manifest: dict[tuple[str, str], str] = {}
 
@@ -66,8 +68,16 @@ class GitHubHandoffManager:
         key = (tenant_id, manifest_id)
         existing_id = self.by_manifest.get(key)
         if existing_id:
-            existing = self.handoffs[existing_id]
-            return asdict(existing)
+            return asdict(self.handoffs[existing_id])
+        if self.state_store is not None:
+            persisted = self.state_store.get_by_idempotency_key(
+                tenant_id=tenant_id, namespace="github_handoff",
+                idempotency_key=manifest_id)
+            if persisted:
+                record_id, payload = persisted
+                self.handoffs[record_id] = PullRequestHandoff(**payload)
+                self.by_manifest[key] = record_id
+                return payload
 
         manifest = self.delivery_manager.get_manifest(manifest_id, tenant_id)
         review = self.delivery_manager.get_review(review_id, tenant_id)
@@ -150,10 +160,26 @@ class GitHubHandoffManager:
         )
         self.handoffs[handoff.handoff_id] = handoff
         self.by_manifest[key] = handoff.handoff_id
-        return asdict(handoff)
+        payload = asdict(handoff)
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="github_handoff",
+                record_id=handoff.handoff_id, payload=payload,
+                idempotency_key=manifest_id)
+        return payload
 
     def get_handoff(self, handoff_id: str, tenant_id: str) -> dict:
         handoff = self.handoffs.get(handoff_id)
+        if handoff is None and self.state_store is not None:
+            try:
+                payload = self.state_store.get(
+                    tenant_id=tenant_id, namespace="github_handoff",
+                    record_id=handoff_id)
+                handoff = PullRequestHandoff(**payload)
+                self.handoffs[handoff_id] = handoff
+                self.by_manifest[(tenant_id, handoff.manifest_id)] = handoff_id
+            except KeyError:
+                handoff = None
         if handoff is None or handoff.tenant_id != tenant_id:
             raise PermissionError("PR handoff is not available to this tenant")
         return asdict(handoff)
