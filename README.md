@@ -66,6 +66,12 @@ python -c "from lab_app.agent.team_demo import run_demo; r=run_demo(); print(r.s
 ```
 提供确定性 Agent 团队、依赖任务图、共享上下文、重试和执行轨迹。当前不包含 LLM 自主规划、并行调度或持久化队列。
 
+## LAB-004D LLM Provider 与受控 Planner
+离线模式无需密钥，使用 `MockChatModel`。真实兼容服务配置环境变量 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL`，然后调用 `build_chat_model("openai-compatible")`。详细见 `docs/LAB-004D_真实模型接入与受控规划.md`。
+```bash
+python -m unittest discover -s tests -p 'test_llm_planner.py' -v
+```
+
 ## 目录
 - `chapters/ch01` ... `chapters/ch15`：章节实验指导
 - `common/`：基础工具、工作流与评测
@@ -84,7 +90,7 @@ python -c "from lab_app.agent.team_demo import run_demo; r=run_demo(); print(r.s
 - LAB-004A：MCP Server / Client 与安全工具调用
 - LAB-004B：Agent Tool Router、审批与执行轨迹
 - LAB-004C：多 Agent 协作与任务编排
-- LAB-004D（规划中）：真实 LLM Planner、检索 Agent 与端到端综合项目
+- LAB-004D：真实模型适配与受控任务规划
 
 ## 安全边界
 1. 模型输出不是身份、授权或业务规则的依据。
@@ -106,3 +112,4 @@ python -c "from lab_app.agent.team_demo import run_demo; r=run_demo(); print(r.s
 - V1.6：LAB-004A MCP Server / Client 与安全工具调用。
 - V1.7：LAB-004B Agent Tool Router、风险审批、幂等和执行轨迹。
 - V1.8：LAB-004C 多 Agent 任务编排、重试与协作轨迹。
+- V1.9：LAB-004D LLM Provider 适配与受控 Planner。
