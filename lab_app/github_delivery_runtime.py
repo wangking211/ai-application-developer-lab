@@ -42,6 +42,7 @@ class GitHubDeliveryRuntime:
         self.tenant_ids_provider = tenant_ids_provider
         self.poll_interval_seconds = poll_interval_seconds
         self.worker_id = worker_id or f"github-webhook-{uuid.uuid4().hex[:12]}"
+        self.instance_id = uuid.uuid4().hex
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
 
@@ -75,11 +76,19 @@ class GitHubDeliveryRuntime:
         if self._task is not None and not self._task.done():
             return
         self._stop.clear()
+        if callable(getattr(self.queue.state_store, "heartbeat_worker", None)):
+            self.queue.state_store.heartbeat_worker(
+                worker_id=self.worker_id, instance_id=self.instance_id,
+                status="running", metadata={"backend": "postgresql"})
         self._task = asyncio.create_task(
             self._run_worker(), name=f"{self.worker_id}-dispatcher")
 
     async def stop(self):
         self._stop.set()
+        if callable(getattr(self.queue.state_store, "heartbeat_worker", None)):
+            self.queue.state_store.heartbeat_worker(
+                worker_id=self.worker_id, instance_id=self.instance_id,
+                status="stopping", metadata={"backend": "postgresql"})
         if self._task is not None:
             try:
                 await asyncio.wait_for(self._task, timeout=10)
@@ -91,11 +100,19 @@ class GitHubDeliveryRuntime:
                     pass
             finally:
                 self._task = None
+                if callable(getattr(self.queue.state_store, "heartbeat_worker", None)):
+                    self.queue.state_store.heartbeat_worker(
+                        worker_id=self.worker_id, instance_id=self.instance_id,
+                        status="stopped", metadata={"backend": "postgresql"})
 
     async def _run_worker(self):
         while not self._stop.is_set():
             processed = False
             try:
+                if callable(getattr(self.queue.state_store, "heartbeat_worker", None)):
+                    self.queue.state_store.heartbeat_worker(
+                        worker_id=self.worker_id, instance_id=self.instance_id,
+                        status="running", metadata={"backend": "postgresql"})
                 tenant_ids = self.tenant_ids_provider()
                 if not isinstance(tenant_ids, (list, tuple, set)):
                     raise ValueError("tenant_ids_provider must return a collection")
@@ -128,7 +145,8 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
                                     handlers: dict,
                                     poll_interval_seconds: float = 1.0,
                                     worker_id: str | None = None,
-                                    admin_authorizer=None):
+                                    admin_authorizer=None,
+                                    replay_authorizer=None):
     """Mount POST /webhooks/github and manage the background dispatcher."""
     runtime = GitHubDeliveryRuntime(
         state_store=state_store, webhook_secret=webhook_secret,
@@ -148,7 +166,44 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
         def github_delivery_metrics(_principal=Depends(admin_authorizer)):
             return runtime.metrics_snapshot()
 
+        @admin_router.get("/admin/github-delivery/workers")
+        def github_delivery_workers(_principal=Depends(admin_authorizer)):
+            store = runtime.queue.state_store
+            if not callable(getattr(store, "list_worker_heartbeats", None)):
+                return {"workers": [], "supported": False}
+            return {"workers": store.list_worker_heartbeats(), "supported": True}
+
+        @admin_router.get("/admin/github-delivery/dead-letters/{tenant_id}")
+        def github_delivery_dead_letters(tenant_id: str, limit: int = 100,
+                                         _principal=Depends(admin_authorizer)):
+            store = runtime.queue.state_store
+            if not callable(getattr(store, "list_dead_letter_events", None)):
+                return {"events": [], "supported": False}
+            return {"events": store.list_dead_letter_events(
+                tenant_id=tenant_id, limit=limit), "supported": True}
+
         app.include_router(admin_router)
+
+    if replay_authorizer is not None:
+        if not callable(replay_authorizer):
+            raise ValueError("replay_authorizer must be callable")
+        replay_router = APIRouter()
+
+        @replay_router.post("/admin/github-delivery/dead-letters/{tenant_id}/{delivery_id}/replay")
+        def replay_github_delivery_event(tenant_id: str, delivery_id: str,
+                                         principal=Depends(replay_authorizer)):
+            store = runtime.queue.state_store
+            if not callable(getattr(store, "replay_dead_letter_event", None)):
+                raise RuntimeError("audited dead-letter replay is not supported by this backend")
+            principal_id = (principal.get("sub") or principal.get("user_id")
+                            if isinstance(principal, dict) else None)
+            if not isinstance(principal_id, str) or not principal_id.strip():
+                raise PermissionError("replay approver identity is required")
+            return store.replay_dead_letter_event(
+                tenant_id=tenant_id, delivery_id=delivery_id,
+                approved_by=principal_id)
+
+        app.include_router(replay_router)
     app.state.github_delivery_runtime = runtime
     # Register on the router's lifecycle hooks for compatibility with current
     # FastAPI versions where the legacy app.add_event_handler API may be absent.
