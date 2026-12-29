@@ -81,8 +81,10 @@ class QualityEvidence:
     tenant_id: str
     workspace_id: str
     test_run_id: str
+    repair_cycle_id: str
     created_at: str
     report_sha256: str
+    coverage_report_sha256: str | None
     total: int
     passed: int
     failures: int
@@ -238,15 +240,19 @@ class QualityManager:
         self.max_repair_attempts = max_repair_attempts
         self.evidence: dict[str, QualityEvidence] = {}
         self.proposals: dict[str, RepairProposal] = {}
-        self._attempts: dict[tuple[str, str], int] = {}
+        self._attempts: dict[tuple[str, str, str], int] = {}
 
     def ingest(self, *, tenant_id: str, workspace_id: str, test_run_id: str,
                junit_xml: str, coverage_xml: str | None = None,
+               repair_cycle_id: str | None = None,
                thresholds: QualityThresholds | None = None) -> dict:
         for value, name in ((tenant_id, "tenant_id"), (workspace_id, "workspace_id"),
                             (test_run_id, "test_run_id")):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} is required")
+        cycle_id = repair_cycle_id or test_run_id
+        if not isinstance(cycle_id, str) or not cycle_id.strip() or len(cycle_id) > 128:
+            raise ValueError("repair_cycle_id must be a non-empty string up to 128 characters")
         cases = parse_junit_report(junit_xml)
         total = len(cases)
         failures = sum(c.status == "failure" for c in cases)
@@ -255,13 +261,19 @@ class QualityManager:
         passed = total - failures - errors - skipped
         coverage = parse_coverage_xml(coverage_xml) if coverage_xml is not None else None
         report_hash = sha256(junit_xml.encode("utf-8")).hexdigest()
+        coverage_hash = (
+            sha256(coverage_xml.encode("utf-8")).hexdigest()
+            if coverage_xml is not None else None
+        )
         evidence = QualityEvidence(
             evidence_id=uuid.uuid4().hex,
             tenant_id=tenant_id,
             workspace_id=workspace_id,
             test_run_id=test_run_id,
+            repair_cycle_id=cycle_id,
             created_at=_now(),
             report_sha256=report_hash,
+            coverage_report_sha256=coverage_hash,
             total=total,
             passed=passed,
             failures=failures,
@@ -283,7 +295,7 @@ class QualityManager:
             raise PermissionError("quality evidence is not available to this tenant")
         if evidence.gate_status != "blocked":
             raise ValueError("repair proposal is only available for blocked quality gates")
-        key = (tenant_id, evidence.workspace_id)
+        key = (tenant_id, evidence.workspace_id, evidence.repair_cycle_id)
         attempt = self._attempts.get(key, 0)
         if attempt >= self.max_repair_attempts:
             raise RuntimeError("repair attempt budget exhausted")
