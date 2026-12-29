@@ -1,4 +1,4 @@
-"""Shared retrieval data structures."""
+"""Shared retrieval and ingestion data structures."""
 from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
@@ -10,6 +10,9 @@ class KnowledgeDocument:
     version: str = "1"
     access_level: str = "tenant"
     allowed_roles: tuple[str, ...] = field(default_factory=tuple)
+    owner_id: str | None = None
+    content_hash: str = ""
+    status: str = "active"
 
 @dataclass(frozen=True)
 class RetrievalContext:
