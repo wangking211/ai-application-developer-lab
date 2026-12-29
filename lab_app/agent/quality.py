@@ -349,6 +349,10 @@ def build_quality_tool_router(manager: QualityManager,
     router = ToolRouter(max_calls_per_actor=50, max_executions=1000)
 
     def create_proposal(actor, evidence_id, instructions):
+        evidence = manager.get_evidence(evidence_id, actor.tenant_id)
+        workspace = workspace_registry.get(evidence["workspace_id"])
+        if workspace is None or workspace.get("tenant_id") != actor.tenant_id:
+            raise PermissionError("evidence workspace is not assigned to this tenant")
         return manager.create_repair_proposal(
             evidence_id=evidence_id, tenant_id=actor.tenant_id,
             instructions=instructions or None,
