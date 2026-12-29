@@ -154,3 +154,13 @@ python -m lab_app.agent.governance_demo --mcp
 - V2.1：LAB-004F ACL-aware RAG 检索、证据清单与 Agent 团队集成。
 - V2.2：LAB-004G MCP Server 注册、工具发现与异步客户端连接池。
 - V2.3：LAB-004H 统一工具治理、知识 / MCP 适配、安全执行与回归验证。
+
+## LAB-005A AI 软件研发团队
+离线运行六类软件研发 Agent，生成需求、架构、开发计划、测试计划、质量审核和交付清单，并通过独立人工审核关口决定是否进入下一研发阶段。当前不访问仓库、不修改文件、不执行命令，也不授权合并、发布或部署。详见 `docs/LAB-005A_AI软件研发团队与结构化交付.md`。
+
+```bash
+python -m unittest discover -s tests -p 'test_software_team.py' -v
+```
+
+## 实验路线（续）
+- LAB-005A：AI 软件研发团队、结构化 Artifact 与人工审核（离线教学实现）
