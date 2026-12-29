@@ -90,14 +90,14 @@
 ## 7. 修复提案与预算
 
 `QualityManager.create_repair_proposal` 仅对 blocked 的证据生成提案：
-- 记录原始 evidence_id 与报告 SHA-256。
+- 记录原始 evidence_id、JUnit 报告 SHA-256 与可选 Cobertura 报告 SHA-256。
 - 列出失败测试和诊断建议。
 - 默认最多 3 次提案，管理员可配置 0—5 次。
 - 超过预算后拒绝继续创建。
 - 不允许为了通过测试而简单删除/弱化测试或权限检查。
 - 提案绑定 tenant 与 workspace；工具入口还会验证 workspace registry 归属。
 
-当前修复预算按 manager 进程中的 tenant + workspace 计数，属于教学原型的保守上限。进程重启会丢失预算计数；生产系统应将修复 cycle、预算和审计记录持久化，并由项目/任务维度显式开启新 cycle。
+修复预算按 tenant + workspace + repair_cycle_id 计数。同一修复周期的每次重测应继续传入相同 repair_cycle_id；新需求或经负责人确认的新修复周期应使用新的 ID。默认 repair_cycle_id 等于 test_run_id。当前预算保存在 manager 进程内存中，进程重启会丢失；生产系统应将 cycle、预算和审计记录持久化，并由项目/任务维度显式开启新 cycle。
 
 ## 8. 工具接入
 
