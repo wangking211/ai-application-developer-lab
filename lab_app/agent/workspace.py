@@ -69,7 +69,8 @@ class WorkspaceRecord:
 class WorkspaceManager:
     """Manage isolated worktrees below one administrator-owned workspace root."""
 
-    def __init__(self, workspace_root: str | Path, *, command_timeout: int = 20):
+    def __init__(self, workspace_root: str | Path, *, command_timeout: int = 20,
+                 state_store=None):
         if command_timeout < 1 or command_timeout > 120:
             raise ValueError("command_timeout must be between 1 and 120 seconds")
         git = shutil.which("git")
@@ -80,6 +81,7 @@ class WorkspaceManager:
         root.mkdir(parents=True, exist_ok=True)
         self.root = root.resolve(strict=True)
         self.command_timeout = command_timeout
+        self.state_store = state_store
         self.repositories: dict[str, RepositoryRegistration] = {}
         self.workspaces: dict[str, WorkspaceRecord] = {}
 
@@ -100,6 +102,10 @@ class WorkspaceManager:
             repository_id, tenant_id, project_id, str(path),
             _required(default_branch, "default_branch"))
         self.repositories[repository_id] = registration
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="workspace_repositories",
+                record_id=repository_id, payload=asdict(registration))
         return registration
 
     def _git(self, repo_path: Path, args: list[str]) -> str:
@@ -144,12 +150,28 @@ class WorkspaceManager:
 
     def _get_repository(self, repository_id: str, tenant_id: str) -> RepositoryRegistration:
         registration = self.repositories.get(repository_id)
+        if registration is None and self.state_store is not None:
+            try:
+                registration = RepositoryRegistration(**self.state_store.get(
+                    tenant_id=tenant_id, namespace="workspace_repositories",
+                    record_id=repository_id))
+                self.repositories[repository_id] = registration
+            except KeyError:
+                registration = None
         if registration is None or registration.tenant_id != tenant_id:
             raise PermissionError("repository is not available to this tenant")
         return registration
 
     def _workspace(self, workspace_id: str, tenant_id: str) -> WorkspaceRecord:
         record = self.workspaces.get(workspace_id)
+        if record is None and self.state_store is not None:
+            try:
+                record = WorkspaceRecord(**self.state_store.get(
+                    tenant_id=tenant_id, namespace="workspace_records",
+                    record_id=workspace_id))
+                self.workspaces[workspace_id] = record
+            except KeyError:
+                record = None
         if record is None or record.tenant_id != tenant_id:
             raise PermissionError("workspace is not available to this tenant")
         return record
@@ -188,6 +210,10 @@ class WorkspaceManager:
             workspace_id, tenant_id, project_id, repository_id, task_id,
             str(path.resolve(strict=True)), branch, commit, "active", _now())
         self.workspaces[workspace_id] = record
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="workspace_records",
+                record_id=workspace_id, payload=asdict(record))
         return asdict(record)
 
     @staticmethod
