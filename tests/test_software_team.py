@@ -152,6 +152,21 @@ class SoftwareTeamTests(unittest.TestCase):
             router.submit("get_software_delivery_status",
                           {"run_id": result["run_id"]}, other_tenant)
 
+    def test_cross_tenant_workspace_request_never_enters_approval_queue(self):
+        result = run_software_team(sample_request())
+        decide_software_delivery(
+            result,
+            {"user_id": "reviewer-01", "tenant_id": "school-a",
+             "roles": ["reviewer"]},
+            approved=True,
+        )
+        router = build_software_tool_router({result["run_id"]: result})
+        other_tenant = ActorContext("lead-b", "school-b", ("engineering_lead",))
+        with self.assertRaises(PermissionError):
+            router.submit("request_workspace_initialization",
+                          {"run_id": result["run_id"]}, other_tenant)
+        self.assertEqual(len(router.approvals), 0)
+
     def test_rejection_never_authorizes_release(self):
         result = run_software_team(sample_request())
         decision = decide_software_delivery(
