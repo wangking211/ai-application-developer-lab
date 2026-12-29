@@ -57,6 +57,7 @@ class ChangeManifest:
     created_at: str
     changed_files: list[dict]
     diff_sha256: str
+    change_set_sha256: str
     diff_bytes: int
     diff_excerpt: str
     untracked_files: list[dict]
@@ -156,6 +157,12 @@ class GitDeliveryManager:
             if evidence["workspace_id"] != workspace_id:
                 raise PermissionError("quality evidence belongs to another workspace")
             gate_status = evidence["gate_status"]
+        diff_hash = sha256(combined).hexdigest()
+        change_set_payload = "\\n".join([
+            diff_hash,
+            *[f"{item['path']}:{item['sha256']}:{item['size_bytes']}"
+              for item in sorted(untracked, key=lambda item: item["path"])],
+        ]).encode("utf-8")
         manifest = ChangeManifest(
             manifest_id=uuid.uuid4().hex,
             tenant_id=tenant_id,
@@ -167,7 +174,8 @@ class GitDeliveryManager:
             head_commit=head,
             created_at=_now(),
             changed_files=changed,
-            diff_sha256=sha256(combined).hexdigest(),
+            diff_sha256=diff_hash,
+            change_set_sha256=sha256(change_set_payload).hexdigest(),
             diff_bytes=len(combined),
             diff_excerpt=combined.decode("utf-8", errors="replace")[:12000],
             untracked_files=untracked,
