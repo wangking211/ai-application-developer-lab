@@ -283,7 +283,7 @@ class PostgresStateStore:
             tenant = str(row["tenant_id"]).replace("\\", "\\\\").replace('"', '\\\"').replace("\n", "")
             status = str(row["status"] or "unknown").replace('"', "")
             lines.append(f'github_delivery_queue_events{{tenant_id="{tenant}",state="{status}"}} {row["count"]}')
-        return "\\n".join(lines) + "\\n"
+        return "\n".join(lines) + "\n"
 
     def cleanup_processed_events(self, *, older_than_days: int, limit: int = 500) -> int:
         if not 1 <= older_than_days <= 3650:
