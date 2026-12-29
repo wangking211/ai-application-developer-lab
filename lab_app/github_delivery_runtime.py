@@ -52,8 +52,14 @@ class GitHubDeliveryRuntime:
         self.dispatcher = GitHubWebhookDispatcher(self.queue, handlers)
         self.tenant_ids_provider = tenant_ids_provider
         self.poll_interval_seconds = poll_interval_seconds
-        self.worker_id = worker_id or f"github-webhook-{uuid.uuid4().hex[:12]}"
         self.instance_id = uuid.uuid4().hex
+        worker_name = worker_id or "github-webhook"
+        if not isinstance(worker_name, str) or not worker_name.strip():
+            raise ValueError("worker_id must be a non-empty string")
+        # A configured worker name may be shared by replicas. The effective
+        # owner ID must be unique per runtime instance to prevent lease/heartbeat
+        # collisions between replicas.
+        self.worker_id = f"{worker_name[:108]}-{self.instance_id[:12]}"
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.lease_seconds = lease_seconds
         self.alert_handler = alert_handler
