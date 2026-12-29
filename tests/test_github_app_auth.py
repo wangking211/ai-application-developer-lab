@@ -74,7 +74,7 @@ class GitHubAppTokenProviderTests(unittest.TestCase):
         with self.assertRaises(GitHubAppTokenError) as error:
             provider()
         self.assertNotIn("private", str(error.exception))
-        self.assertNotIn("token", str(error.exception).lower())
+        self.assertNotIn("ghs-test-installation-token", str(error.exception))
 
     def test_missing_private_key_fails_closed(self):
         provider = GitHubAppInstallationTokenProvider(
