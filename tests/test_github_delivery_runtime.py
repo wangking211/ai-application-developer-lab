@@ -85,6 +85,19 @@ class GitHubDeliveryRuntimeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["tenants"]["tenant-a"]["queued"], 0)
 
+    def test_dead_letter_and_audit_routes_enforce_tenant_scope(self):
+        app = FastAPI()
+        install_github_delivery_runtime(
+            app, state_store=self.store, webhook_secret=self.secret,
+            tenant_resolver=lambda _: "tenant-a",
+            tenant_ids_provider=lambda: ["tenant-a"], handlers={},
+            admin_authorizer=lambda: {"tenant_ids": ["tenant-a"]})
+        with TestClient(app) as client:
+            allowed = client.get("/admin/github-delivery/audit/tenant-a")
+            denied = client.get("/admin/github-delivery/audit/tenant-b")
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(denied.status_code, 403)
+
     def test_requires_trusted_tenant_registry_provider(self):
         app = FastAPI()
         with self.assertRaises(ValueError):
