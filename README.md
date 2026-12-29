@@ -173,3 +173,12 @@ python -m unittest discover -s tests -p 'test_workspace.py' -v
 ```
 
 - LAB-005B：独立研发工作区、Git Worktree 与受治理文件操作（本地教学实现）
+
+## LAB-005C 真实 AI 编程 Agent 接入与受控执行
+提供管理员配置的外部 Agent 子进程运行器，执行绑定指定 Worktree，支持输出采集、超时、取消和输出限制；Agent 启动通过 ToolRouter 高风险审批。当前尚非 OS 级沙箱，不可作为生产隔离边界。Codex/OpenCode CLI 参数必须按安装版本由管理员验证并固定配置。详见 `docs/LAB-005C_真实AI编程Agent接入与受控执行.md`。
+
+```bash
+python -m unittest discover -s tests -p 'test_coding_agent.py' -v
+```
+
+- LAB-005C：真实 AI 编程 Agent 接入与受控执行（教学运行器，需外部沙箱才能用于生产）
