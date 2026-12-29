@@ -50,7 +50,14 @@
 - worker_id 所有权校验。
 - 当前是单 worker process 协调原型；多实例生产部署需 PostgreSQL 行锁或专用消息队列，不能依赖 SQLite 的进程内锁。
 
-### 2.6 GitHubWebhookDispatcher（github_webhook_dispatcher.py）
+### 2.6 FastAPI Webhook HTTP Router（github_webhook_api.py）
+- 提供 `POST /webhooks/github` 路由工厂，接入已配置的 GitHubWebhookIngress。
+- 从原始请求流读取 body，超过 1 MiB 立即返回 413。
+- 读取 GitHub 标准签名、Delivery ID 和 Event headers。
+- 无效签名返回 403，格式或事件错误返回 400，内部故障返回通用 503。
+- Router 不负责创建 secret、租户映射或授权；由服务端 bootstrap 注入。
+
+### 2.7 GitHubWebhookDispatcher（github_webhook_dispatcher.py）
 - 将已验签并入队的事件交给可信应用层注入的 handler。
 - 成功后 acknowledge；handler 抛错或返回 False 时进入 retry。
 - 未注册的事件不会被静默确认，会进入重试并最终死信。
@@ -104,6 +111,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
     python -m unittest discover -s tests -p 'test_github_webhook.py' -v
     python -m unittest discover -s tests -p 'test_github_app_provider.py' -v
     python -m unittest discover -s tests -p 'test_github_webhook_queue.py' -v
+    python -m unittest discover -s tests -p 'test_github_webhook_api.py' -v
     python -m unittest discover -s tests -v
 
 覆盖：
