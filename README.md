@@ -164,3 +164,12 @@ python -m unittest discover -s tests -p 'test_software_team.py' -v
 
 ## 实验路线（续）
 - LAB-005A：AI 软件研发团队、结构化 Artifact 与人工审核（离线教学实现）
+
+## LAB-005B 独立研发工作区与安全代码操作
+使用本地可信仓库登记、基线检查、独立 Git Worktree、路径安全校验和 ToolRouter 审批控制文件写入。当前不克隆远程仓库、不执行 Shell/项目脚本、不自动提交/合并/发布/部署。详见 `docs/LAB-005B_独立研发工作区与安全代码操作.md`。
+
+```bash
+python -m unittest discover -s tests -p 'test_workspace.py' -v
+```
+
+- LAB-005B：独立研发工作区、Git Worktree 与受治理文件操作（本地教学实现）
