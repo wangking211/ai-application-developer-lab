@@ -123,7 +123,7 @@ print(decision)
 5. `review_report`：结构检查结果、阻塞项和人工审核要求。
 6. `delivery_manifest`：交付清单、当前状态及下一阶段入口。
 
-每个 Artifact 包含 artifact_id、run_id、project_id、tenant_id、类型、状态、内容和 SHA-256 内容摘要。摘要用于后续发现内容变化；不能单独作为签名、身份认证或防篡改审计证明。
+每个 Artifact 包含 artifact_id、run_id、project_id、tenant_id、类型、状态、内容和 SHA-256 内容摘要。摘要用于后续发现内容变化；人工审核前会重新校验摘要和 Artifact 的项目归属。它不能单独作为数字签名、身份认证或完整防篡改审计证明。
 
 ## 6. 人工审核规则
 
@@ -153,7 +153,7 @@ stateDiagram-v2
 `tests/test_software_team.py` 覆盖：
 
 - 正常研发团队运行和六类交付物生成。
-- Artifact 的项目、租户归属及内容摘要。
+- Artifact 的项目、租户归属及内容摘要。\n- Artifact 内容被篡改时拒绝审核，且不消耗审核状态。
 - 独立同租户审核人批准。
 - 提交者自审、跨租户审核和无审核角色拒绝。
 - 审核重复决策拒绝。
