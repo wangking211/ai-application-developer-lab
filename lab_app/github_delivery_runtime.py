@@ -1,0 +1,107 @@
+"""Composable GitHub delivery runtime for a trusted FastAPI application.
+
+This module wires the existing ingress, durable queue, dispatcher and event
+handlers. It deliberately does not read secrets from request data or environment
+variables: trusted deployment bootstrap must inject them explicitly.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+
+from lab_app.agent.github_webhook import GitHubWebhookIngress
+from lab_app.agent.github_webhook_dispatcher import GitHubWebhookDispatcher
+from lab_app.agent.github_webhook_queue import GitHubWebhookQueue
+from lab_app.github_webhook_api import create_github_webhook_router
+
+logger = logging.getLogger(__name__)
+
+
+class GitHubDeliveryRuntime:
+    def __init__(self, *, state_store, webhook_secret: str, tenant_resolver,
+                 tenant_ids_provider, handlers: dict, poll_interval_seconds: float = 1.0,
+                 worker_id: str | None = None):
+        if not callable(tenant_ids_provider):
+            raise ValueError("tenant_ids_provider must be callable")
+        if not 0.1 <= poll_interval_seconds <= 60:
+            raise ValueError("poll_interval_seconds must be between 0.1 and 60")
+        self.ingress = GitHubWebhookIngress(
+            webhook_secret=webhook_secret, state_store=state_store,
+            tenant_resolver=tenant_resolver)
+        self.queue = GitHubWebhookQueue(state_store)
+        self.dispatcher = GitHubWebhookDispatcher(self.queue, handlers)
+        self.tenant_ids_provider = tenant_ids_provider
+        self.poll_interval_seconds = poll_interval_seconds
+        self.worker_id = worker_id or f"github-webhook-{uuid.uuid4().hex[:12]}"
+        self._stop = asyncio.Event()
+        self._task: asyncio.Task | None = None
+
+    async def start(self):
+        if self._task is not None and not self._task.done():
+            return
+        self._stop.clear()
+        self._task = asyncio.create_task(
+            self._run_worker(), name=f"{self.worker_id}-dispatcher")
+
+    async def stop(self):
+        self._stop.set()
+        if self._task is not None:
+            try:
+                await asyncio.wait_for(self._task, timeout=10)
+            except asyncio.TimeoutError:
+                self._task.cancel()
+                try:
+                    await self._task
+                except asyncio.CancelledError:
+                    pass
+            finally:
+                self._task = None
+
+    async def _run_worker(self):
+        while not self._stop.is_set():
+            processed = False
+            try:
+                tenant_ids = self.tenant_ids_provider()
+                if not isinstance(tenant_ids, (list, tuple, set)):
+                    raise ValueError("tenant_ids_provider must return a collection")
+                for tenant_id in tenant_ids:
+                    if self._stop.is_set():
+                        break
+                    if not isinstance(tenant_id, str) or not tenant_id.strip():
+                        continue
+                    result = await asyncio.to_thread(
+                        self.dispatcher.process_one,
+                        tenant_id=tenant_id, worker_id=self.worker_id)
+                    if result is not None:
+                        processed = True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Do not log payloads, credentials, request headers or exception
+                # strings from untrusted handlers.
+                logger.exception("GitHub webhook worker iteration failed")
+            if not processed:
+                try:
+                    await asyncio.wait_for(
+                        self._stop.wait(), timeout=self.poll_interval_seconds)
+                except asyncio.TimeoutError:
+                    pass
+
+
+def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
+                                    tenant_resolver, tenant_ids_provider,
+                                    handlers: dict,
+                                    poll_interval_seconds: float = 1.0,
+                                    worker_id: str | None = None):
+    """Mount POST /webhooks/github and manage the background dispatcher."""
+    runtime = GitHubDeliveryRuntime(
+        state_store=state_store, webhook_secret=webhook_secret,
+        tenant_resolver=tenant_resolver,
+        tenant_ids_provider=tenant_ids_provider, handlers=handlers,
+        poll_interval_seconds=poll_interval_seconds, worker_id=worker_id)
+    app.include_router(create_github_webhook_router(runtime.ingress))
+    app.state.github_delivery_runtime = runtime
+    app.add_event_handler("startup", runtime.start)
+    app.add_event_handler("shutdown", runtime.stop)
+    return runtime
