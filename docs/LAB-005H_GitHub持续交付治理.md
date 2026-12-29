@@ -17,7 +17,7 @@
 - 跨 Store 实例重启后可恢复记录。
 - 不保存 token、密钥或环境变量。
 
-当前先用于 GitHub handoff 与 PR snapshot；QualityEvidence、RepairProposal、ChangeManifest、DeliveryReview 和 WorkspaceRecord 尚未全部迁移，不能宣称所有 LAB-005 业务记录已持久化。生产部署还需加密存储卷、备份/恢复、迁移版本、审计日志和并发写入策略。
+当前已接入 RepositoryRegistration、WorkspaceRecord、QualityEvidence、RepairProposal、修复预算计数、ChangeManifest、DeliveryReview、GitHub handoff 与 PR snapshot。各 Manager 通过可选 state_store 参数启用持久化；未注入时仍使用内存模式。生产部署还需加密存储卷、备份/恢复、迁移版本、审计日志和跨进程业务事务策略。
 
 ### 2.2 GitHubHandoffManager 持久化
 可选注入 SQLiteStateStore；保存 handoff 结果，并在重启后通过 tenant + manifest idempotency key 恢复既有记录。注意：SQLite 幂等索引在外部 PR 创建之后写入，因此还不能完全消除“GitHub 创建成功、应用落库前崩溃”的重复创建窗口。生产应采用持久化的 pending 状态、外部请求关联标识与 PR reconciliation。
@@ -65,6 +65,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 
     python -m unittest discover -s tests -p 'test_state_store.py' -v
     python -m unittest discover -s tests -p 'test_github_sync.py' -v
+    python -m unittest discover -s tests -p 'test_lab005_persistence.py' -v
     python -m unittest discover -s tests -v
 
 覆盖：
@@ -88,7 +89,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 
 ## 7. 下一步 LAB-005H-02
 
-1. 持久化 Workspace、QualityEvidence、RepairProposal、ChangeManifest、DeliveryReview。
+1. 为已接入的 Workspace、QualityEvidence、RepairProposal、ChangeManifest、DeliveryReview 增加 schema 版本迁移和部署级备份恢复。
 2. 为 SQLite schema 加 migration_version 和迁移工具。
 3. 设计 GitHub webhook ingress：HMAC SHA-256 验签、X-GitHub-Delivery 去重、时间窗口、body 大小限制。
 4. 建立事件 outbox / retry queue。
