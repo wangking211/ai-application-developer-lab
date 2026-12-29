@@ -11,6 +11,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import PlainTextResponse
 
 from lab_app.agent.github_webhook import GitHubWebhookIngress
 from lab_app.agent.github_webhook_dispatcher import GitHubWebhookDispatcher
@@ -24,11 +25,21 @@ logger = logging.getLogger(__name__)
 class GitHubDeliveryRuntime:
     def __init__(self, *, state_store, webhook_secret: str, tenant_resolver,
                  tenant_ids_provider, handlers: dict, poll_interval_seconds: float = 1.0,
-                 worker_id: str | None = None):
+                 worker_id: str | None = None, heartbeat_interval_seconds: float = 10.0,
+                 lease_seconds: int = 60, alert_handler=None,
+                 alert_cooldown_seconds: int = 300):
         if not callable(tenant_ids_provider):
             raise ValueError("tenant_ids_provider must be callable")
         if not 0.1 <= poll_interval_seconds <= 60:
             raise ValueError("poll_interval_seconds must be between 0.1 and 60")
+        if not 1 <= heartbeat_interval_seconds <= 60:
+            raise ValueError("heartbeat_interval_seconds must be between 1 and 60")
+        if not 5 <= lease_seconds <= 3600 or lease_seconds <= heartbeat_interval_seconds * 2:
+            raise ValueError("lease_seconds must be greater than twice the heartbeat interval")
+        if alert_handler is not None and not callable(alert_handler):
+            raise ValueError("alert_handler must be callable")
+        if not 30 <= alert_cooldown_seconds <= 86400:
+            raise ValueError("alert_cooldown_seconds must be between 30 and 86400")
         self.ingress = GitHubWebhookIngress(
             webhook_secret=webhook_secret, state_store=state_store,
             tenant_resolver=tenant_resolver)
@@ -43,8 +54,14 @@ class GitHubDeliveryRuntime:
         self.poll_interval_seconds = poll_interval_seconds
         self.worker_id = worker_id or f"github-webhook-{uuid.uuid4().hex[:12]}"
         self.instance_id = uuid.uuid4().hex
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds
+        self.lease_seconds = lease_seconds
+        self.alert_handler = alert_handler
+        self.alert_cooldown_seconds = alert_cooldown_seconds
+        self._last_alert_at: dict[str, float] = {}
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._heartbeat_task: asyncio.Task | None = None
 
     def metrics_snapshot(self) -> dict:
         """Return tenant-scoped queue metrics; expose only behind admin auth."""
@@ -82,9 +99,19 @@ class GitHubDeliveryRuntime:
                 status="running", metadata={"backend": "postgresql"})
         self._task = asyncio.create_task(
             self._run_worker(), name=f"{self.worker_id}-dispatcher")
+        self._heartbeat_task = asyncio.create_task(
+            self._run_heartbeat(), name=f"{self.worker_id}-heartbeat")
 
     async def stop(self):
         self._stop.set()
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            try:
+                await self._heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._heartbeat_task = None
         if callable(getattr(self.queue.state_store, "heartbeat_worker", None)):
             self.queue.state_store.heartbeat_worker(
                 worker_id=self.worker_id, instance_id=self.instance_id,
@@ -104,6 +131,52 @@ class GitHubDeliveryRuntime:
                     self.queue.state_store.heartbeat_worker(
                         worker_id=self.worker_id, instance_id=self.instance_id,
                         status="stopped", metadata={"backend": "postgresql"})
+
+    async def _run_heartbeat(self):
+        store = self.queue.state_store
+        while not self._stop.is_set():
+            try:
+                if callable(getattr(store, "heartbeat_worker", None)):
+                    await asyncio.to_thread(
+                        store.heartbeat_worker,
+                        worker_id=self.worker_id, instance_id=self.instance_id,
+                        status="running", metadata={"backend": "postgresql"})
+                if callable(getattr(store, "renew_worker_leases", None)):
+                    await asyncio.to_thread(
+                        store.renew_worker_leases,
+                        worker_id=self.worker_id, lease_seconds=self.lease_seconds)
+                await self._emit_threshold_alerts()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("GitHub delivery heartbeat failed")
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(), timeout=self.heartbeat_interval_seconds)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _emit_threshold_alerts(self):
+        if self.alert_handler is None:
+            return
+        now = asyncio.get_running_loop().time()
+        for tenant_id, metrics in self.metrics_snapshot()["tenants"].items():
+            alerts = []
+            if metrics.get("dead_letter", 0) > 0:
+                alerts.append(("dead_letter_present", metrics["dead_letter"]))
+            if metrics.get("queued", 0) + metrics.get("retry", 0) >= 100:
+                alerts.append(("queue_backlog_high", metrics["queued"] + metrics["retry"]))
+            for alert_type, value in alerts:
+                key = f"{tenant_id}:{alert_type}"
+                if now - self._last_alert_at.get(key, 0) < self.alert_cooldown_seconds:
+                    continue
+                payload = {"tenant_id": tenant_id, "alert_type": alert_type,
+                           "value": value, "worker_id": self.worker_id}
+                try:
+                    await asyncio.to_thread(self.alert_handler, payload)
+                    self._last_alert_at[key] = now
+                except Exception:
+                    logger.exception("GitHub delivery alert handler failed")
 
     async def _run_worker(self):
         while not self._stop.is_set():
@@ -146,13 +219,18 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
                                     poll_interval_seconds: float = 1.0,
                                     worker_id: str | None = None,
                                     admin_authorizer=None,
-                                    replay_authorizer=None):
+                                    replay_authorizer=None,
+                                    heartbeat_interval_seconds: float = 10.0,
+                                    lease_seconds: int = 60,
+                                    alert_handler=None):
     """Mount POST /webhooks/github and manage the background dispatcher."""
     runtime = GitHubDeliveryRuntime(
         state_store=state_store, webhook_secret=webhook_secret,
         tenant_resolver=tenant_resolver,
         tenant_ids_provider=tenant_ids_provider, handlers=handlers,
-        poll_interval_seconds=poll_interval_seconds, worker_id=worker_id)
+        poll_interval_seconds=poll_interval_seconds, worker_id=worker_id,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
+        lease_seconds=lease_seconds, alert_handler=alert_handler)
     app.include_router(create_github_webhook_router(runtime.ingress))
     # Metrics are intentionally absent unless the host supplies an explicit
     # authentication/authorization dependency. Never expose tenant queue state
@@ -165,6 +243,15 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
         @admin_router.get("/admin/github-delivery/metrics")
         def github_delivery_metrics(_principal=Depends(admin_authorizer)):
             return runtime.metrics_snapshot()
+
+        @admin_router.get("/admin/github-delivery/metrics/prometheus",
+                          response_class=PlainTextResponse)
+        def github_delivery_prometheus_metrics(_principal=Depends(admin_authorizer)):
+            store = runtime.queue.state_store
+            if not callable(getattr(store, "prometheus_metrics", None)):
+                return PlainTextResponse("", status_code=501)
+            return PlainTextResponse(store.prometheus_metrics(),
+                                     media_type="text/plain; version=0.0.4")
 
         @admin_router.get("/admin/github-delivery/workers")
         def github_delivery_workers(_principal=Depends(admin_authorizer)):
