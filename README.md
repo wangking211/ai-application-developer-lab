@@ -200,3 +200,12 @@ python -m unittest discover -s tests -p 'test_quality.py' -v
 ```
 
 - LAB-005E：测试证据分析、质量门禁与有界自动修复规划
+
+## LAB-005F Git 变更集与独立交付审核
+生成 Worktree 变更清单、Diff SHA-256、未跟踪文件哈希，并将质量证据与独立审核记录关联。作者不能批准自己的变更；质量门禁不通过不能批准。当前只读，不执行 add/commit/push/PR/merge/release；记录仍为内存教学实现。详见 `docs/LAB-005F_Git变更集与独立交付审核.md`。
+
+```bash
+python -m unittest discover -s tests -p 'test_git_delivery.py' -v
+```
+
+- LAB-005F：Git 变更集、交付清单与独立代码审核
