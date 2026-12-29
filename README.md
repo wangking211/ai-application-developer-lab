@@ -283,3 +283,16 @@ PostgreSQL 后端新增：
 默认 heartbeat 10 秒、lease 60 秒；租约必须大于心跳间隔两倍。租约续期不等于 exactly-once，业务 handler 仍需实现幂等和下游 fencing/reconciliation。
 
 详见 `docs/LAB-005H-07_独立心跳Prometheus与保留策略.md`。
+
+
+## LAB-005H-08 交付管理与安全治理
+
+- 管理 API 增加租户级 fail-closed 授权：普通管理员仅访问 principal 授权的 tenant，平台管理员需显式声明 `is_platform_admin=true`。
+- Dead Letter 重放必须提交 8–1000 字符原因，重放状态变更与审计事件在同一 PostgreSQL 事务提交。
+- 新增 `github_delivery_audit` 表和租户级审计查询接口。
+- Dead Letter API 只返回运维摘要字段，不返回完整 Webhook payload。
+- 新增 Grafana 仪表盘：`observability/grafana/github-delivery-overview.json`。
+- 新增 Prometheus 安全抓取配置示例：`observability/prometheus/github-delivery-scrape.example.yml`。
+- 新增说明：`docs/LAB-005H-08_交付管理与安全治理.md`。
+
+管理 API 依赖宿主应用注入真实 SSO/OIDC 身份验证与 tenant-scoped RBAC。审计表为应用追加式记录，生产环境还应配置数据库权限与外部不可变审计归档。本阶段没有交付独立 Web 管理前端。
