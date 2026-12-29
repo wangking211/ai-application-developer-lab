@@ -60,6 +60,40 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
             worker_id="worker-a", error="temporary")
         self.assertEqual(event["status"], "dead_letter")
 
+    def test_worker_heartbeat_reports_online_then_stopped(self):
+        self.store.heartbeat_worker(
+            worker_id="worker-heartbeat-test", instance_id="instance-a",
+            status="running", metadata={"backend": "postgresql"})
+        workers = self.store.list_worker_heartbeats(stale_after_seconds=30)
+        match = next(w for w in workers if w["worker_id"] == "worker-heartbeat-test")
+        self.assertEqual(match["status"], "running")
+        self.store.heartbeat_worker(
+            worker_id="worker-heartbeat-test", instance_id="instance-a",
+            status="stopped")
+        workers = self.store.list_worker_heartbeats(stale_after_seconds=30)
+        match = next(w for w in workers if w["worker_id"] == "worker-heartbeat-test")
+        self.assertEqual(match["status"], "stopped")
+
+    def test_dead_letter_list_and_audited_replay(self):
+        queue = PostgresGitHubWebhookQueue(
+            self.store, max_attempts=1, lease_seconds=10)
+        queue.claim_next(tenant_id=self.tenant, worker_id="worker-a")
+        queue.retry(tenant_id=self.tenant, delivery_id=self.delivery,
+                    worker_id="worker-a", error="failed permanently")
+        items = self.store.list_dead_letter_events(tenant_id=self.tenant)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["delivery_id"], self.delivery)
+        replayed = self.store.replay_dead_letter_event(
+            tenant_id=self.tenant, delivery_id=self.delivery,
+            approved_by="admin@example.test")
+        self.assertEqual(replayed["status"], "queued")
+        self.assertEqual(replayed["attempts"], 0)
+        self.assertEqual(replayed["replayed_by"], "admin@example.test")
+        with self.assertRaises(ValueError):
+            self.store.replay_dead_letter_event(
+                tenant_id=self.tenant, delivery_id=self.delivery,
+                approved_by="admin@example.test")
+
     def test_state_store_is_tenant_scoped_and_idempotent(self):
         self.assertEqual(
             self.store.get_by_idempotency_key(
