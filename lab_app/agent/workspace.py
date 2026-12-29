@@ -282,6 +282,15 @@ def build_workspace_tool_router(manager: WorkspaceManager,
     if not isinstance(manager, WorkspaceManager):
         raise ValueError("WorkspaceManager is required")
     registry = workspaces if workspaces is not None else {}
+    if not isinstance(registry, dict) or not registry:
+        raise ValueError("workspace registry must contain at least one assigned workspace")
+    allowed_tenants = tuple(sorted({
+        item.get("tenant_id") for item in registry.values()
+        if isinstance(item, dict) and isinstance(item.get("tenant_id"), str)
+        and item.get("tenant_id")
+    }))
+    if not allowed_tenants:
+        raise ValueError("workspace registry has no valid tenant assignments")
     router = ToolRouter(max_calls_per_actor=100, max_executions=2000)
 
     def lookup(actor, workspace_id):
@@ -315,22 +324,22 @@ def build_workspace_tool_router(manager: WorkspaceManager,
         "workspace_read_file", "Read a bounded UTF-8 file in an owned worktree",
         read, {"workspace_id": str, "relative_path": str},
         required_roles=("developer", "engineering_lead", "reviewer"),
-        with_actor=True, allow_idempotency=False))
+        with_actor=True, allow_idempotency=False, allowed_tenants=allowed_tenants))
     router.register(ToolDefinition(
         "workspace_git_status", "Read Git status and diff summary for an owned worktree",
         status, {"workspace_id": str},
         required_roles=("developer", "engineering_lead", "reviewer"),
-        with_actor=True, allow_idempotency=False))
+        with_actor=True, allow_idempotency=False, allowed_tenants=allowed_tenants))
     router.register(ToolDefinition(
         "workspace_write_file", "Write a bounded UTF-8 file in an owned worktree",
         write, {"workspace_id": str, "relative_path": str, "content": str},
         required_roles=("developer", "engineering_lead"),
-        risk_level="high", with_actor=True, allow_idempotency=False))
+        risk_level="high", with_actor=True, allow_idempotency=False, allowed_tenants=allowed_tenants))
     router.register(ToolDefinition(
         "workspace_remove", "Remove an owned isolated worktree and its task branch",
         remove, {"workspace_id": str},
         required_roles=("engineering_lead",), risk_level="high",
-        with_actor=True, allow_idempotency=False))
+        with_actor=True, allow_idempotency=False, allowed_tenants=allowed_tenants))
     return router
 
 
