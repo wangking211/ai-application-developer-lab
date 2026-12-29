@@ -57,6 +57,19 @@ class PostgresStateStore:
                 ON state_records(tenant_id, updated_at)
                 WHERE namespace = 'github_webhook_events'
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS github_worker_heartbeats (
+                    worker_id TEXT PRIMARY KEY,
+                    instance_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    last_seen_at TIMESTAMPTZ NOT NULL,
+                    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_github_worker_heartbeat_seen
+                ON github_worker_heartbeats(last_seen_at DESC)
+            """)
 
     def _connect(self):
         return self._psycopg.connect(
@@ -221,6 +234,89 @@ class PostgresStateStore:
                     WHERE tenant_id=%s AND namespace='github_webhook_events' AND record_id=%s
                 """, (json.dumps(event, ensure_ascii=False), tenant_id, delivery_id))
                 return event
+
+    def heartbeat_worker(self, *, worker_id: str, instance_id: str,
+                         status: str, metadata: dict | None = None) -> dict:
+        if not worker_id or len(worker_id) > 128:
+            raise ValueError("worker_id is required and must be <=128 characters")
+        if not instance_id or len(instance_id) > 128:
+            raise ValueError("instance_id is required and must be <=128 characters")
+        if status not in {"running", "stopping", "stopped"}:
+            raise ValueError("invalid worker status")
+        safe_metadata = metadata or {}
+        if not isinstance(safe_metadata, dict):
+            raise ValueError("metadata must be an object")
+        encoded = json.dumps(safe_metadata, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute("""
+                INSERT INTO github_worker_heartbeats
+                    (worker_id,instance_id,status,last_seen_at,metadata)
+                VALUES(%s,%s,%s,now(),%s::jsonb)
+                ON CONFLICT(worker_id) DO UPDATE SET
+                    instance_id=EXCLUDED.instance_id,status=EXCLUDED.status,
+                    last_seen_at=now(),metadata=EXCLUDED.metadata
+            """, (worker_id, instance_id, status, encoded))
+        return {"worker_id": worker_id, "instance_id": instance_id, "status": status}
+
+    def list_worker_heartbeats(self, *, stale_after_seconds: int = 30) -> list[dict]:
+        if not 5 <= stale_after_seconds <= 3600:
+            raise ValueError("stale_after_seconds must be between 5 and 3600")
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT worker_id,instance_id,status,last_seen_at,metadata,
+                    (last_seen_at < now() - (%s * interval '1 second')) AS stale
+                FROM github_worker_heartbeats ORDER BY last_seen_at DESC
+            """, (stale_after_seconds,)).fetchall()
+        return [{
+            "worker_id": row["worker_id"], "instance_id": row["instance_id"],
+            "status": "offline" if row["stale"] and row["status"] == "running" else row["status"],
+            "last_seen_at": row["last_seen_at"].isoformat(),
+            "metadata": row["metadata"],
+        } for row in rows]
+
+    def list_dead_letter_events(self, *, tenant_id: str, limit: int = 100) -> list[dict]:
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT record_id,payload_json,created_at,updated_at
+                FROM state_records
+                WHERE tenant_id=%s AND namespace='github_webhook_events'
+                  AND payload_json->>'status'='dead_letter'
+                ORDER BY updated_at DESC LIMIT %s
+            """, (tenant_id, limit)).fetchall()
+        return [{"delivery_id": row["record_id"], "event": row["payload_json"],
+                 "updated_at": row["updated_at"].isoformat()} for row in rows]
+
+    def replay_dead_letter_event(self, *, tenant_id: str, delivery_id: str,
+                                 approved_by: str) -> dict:
+        if not isinstance(approved_by, str) or not approved_by.strip():
+            raise ValueError("approved_by is required for audited replay")
+        with self._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT payload_json FROM state_records
+                    WHERE tenant_id=%s AND namespace='github_webhook_events'
+                      AND record_id=%s FOR UPDATE
+                """, (tenant_id, delivery_id)).fetchone()
+                if row is None:
+                    raise KeyError("webhook event not found")
+                event = row["payload_json"]
+                if event.get("status") != "dead_letter":
+                    raise ValueError("only dead-letter events can be replayed")
+                event["status"] = "queued"
+                event["attempts"] = 0
+                event["available_at"] = datetime.now(timezone.utc).isoformat()
+                event["lease_until"] = None
+                event["worker_id"] = None
+                event["last_error"] = None
+                event["replayed_at"] = datetime.now(timezone.utc).isoformat()
+                event["replayed_by"] = approved_by.strip()
+                conn.execute("""
+                    UPDATE state_records SET payload_json=%s::jsonb,updated_at=now()
+                    WHERE tenant_id=%s AND namespace='github_webhook_events' AND record_id=%s
+                """, (json.dumps(event, ensure_ascii=False), tenant_id, delivery_id))
+        return event
 
     def webhook_queue_metrics(self, *, tenant_id: str) -> dict:
         with self._connect() as conn:
