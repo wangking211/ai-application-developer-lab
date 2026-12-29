@@ -64,6 +64,8 @@ class GitDeliveryTests(unittest.TestCase):
         self.assertEqual(result["branch"], self.workspace["branch"])
         self.assertEqual(result["base_commit"], self.workspace["base_commit"])
         self.assertEqual(len(result["diff_sha256"]), 64)
+        self.assertEqual(len(result["change_set_sha256"]), 64)
+        self.assertNotEqual(result["diff_sha256"], result["change_set_sha256"])
         self.assertTrue(result["changed_files"])
         self.assertEqual(result["untracked_files"][0]["path"], "notes.md")
         self.assertEqual(result["status"], "draft")
