@@ -1,0 +1,7 @@
+{
+  "dataset_version": "1.0",
+  "cases": [
+    {"query_id":"q-rag-01","tenant_id":"school-a","user_id":"student-01","roles":["student"],"query":"RAG retrieval augmented generation","relevant_document_ids":["rag-intro"]},
+    {"query_id":"q-agent-01","tenant_id":"school-a","user_id":"teacher-01","roles":["teacher"],"query":"agent tool execution","relevant_document_ids":["agent-tools"]}
+  ]
+}
