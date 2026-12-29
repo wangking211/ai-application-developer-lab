@@ -182,3 +182,12 @@ python -m unittest discover -s tests -p 'test_coding_agent.py' -v
 ```
 
 - LAB-005C：真实 AI 编程 Agent 接入与受控执行（教学运行器，需外部沙箱才能用于生产）
+
+## LAB-005D 容器化代码测试沙箱
+使用管理员登记的 digest-pinned test profile，在受限容器中执行测试；默认关闭网络、只读根文件系统、移除 capabilities、限制资源，并通过 ToolRouter 高风险审批。当前为教学级容器启动器，生产部署必须使用 rootless runtime 并落实宿主机沙箱策略。详见 `docs/LAB-005D_容器化代码测试沙箱与自动化质量验证.md`。
+
+```bash
+python -m unittest discover -s tests -p 'test_sandbox.py' -v
+```
+
+- LAB-005D：容器化代码测试沙箱与自动化质量验证（受控测试 profile）
