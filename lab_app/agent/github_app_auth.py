@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import re
 import threading
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -22,8 +23,10 @@ class GitHubAppInstallationTokenProvider:
     def __init__(self, *, app_id: str, installation_id: str,
                  private_key_provider, transport=None,
                  api_root: str = API_ROOT, timeout_seconds: int = 15):
-        if not str(app_id).strip() or not str(installation_id).strip():
-            raise ValueError("GitHub App ID and installation ID are required")
+        if (not isinstance(app_id, (str, int)) or not re.fullmatch(r"[0-9]+", str(app_id))
+                or not isinstance(installation_id, (str, int))
+                or not re.fullmatch(r"[0-9]+", str(installation_id))):
+            raise ValueError("GitHub App ID and installation ID must be numeric identifiers")
         if not callable(private_key_provider):
             raise ValueError("private_key_provider must be callable")
         if not 1 <= timeout_seconds <= 60:
