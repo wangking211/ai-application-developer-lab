@@ -234,10 +234,11 @@ def evaluate_quality_gate(evidence: QualityEvidence,
 class QualityManager:
     """Build bounded evidence records and reviewable repair proposals."""
 
-    def __init__(self, *, max_repair_attempts: int = 3):
+    def __init__(self, *, max_repair_attempts: int = 3, state_store=None):
         if max_repair_attempts < 0 or max_repair_attempts > MAX_REPAIR_ATTEMPTS:
             raise ValueError("max_repair_attempts must be between 0 and 5")
         self.max_repair_attempts = max_repair_attempts
+        self.state_store = state_store
         self.evidence: dict[str, QualityEvidence] = {}
         self.proposals: dict[str, RepairProposal] = {}
         self._attempts: dict[tuple[str, str, str], int] = {}
@@ -286,17 +287,38 @@ class QualityManager:
         )
         evaluate_quality_gate(evidence, thresholds or QualityThresholds())
         self.evidence[evidence.evidence_id] = evidence
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="quality_evidence",
+                record_id=evidence.evidence_id, payload=asdict(evidence))
         return asdict(evidence)
 
     def create_repair_proposal(self, *, evidence_id: str, tenant_id: str,
                                instructions: str | None = None) -> dict:
         evidence = self.evidence.get(evidence_id)
+        if evidence is None and self.state_store is not None:
+            try:
+                payload = self.state_store.get(
+                    tenant_id=tenant_id, namespace="quality_evidence",
+                    record_id=evidence_id)
+                evidence = QualityEvidence(**payload)
+                self.evidence[evidence_id] = evidence
+            except KeyError:
+                evidence = None
         if evidence is None or evidence.tenant_id != tenant_id:
             raise PermissionError("quality evidence is not available to this tenant")
         if evidence.gate_status != "blocked":
             raise ValueError("repair proposal is only available for blocked quality gates")
         key = (tenant_id, evidence.workspace_id, evidence.repair_cycle_id)
         attempt = self._attempts.get(key, 0)
+        attempt_record_id = f"{evidence.workspace_id}:{evidence.repair_cycle_id}"
+        if self.state_store is not None and key not in self._attempts:
+            try:
+                attempt = int(self.state_store.get(
+                    tenant_id=tenant_id, namespace="quality_repair_attempts",
+                    record_id=attempt_record_id)["attempts"])
+            except KeyError:
+                attempt = 0
         if attempt >= self.max_repair_attempts:
             raise RuntimeError("repair attempt budget exhausted")
         if instructions is not None and (
@@ -305,6 +327,10 @@ class QualityManager:
             raise ValueError("repair instructions must be at most 8 KiB")
         attempt += 1
         self._attempts[key] = attempt
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="quality_repair_attempts",
+                record_id=attempt_record_id, payload={"attempts": attempt})
         affected = [d["test_id"] for d in evidence.diagnostics]
         title = f"Repair failed tests for run {evidence.test_run_id}"
         default = (
@@ -329,16 +355,36 @@ class QualityManager:
             source_report_sha256=evidence.report_sha256,
         )
         self.proposals[proposal.proposal_id] = proposal
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="quality_repair_proposals",
+                record_id=proposal.proposal_id, payload=asdict(proposal))
         return asdict(proposal)
 
     def get_evidence(self, evidence_id: str, tenant_id: str) -> dict:
         item = self.evidence.get(evidence_id)
+        if item is None and self.state_store is not None:
+            try:
+                item = QualityEvidence(**self.state_store.get(
+                    tenant_id=tenant_id, namespace="quality_evidence",
+                    record_id=evidence_id))
+                self.evidence[evidence_id] = item
+            except KeyError:
+                item = None
         if item is None or item.tenant_id != tenant_id:
             raise PermissionError("quality evidence is not available to this tenant")
         return asdict(item)
 
     def get_proposal(self, proposal_id: str, tenant_id: str) -> dict:
         item = self.proposals.get(proposal_id)
+        if item is None and self.state_store is not None:
+            try:
+                item = RepairProposal(**self.state_store.get(
+                    tenant_id=tenant_id, namespace="quality_repair_proposals",
+                    record_id=proposal_id))
+                self.proposals[proposal_id] = item
+            except KeyError:
+                item = None
         if item is None or item.tenant_id != tenant_id:
             raise PermissionError("repair proposal is not available to this tenant")
         return asdict(item)
