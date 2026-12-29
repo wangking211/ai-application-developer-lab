@@ -220,7 +220,7 @@ python -m unittest discover -s tests -p 'test_github_handoff.py' -v
 - LAB-005G：GitHub PR 受控交付
 
 ## LAB-005H GitHub 持续交付治理（阶段一）
-新增 tenant-scoped SQLiteStateStore（WAL、复合主键、幂等键、重启恢复），已接入 RepositoryRegistration、WorkspaceRecord、QualityEvidence、RepairProposal、修复预算、ChangeManifest、DeliveryReview、GitHub Handoff 与只读 PR/Review/Review Thread/CI 快照持久化。新增 GitHub App REST/GraphQL 只读 Provider（由服务端安全注入 installation token）、PR Review/Thread/CI 查询，以及 Webhook HMAC-SHA256 验签、租户映射、delivery ID 去重、持久化重试队列和死信状态。HTTP ingress/业务事件消费者、token 签发运行时仍需部署接入；当前 branch protection API 对本连接返回 403，必须保持 unknown。详见 `docs/LAB-005H_GitHub持续交付治理.md`。
+新增 tenant-scoped SQLiteStateStore（WAL、复合主键、幂等键、重启恢复），已接入 RepositoryRegistration、WorkspaceRecord、QualityEvidence、RepairProposal、修复预算、ChangeManifest、DeliveryReview、GitHub Handoff 与只读 PR/Review/Review Thread/CI 快照持久化。新增 GitHub App REST/GraphQL 只读 Provider（由服务端安全注入 installation token）、PR Review/Thread/CI 查询，以及 Webhook HMAC-SHA256 验签、租户映射、delivery ID 去重、持久化重试队列和死信状态。新增可挂载的 FastAPI `POST /webhooks/github` 路由及事件 Dispatcher。生产部署仍需注入 secret manager、Installation Token provider、租户映射与真实业务 handlers；当前 branch protection API 对本连接返回 403，必须保持 unknown。详见 `docs/LAB-005H_GitHub持续交付治理.md`。
 
 ```bash
 python -m unittest discover -s tests -p 'test_state_store.py' -v
