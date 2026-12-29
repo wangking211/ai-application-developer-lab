@@ -40,7 +40,7 @@ class TestProfile:
     def validate(self) -> None:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", self.profile_id):
             raise ValueError("invalid test profile id")
-        if not re.fullmatch(r"[^\\s]+@sha256:[a-f0-9]{64}", self.image) or self.image.startswith("-"):
+        if not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", self.image) or self.image.startswith("-"):
             raise ValueError("container image must be pinned by sha256 digest")
         if not self.argv or any(not isinstance(arg, str) or not arg for arg in self.argv):
             raise ValueError("test profile argv must be a non-empty fixed string list")
