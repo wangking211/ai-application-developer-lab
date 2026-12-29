@@ -359,19 +359,44 @@ def run_software_team(request: SoftwareProjectRequest | dict[str, Any]) -> dict[
     }
 
 
+def verify_artifact_integrity(artifact: dict[str, Any]) -> bool:
+    """Verify that an Artifact's current JSON content matches its stored digest."""
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("content"), dict):
+        return False
+    digest = artifact.get("content_sha256")
+    if not isinstance(digest, str) or len(digest) != 64:
+        return False
+    try:
+        canonical = json.dumps(artifact["content"], ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return sha256(canonical.encode("utf-8")).hexdigest() == digest
+
+
 def decide_software_delivery(result: dict[str, Any], reviewer: dict[str, Any], *,
                              approved: bool, comment: str = "") -> dict[str, Any]:
-    """Apply a same-tenant, independent human decision to a generated delivery."""
+    """Apply a same-tenant, independent human decision to an intact delivery."""
     if not isinstance(result, dict) or not isinstance(result.get("review_gate"), dict):
         raise ValueError("software team result with review_gate is required")
     gate_data = result["review_gate"]
     gate = SoftwareReviewGate(**gate_data)
+    artifacts = result.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise ValueError("delivery artifacts are required")
+    # Validate the entire package before mutating the review state.
+    for artifact in artifacts:
+        if (not isinstance(artifact, dict)
+                or artifact.get("tenant_id") != gate.tenant_id
+                or artifact.get("run_id") != gate.run_id
+                or not verify_artifact_integrity(artifact)):
+            raise ValueError("artifact ownership or content integrity check failed")
+    if not isinstance(result.get("delivery"), dict):
+        raise ValueError("delivery manifest is required")
     decision = gate.decide(reviewer, approved=approved, comment=comment)
     result["review_gate"] = decision
     target_status = "approved" if approved else "rejected"
-    for artifact in result.get("artifacts", []):
-        if artifact.get("tenant_id") != gate.tenant_id or artifact.get("run_id") != gate.run_id:
-            raise ValueError("artifact does not belong to this delivery")
+    for artifact in artifacts:
         artifact["status"] = target_status
     result["delivery"]["delivery_status"] = (
         "approved_for_next_stage" if approved else "rejected"
