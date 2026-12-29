@@ -1,0 +1,138 @@
+"""LAB-005H: durable, tenant-scoped SQLite state primitives.
+
+Stores application metadata only. Never persist credentials, access tokens, or
+raw secret-bearing environment values. Use a dedicated encrypted volume and
+database backup policy in production.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+
+class SQLiteStateStore:
+    def __init__(self, database_path: str | Path):
+        path = Path(database_path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.database_path = str(path)
+        self._lock = threading.RLock()
+        with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS state_records (
+                    tenant_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (tenant_id, namespace, record_id)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS idempotency_records (
+                    tenant_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (tenant_id, namespace, idempotency_key),
+                    FOREIGN KEY (tenant_id, namespace, record_id)
+                      REFERENCES state_records(tenant_id, namespace, record_id)
+                      ON DELETE CASCADE
+                )
+            """)
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_state_namespace_updated
+                ON state_records(tenant_id, namespace, updated_at)
+            """)
+
+    def _connect(self):
+        db = sqlite3.connect(self.database_path, timeout=10, isolation_level="IMMEDIATE")
+        db.row_factory = sqlite3.Row
+        return db
+
+    @staticmethod
+    def _validate(value: str, name: str) -> str:
+        if not isinstance(value, str) or not value.strip() or len(value) > 256:
+            raise ValueError(f"{name} must be a non-empty string up to 256 characters")
+        return value.strip()
+
+    def put(self, *, tenant_id: str, namespace: str, record_id: str,
+            payload: dict[str, Any], idempotency_key: str | None = None) -> dict:
+        tenant_id = self._validate(tenant_id, "tenant_id")
+        namespace = self._validate(namespace, "namespace")
+        record_id = self._validate(record_id, "record_id")
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("state payload exceeds 2 MiB")
+        if idempotency_key is not None:
+            idempotency_key = self._validate(idempotency_key, "idempotency_key")
+        with self._lock, self._connect() as db:
+            if idempotency_key:
+                row = db.execute(
+                    "SELECT record_id FROM idempotency_records WHERE tenant_id=? AND namespace=? AND idempotency_key=?",
+                    (tenant_id, namespace, idempotency_key),
+                ).fetchone()
+                if row and row["record_id"] != record_id:
+                    raise ValueError("idempotency key is already bound to another record")
+            db.execute("""
+                INSERT INTO state_records(tenant_id,namespace,record_id,payload_json)
+                VALUES(?,?,?,?)
+                ON CONFLICT(tenant_id,namespace,record_id) DO UPDATE SET
+                  payload_json=excluded.payload_json, updated_at=CURRENT_TIMESTAMP
+            """, (tenant_id, namespace, record_id, encoded))
+            if idempotency_key:
+                db.execute("""
+                    INSERT OR IGNORE INTO idempotency_records
+                    (tenant_id,namespace,idempotency_key,record_id) VALUES(?,?,?,?)
+                """, (tenant_id, namespace, idempotency_key, record_id))
+        return {"tenant_id": tenant_id, "namespace": namespace, "record_id": record_id}
+
+    def get(self, *, tenant_id: str, namespace: str, record_id: str) -> dict:
+        with self._lock, self._connect() as db:
+            row = db.execute(
+                "SELECT payload_json FROM state_records WHERE tenant_id=? AND namespace=? AND record_id=?",
+                (tenant_id, namespace, record_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError("state record not found")
+        return json.loads(row["payload_json"])
+
+    def get_by_idempotency_key(self, *, tenant_id: str, namespace: str,
+                               idempotency_key: str) -> tuple[str, dict] | None:
+        with self._lock, self._connect() as db:
+            row = db.execute("""
+                SELECT s.record_id,s.payload_json
+                FROM idempotency_records i JOIN state_records s
+                USING(tenant_id,namespace,record_id)
+                WHERE i.tenant_id=? AND i.namespace=? AND i.idempotency_key=?
+            """, (tenant_id, namespace, idempotency_key)).fetchone()
+        if row is None:
+            return None
+        return row["record_id"], json.loads(row["payload_json"])
+
+    def list(self, *, tenant_id: str, namespace: str, limit: int = 100) -> list[dict]:
+        if not isinstance(limit, int) or limit < 1 or limit > 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._lock, self._connect() as db:
+            rows = db.execute("""
+                SELECT record_id,payload_json FROM state_records
+                WHERE tenant_id=? AND namespace=? ORDER BY updated_at DESC LIMIT ?
+            """, (tenant_id, namespace, limit)).fetchall()
+        return [{"record_id": row["record_id"], "payload": json.loads(row["payload_json"])}
+                for row in rows]
+
+    def delete(self, *, tenant_id: str, namespace: str, record_id: str) -> bool:
+        with self._lock, self._connect() as db:
+            cursor = db.execute(
+                "DELETE FROM state_records WHERE tenant_id=? AND namespace=? AND record_id=?",
+                (tenant_id, namespace, record_id),
+            )
+            return cursor.rowcount == 1
