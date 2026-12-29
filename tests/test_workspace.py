@@ -86,6 +86,25 @@ class WorkspaceTests(unittest.TestCase):
                 self.manager.read_file(workspace_id=self.record["workspace_id"],
                                         tenant_id="tenant-a", relative_path=path)
 
+    def test_symlinked_workspace_parent_is_rejected(self):
+        root = self.base / "symlink-root"
+        root.mkdir()
+        outside = self.base / "outside-workspaces"
+        outside.mkdir()
+        (root / "tenant-a").symlink_to(outside, target_is_directory=True)
+        manager = WorkspaceManager(root)
+        manager.register_repository(
+            repository_id="repo-1", tenant_id="tenant-a",
+            project_id="project-a", local_path=self.repo,
+            default_branch="main",
+        )
+        with self.assertRaises(PermissionError):
+            manager.create_worktree(
+                repository_id="repo-1", tenant_id="tenant-a",
+                project_id="project-a", task_id="symlink-attack",
+            )
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_symlink_escape_is_rejected(self):
         outside = self.base / "outside.txt"
         outside.write_text("secret", encoding="utf-8")
