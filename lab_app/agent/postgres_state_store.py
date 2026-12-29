@@ -1,0 +1,275 @@
+"""LAB-005H-05: PostgreSQL-backed tenant state and atomic webhook queue.
+
+Requires psycopg 3. Queue claiming uses SELECT ... FOR UPDATE SKIP LOCKED so
+multiple worker processes cannot claim the same event concurrently.
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+
+class PostgresStateStore:
+    def __init__(self, dsn: str, *, connect_timeout: int = 5):
+        if not isinstance(dsn, str) or not dsn.strip():
+            raise ValueError("PostgreSQL DSN is required")
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise RuntimeError("Install psycopg[binary] to use PostgresStateStore") from exc
+        self._psycopg = psycopg
+        self._dict_row = dict_row
+        self._dsn = dsn
+        self._connect_timeout = connect_timeout
+        with self._connect() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS state_records (
+                    tenant_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    payload_json JSONB NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (tenant_id, namespace, record_id)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS idempotency_records (
+                    tenant_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (tenant_id, namespace, idempotency_key),
+                    FOREIGN KEY (tenant_id, namespace, record_id)
+                      REFERENCES state_records(tenant_id, namespace, record_id)
+                      ON DELETE CASCADE
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_state_namespace_updated
+                ON state_records(tenant_id, namespace, updated_at DESC)
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_webhook_queue_ready
+                ON state_records(tenant_id, updated_at)
+                WHERE namespace = 'github_webhook_events'
+            """)
+
+    def _connect(self):
+        return self._psycopg.connect(
+            self._dsn, connect_timeout=self._connect_timeout,
+            row_factory=self._dict_row)
+
+    @staticmethod
+    def _validate(value: str, name: str) -> str:
+        if not isinstance(value, str) or not value.strip() or len(value) > 256:
+            raise ValueError(f"{name} must be a non-empty string up to 256 characters")
+        return value.strip()
+
+    def put(self, *, tenant_id: str, namespace: str, record_id: str,
+            payload: dict[str, Any], idempotency_key: str | None = None) -> dict:
+        tenant_id = self._validate(tenant_id, "tenant_id")
+        namespace = self._validate(namespace, "namespace")
+        record_id = self._validate(record_id, "record_id")
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("state payload exceeds 2 MiB")
+        if idempotency_key is not None:
+            idempotency_key = self._validate(idempotency_key, "idempotency_key")
+        with self._connect() as conn:
+            with conn.transaction():
+                if idempotency_key:
+                    row = conn.execute("""
+                        SELECT record_id FROM idempotency_records
+                        WHERE tenant_id=%s AND namespace=%s AND idempotency_key=%s
+                        FOR UPDATE
+                    """, (tenant_id, namespace, idempotency_key)).fetchone()
+                    if row and row["record_id"] != record_id:
+                        raise ValueError("idempotency key is already bound to another record")
+                conn.execute("""
+                    INSERT INTO state_records(tenant_id,namespace,record_id,payload_json)
+                    VALUES(%s,%s,%s,%s::jsonb)
+                    ON CONFLICT(tenant_id,namespace,record_id) DO UPDATE SET
+                      payload_json=EXCLUDED.payload_json, updated_at=now()
+                """, (tenant_id, namespace, record_id, encoded))
+                if idempotency_key:
+                    conn.execute("""
+                        INSERT INTO idempotency_records
+                        (tenant_id,namespace,idempotency_key,record_id)
+                        VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING
+                    """, (tenant_id, namespace, idempotency_key, record_id))
+        return {"tenant_id": tenant_id, "namespace": namespace, "record_id": record_id}
+
+    def get(self, *, tenant_id: str, namespace: str, record_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute("""
+                SELECT payload_json FROM state_records
+                WHERE tenant_id=%s AND namespace=%s AND record_id=%s
+            """, (tenant_id, namespace, record_id)).fetchone()
+        if row is None:
+            raise KeyError("state record not found")
+        return row["payload_json"]
+
+    def get_by_idempotency_key(self, *, tenant_id: str, namespace: str,
+                               idempotency_key: str) -> tuple[str, dict] | None:
+        with self._connect() as conn:
+            row = conn.execute("""
+                SELECT s.record_id,s.payload_json
+                FROM idempotency_records i JOIN state_records s
+                USING(tenant_id,namespace,record_id)
+                WHERE i.tenant_id=%s AND i.namespace=%s AND i.idempotency_key=%s
+            """, (tenant_id, namespace, idempotency_key)).fetchone()
+        return None if row is None else (row["record_id"], row["payload_json"])
+
+    def list(self, *, tenant_id: str, namespace: str, limit: int = 100) -> list[dict]:
+        if not isinstance(limit, int) or limit < 1 or limit > 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT record_id,payload_json FROM state_records
+                WHERE tenant_id=%s AND namespace=%s
+                ORDER BY updated_at DESC LIMIT %s
+            """, (tenant_id, namespace, limit)).fetchall()
+        return [{"record_id": r["record_id"], "payload": r["payload_json"]} for r in rows]
+
+    def delete(self, *, tenant_id: str, namespace: str, record_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("""
+                DELETE FROM state_records
+                WHERE tenant_id=%s AND namespace=%s AND record_id=%s
+            """, (tenant_id, namespace, record_id))
+            return row.rowcount == 1
+
+    def claim_webhook_event(self, *, tenant_id: str, worker_id: str,
+                            lease_seconds: int, max_attempts: int) -> dict | None:
+        now = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT record_id,payload_json
+                    FROM state_records
+                    WHERE tenant_id=%s AND namespace='github_webhook_events'
+                      AND (
+                        (payload_json->>'status' IN ('queued','retry')
+                         AND COALESCE((payload_json->>'available_at')::timestamptz,
+                                      '-infinity'::timestamptz) <= %s)
+                        OR
+                        (payload_json->>'status'='processing'
+                         AND COALESCE((payload_json->>'lease_until')::timestamptz,
+                                      '-infinity'::timestamptz) <= %s)
+                      )
+                    ORDER BY created_at ASC
+                    FOR UPDATE SKIP LOCKED LIMIT 1
+                """, (tenant_id, now, now)).fetchone()
+                if row is None:
+                    return None
+                event = row["payload_json"]
+                if int(event.get("attempts", 0)) >= max_attempts:
+                    event["status"] = "dead_letter"
+                    event["lease_until"] = None
+                else:
+                    event["status"] = "processing"
+                    event["attempts"] = int(event.get("attempts", 0)) + 1
+                    event["worker_id"] = worker_id
+                    event["lease_until"] = (now + timedelta(seconds=lease_seconds)).isoformat()
+                conn.execute("""
+                    UPDATE state_records SET payload_json=%s::jsonb,updated_at=now()
+                    WHERE tenant_id=%s AND namespace='github_webhook_events' AND record_id=%s
+                """, (json.dumps(event, ensure_ascii=False), tenant_id, row["record_id"]))
+                if event["status"] == "dead_letter":
+                    return None
+                return event
+
+    def finish_webhook_event(self, *, tenant_id: str, delivery_id: str,
+                             worker_id: str, status: str, error: str | None,
+                             max_attempts: int, max_backoff_seconds: int) -> dict:
+        now = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT payload_json FROM state_records
+                    WHERE tenant_id=%s AND namespace='github_webhook_events'
+                      AND record_id=%s FOR UPDATE
+                """, (tenant_id, delivery_id)).fetchone()
+                if row is None:
+                    raise KeyError("webhook event not found")
+                event = row["payload_json"]
+                if event.get("status") != "processing" or event.get("worker_id") != worker_id:
+                    raise PermissionError("event lease is not owned by this worker")
+                event["status"] = status
+                event["last_error"] = error
+                event["lease_until"] = None
+                if status == "retry":
+                    delay = min(2 ** max(0, int(event.get("attempts", 1)) - 1),
+                                max_backoff_seconds)
+                    event["available_at"] = (now + timedelta(seconds=delay)).isoformat()
+                    if int(event.get("attempts", 0)) >= max_attempts:
+                        event["status"] = "dead_letter"
+                conn.execute("""
+                    UPDATE state_records SET payload_json=%s::jsonb,updated_at=now()
+                    WHERE tenant_id=%s AND namespace='github_webhook_events' AND record_id=%s
+                """, (json.dumps(event, ensure_ascii=False), tenant_id, delivery_id))
+                return event
+
+    def webhook_queue_metrics(self, *, tenant_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute("""
+                SELECT
+                  COUNT(*) FILTER (WHERE payload_json->>'status'='queued') AS queued,
+                  COUNT(*) FILTER (WHERE payload_json->>'status'='retry') AS retry,
+                  COUNT(*) FILTER (WHERE payload_json->>'status'='processing') AS processing,
+                  COUNT(*) FILTER (WHERE payload_json->>'status'='dead_letter') AS dead_letter,
+                  COUNT(*) FILTER (WHERE payload_json->>'status'='processed') AS processed,
+                  MIN(created_at) FILTER (WHERE payload_json->>'status' IN ('queued','retry')) AS oldest_pending_at
+                FROM state_records
+                WHERE tenant_id=%s AND namespace='github_webhook_events'
+            """, (tenant_id,)).fetchone()
+        result = dict(row)
+        oldest = result.get("oldest_pending_at")
+        result["oldest_pending_seconds"] = (
+            max(0, (datetime.now(timezone.utc) - oldest).total_seconds()) if oldest else 0
+        )
+        result.pop("oldest_pending_at", None)
+        return {k: int(v or 0) if k != "oldest_pending_seconds" else float(v)
+                for k, v in result.items()}
+
+
+class PostgresGitHubWebhookQueue:
+    """Drop-in queue interface backed by atomic PostgreSQL row locking."""
+    def __init__(self, state_store: PostgresStateStore, *, max_attempts: int = 8,
+                 lease_seconds: int = 60, max_backoff_seconds: int = 900):
+        if not 1 <= max_attempts <= 20:
+            raise ValueError("max_attempts must be between 1 and 20")
+        if not 5 <= lease_seconds <= 600:
+            raise ValueError("lease_seconds must be between 5 and 600")
+        self.state_store = state_store
+        self.max_attempts = max_attempts
+        self.lease_seconds = lease_seconds
+        self.max_backoff_seconds = max_backoff_seconds
+
+    def claim_next(self, *, tenant_id: str, worker_id: str) -> dict | None:
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
+        return self.state_store.claim_webhook_event(
+            tenant_id=tenant_id, worker_id=worker_id,
+            lease_seconds=self.lease_seconds, max_attempts=self.max_attempts)
+
+    def acknowledge(self, *, tenant_id: str, delivery_id: str, worker_id: str) -> dict:
+        return self.state_store.finish_webhook_event(
+            tenant_id=tenant_id, delivery_id=delivery_id, worker_id=worker_id,
+            status="processed", error=None, max_attempts=self.max_attempts,
+            max_backoff_seconds=self.max_backoff_seconds)
+
+    def retry(self, *, tenant_id: str, delivery_id: str, worker_id: str,
+              error: str) -> dict:
+        if not isinstance(error, str):
+            raise ValueError("error must be text")
+        return self.state_store.finish_webhook_event(
+            tenant_id=tenant_id, delivery_id=delivery_id, worker_id=worker_id,
+            status="retry", error=error[:1000], max_attempts=self.max_attempts,
+            max_backoff_seconds=self.max_backoff_seconds)
