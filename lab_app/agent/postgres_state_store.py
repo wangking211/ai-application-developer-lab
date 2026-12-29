@@ -58,6 +58,22 @@ class PostgresStateStore:
                 WHERE namespace = 'github_webhook_events'
             """)
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS github_delivery_audit (
+                    audit_id BIGSERIAL PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    delivery_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    actor_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    details JSONB NOT NULL DEFAULT '{}'::jsonb
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_github_delivery_audit_tenant_time
+                ON github_delivery_audit(tenant_id, created_at DESC)
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS github_worker_heartbeats (
                     worker_id TEXT PRIMARY KEY,
                     instance_id TEXT NOT NULL,
@@ -361,9 +377,11 @@ class PostgresStateStore:
                  "updated_at": row["updated_at"].isoformat()} for row in rows]
 
     def replay_dead_letter_event(self, *, tenant_id: str, delivery_id: str,
-                                 approved_by: str) -> dict:
+                                 approved_by: str, reason: str) -> dict:
         if not isinstance(approved_by, str) or not approved_by.strip():
             raise ValueError("approved_by is required for audited replay")
+        if not isinstance(reason, str) or len(reason.strip()) < 8 or len(reason) > 1000:
+            raise ValueError("replay reason must contain 8 to 1000 characters")
         with self._connect() as conn:
             with conn.transaction():
                 row = conn.execute("""
@@ -384,11 +402,34 @@ class PostgresStateStore:
                 event["last_error"] = None
                 event["replayed_at"] = datetime.now(timezone.utc).isoformat()
                 event["replayed_by"] = approved_by.strip()
+                event["replay_reason"] = reason.strip()
                 conn.execute("""
                     UPDATE state_records SET payload_json=%s::jsonb,updated_at=now()
                     WHERE tenant_id=%s AND namespace='github_webhook_events' AND record_id=%s
                 """, (json.dumps(event, ensure_ascii=False), tenant_id, delivery_id))
+                conn.execute("""
+                    INSERT INTO github_delivery_audit
+                        (tenant_id,delivery_id,action,actor_id,reason,details)
+                    VALUES(%s,%s,'dead_letter_replay',%s,%s,%s::jsonb)
+                """, (tenant_id, delivery_id, approved_by.strip(), reason.strip(),
+                      json.dumps({"replay_attempt": event.get("attempts", 0)})))
         return event
+
+    def list_delivery_audit(self, *, tenant_id: str, limit: int = 100) -> list[dict]:
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT audit_id,delivery_id,action,actor_id,reason,created_at,details
+                FROM github_delivery_audit
+                WHERE tenant_id=%s ORDER BY created_at DESC,audit_id DESC LIMIT %s
+            """, (tenant_id, limit)).fetchall()
+        return [{
+            "audit_id": row["audit_id"], "delivery_id": row["delivery_id"],
+            "action": row["action"], "actor_id": row["actor_id"],
+            "reason": row["reason"], "created_at": row["created_at"].isoformat(),
+            "details": row["details"],
+        } for row in rows]
 
     def webhook_queue_metrics(self, *, tenant_id: str) -> dict:
         with self._connect() as conn:
