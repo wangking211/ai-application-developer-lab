@@ -228,3 +228,25 @@ python -m unittest discover -s tests -p 'test_github_sync.py' -v
 ```
 
 - LAB-005H：GitHub 持续交付治理与状态同步
+
+
+## LAB-005H-05 PostgreSQL 多实例队列与交付可观测性
+
+可选安装 PostgreSQL 驱动：
+```bash
+pip install -r requirements-github.txt
+```
+
+PostgreSQL 后端：
+- `lab_app.agent.postgres_state_store.PostgresStateStore`
+- `lab_app.agent.postgres_state_store.PostgresGitHubWebhookQueue`
+- 使用 `SELECT ... FOR UPDATE SKIP LOCKED` 原子领取，支持多个 Worker 进程安全竞争。
+- Runtime 自动选择 PostgreSQL 原子队列；SQLite 继续用于本地单进程教学。
+- `GitHubDeliveryRuntime.metrics_snapshot()` 提供租户队列指标；HTTP 指标端点只有在服务端显式注入 `admin_authorizer` 后才挂载。
+
+PostgreSQL 集成测试由 GitHub Actions PostgreSQL 16 服务容器执行。手动运行：
+```bash
+LAB_TEST_POSTGRES_DSN='postgresql://lab:password@localhost:5432/lab_test' python -m unittest discover -s tests -p 'test_postgres_webhook_queue.py' -v
+```
+
+详见 `docs/LAB-005H-05_PostgreSQL多实例队列与交付可观测性.md`。当前指标是受保护的 JSON 快照，不是 Prometheus exporter；跨实例 heartbeat、dead-letter 管理与生产连接池仍需后续实现。
