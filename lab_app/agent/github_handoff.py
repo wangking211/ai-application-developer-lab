@@ -97,7 +97,7 @@ class GitHubHandoffManager:
         comparison = self.provider.compare(repository, base_branch, head)
         if comparison.get("too_large"):
             raise RuntimeError("Git provider compare result is incomplete")
-        if comparison.get("status") not in ("ahead", "identical"):
+        if comparison.get("status") != "ahead" or comparison.get("ahead_by", 0) < 1:
             raise RuntimeError("base/head comparison is not in an acceptable state")
         if comparison.get("behind_by", 0) != 0:
             raise RuntimeError("base branch advanced beyond the reviewed base; rebase and re-review")
