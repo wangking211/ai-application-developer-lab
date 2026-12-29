@@ -179,18 +179,8 @@ class WorkspaceManager:
         path = project_dir / workspace_id
         if path.exists() or path.is_symlink():
             raise FileExistsError("workspace destination already exists")
-        self._git(repo, ["worktree", "add", "--no-checkout", "-b", branch,
-                         str(path), commit])
-        try:
-            self._git(path, ["checkout", "--detach", commit])
-        except Exception:
-            # Best-effort cleanup of only the path and branch created above.
-            try:
-                self._git(repo, ["worktree", "remove", "--force", str(path)])
-                self._git(repo, ["branch", "-D", branch])
-            except Exception:
-                pass
-            raise
+        # Git creates and checks out the task branch in one bounded operation.
+        self._git(repo, ["worktree", "add", "-b", branch, str(path), commit])
         record = WorkspaceRecord(
             workspace_id, tenant_id, project_id, repository_id, task_id,
             str(path.resolve(strict=True)), branch, commit, "active", _now())
