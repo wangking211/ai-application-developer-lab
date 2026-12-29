@@ -199,6 +199,21 @@ class WorkspaceTests(unittest.TestCase):
                 tenant_id="tenant-a", task_id="must-not-run",
             )
 
+    def test_cross_tenant_high_risk_write_never_enters_approval_queue(self):
+        router = build_workspace_tool_router(
+            self.manager, {self.record["workspace_id"]: self.record})
+        outsider = ActorContext("lead-tenant-b", "tenant-b", ("engineering_lead",))
+        with self.assertRaises(PermissionError):
+            router.submit("workspace_write_file", {
+                "workspace_id": self.record["workspace_id"],
+                "relative_path": "README.md", "content": "unauthorized",
+            }, outsider)
+        self.assertEqual(len(router.approvals), 0)
+        self.assertEqual(
+            (Path(self.record["worktree_path"]) / "README.md").read_text(),
+            "# Demo\\n",
+        )
+
     def test_worktree_can_be_removed_by_governed_manager(self):
         result = self.manager.remove_worktree(
             workspace_id=self.record["workspace_id"], tenant_id="tenant-a")
