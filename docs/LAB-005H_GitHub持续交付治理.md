@@ -1,0 +1,105 @@
+# LAB-005H：GitHub 持续交付治理与状态同步
+
+**前置实验：LAB-005E 至 LAB-005G｜建议学时：6—8 学时**
+
+## 1. 本阶段目标
+
+从 Draft PR 创建扩展到可恢复的交付记录、PR 状态同步、独立审核、Review Thread 与 CI 状态聚合。所有 GitHub 读取操作通过最小权限 GitHub App installation context 执行；本阶段不自动 push、merge、release 或 deploy。
+
+## 2. 已实现模块
+
+### 2.1 SQLiteStateStore（state_store.py）
+- SQLite WAL 模式。
+- tenant_id + namespace + record_id 复合主键。
+- tenant-scoped get/list/delete。
+- JSON payload 大小上限 2 MiB。
+- idempotency key 唯一约束。
+- 跨 Store 实例重启后可恢复记录。
+- 不保存 token、密钥或环境变量。
+
+当前先用于 GitHub handoff 与 PR snapshot；QualityEvidence、RepairProposal、ChangeManifest、DeliveryReview 和 WorkspaceRecord 尚未全部迁移，不能宣称所有 LAB-005 业务记录已持久化。生产部署还需加密存储卷、备份/恢复、迁移版本、审计日志和并发写入策略。
+
+### 2.2 GitHubHandoffManager 持久化
+可选注入 SQLiteStateStore；保存 handoff 结果，并在重启后通过 tenant + manifest idempotency key 恢复既有记录。注意：SQLite 幂等索引在外部 PR 创建之后写入，因此还不能完全消除“GitHub 创建成功、应用落库前崩溃”的重复创建窗口。生产应采用持久化的 pending 状态、外部请求关联标识与 PR reconciliation。
+
+### 2.3 GitHubPullRequestSyncManager（github_sync.py）
+只读同步：
+- PR 状态、Draft/Merged 状态。
+- Base / Head branch 与 SHA。
+- Head SHA 是否仍匹配已审核 manifest。
+- Review 状态（按 reviewer 最新提交记录聚合）。
+- 未解决 Review Threads 数量。
+- Commit Status 和 Actions Workflow Runs。
+- CI 状态聚合：passed / pending / failed / unknown。
+- 快照持久化，支持跨进程恢复与租户隔离。
+
+状态规则：
+- 任一失败检查优先显示 failed。
+- 仍有运行中检查显示 pending。
+- 全部已知检查均成功才显示 passed。
+- 没有检查数据显示 unknown，绝不默认通过。
+- Changes Requested 优先于 Approved。
+- Head SHA 漂移时 head_matches_reviewed_manifest=false，必须重新评审。
+
+## 3. 当前 GitHub App 连接配置
+
+目标仓库：`wangking211/ai-application-developer-lab`。
+默认分支：`main`。
+
+GitHub App 已安装并可访问该仓库，具备 repository read/write/admin 等连接权限，且订阅 pull_request、pull_request_review、pull_request_review_comment、pull_request_review_thread、check_run、check_suite、status 等事件。
+
+应用应进一步采用按仓库最小权限授权；不要把 App installation token 交给 Coding Agent。权限读取与写入应分别封装，PR 状态同步模块只需要只读权限。
+
+## 4. Provider 接口
+
+`GitHubReadProvider` 要求可信适配器提供：
+- `fetch_pr(repository, pr_number)`
+- `list_reviews(repository, pr_number)`
+- `list_review_threads(repository, pr_number)`
+- `get_commit_status(repository, commit_sha)`
+- `list_workflow_runs(repository, commit_sha)`
+
+当前自动化测试使用 Fake Provider。真实 GitHub App API 适配、Webhook HTTP endpoint、签名校验和事件接收仍需接入应用服务层；不能将 Fake Provider 测试当作线上同步已完成。
+
+## 5. 测试
+
+    python -m unittest discover -s tests -p 'test_state_store.py' -v
+    python -m unittest discover -s tests -p 'test_github_sync.py' -v
+    python -m unittest discover -s tests -v
+
+覆盖：
+- SQLite 重启持久化、租户隔离、幂等键、更新与大小限制。
+- PR 状态、Head SHA 漂移。
+- 多 reviewer 状态聚合、同一 reviewer 最新决策。
+- 未解决线程统计。
+- CI 失败优先、运行中 pending、未知状态不通过。
+- 快照跨实例恢复。
+
+## 6. 本阶段尚未完成
+
+- 将 Workspace、Quality、Manifest、Review 全量迁移至 SQLite / PostgreSQL。
+- 真正的 GitHub App SDK/API Provider 实现。
+- Webhook 签名校验、时间戳容差、重放保护、事件幂等与失败重试。
+- Branch protection / required status checks / CODEOWNERS 读取。
+- Git push transport。
+- Review thread 评论到修复任务的映射。
+- PR 更新后触发测试的任务调度器。
+- 人工审批后的受控 Merge。
+
+## 7. 下一步 LAB-005H-02
+
+1. 持久化 Workspace、QualityEvidence、RepairProposal、ChangeManifest、DeliveryReview。
+2. 为 SQLite schema 加 migration_version 和迁移工具。
+3. 设计 GitHub webhook ingress：HMAC SHA-256 验签、X-GitHub-Delivery 去重、时间窗口、body 大小限制。
+4. 建立事件 outbox / retry queue。
+5. 接入真实只读 GitHub App Provider，读取 PR、reviews、threads、statuses、workflow runs。
+6. 读取 branch protection 和 required checks；若当前权限或 API 不支持，必须显示 unknown 并 fail closed。
+7. 增加端到端验收：PR 新 commit -> head SHA 漂移 -> 新测试证据 -> 新 manifest -> 新审核。
+
+## 8. 生产验收原则
+
+- 不以“没有检查结果”代表成功。
+- 不以旧 head 的 Review 或 CI 结果批准新 head。
+- 不把 GitHub App 管理权限交给 Agent。
+- PR Review、CI、branch protection 均以 GitHub 服务端事实为准。
+- Merge 必须由独立审批主体发起，且再次验证当前 head SHA 与 required checks。
