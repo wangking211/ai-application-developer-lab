@@ -51,6 +51,12 @@ class SandboxTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.fake_engine.chmod(0o755)
+        self.slow_engine = self.root / "slow-container-engine"
+        self.slow_engine.write_text(
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(10)\n",
+            encoding="utf-8",
+        )
+        self.slow_engine.chmod(0o755)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -79,7 +85,7 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("--pull=never", command)
         self.assertIn("--pids-limit=128", command)
         self.assertIn(IMAGE, command)
-        self.assertEqual(command[-4:], ["python", "-m", "unittest", "discover"])
+        self.assertEqual(command[-6:], ["python", "-m", "unittest", "discover", "-s", "tests"])
 
     def test_profile_requires_digest_pinned_image_and_fixed_argv(self):
         with self.assertRaises(ValueError):
@@ -110,15 +116,12 @@ class SandboxTests(unittest.TestCase):
                        tenant_id="tenant-b")
 
     def test_timeout_stops_container_engine_process(self):
-        import os
-        os.environ["FAKE_ENGINE_SLEEP"] = "1"
-        try:
-            result = self.runner(self.profile(timeout=1)).run(
-                profile_id="python-unit", workspace_id=self.workspace["workspace_id"],
-                tenant_id="tenant-a",
-            )
-        finally:
-            os.environ.pop("FAKE_ENGINE_SLEEP", None)
+        runner = ContainerTestRunner(
+            self.manager, [self.profile(timeout=1)], engine=str(self.slow_engine))
+        result = runner.run(
+            profile_id="python-unit", workspace_id=self.workspace["workspace_id"],
+            tenant_id="tenant-a",
+        )
         self.assertEqual(result["status"], "timed_out")
 
     def test_tool_router_requires_independent_approval(self):
