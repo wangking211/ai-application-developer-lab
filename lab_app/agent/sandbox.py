@@ -17,7 +17,9 @@ import threading
 import time
 import uuid
 
-from lab_app.agent.workspace import WorkspaceManager, MAX_OUTPUT_BYTES
+from lab_app.agent.workspace import WorkspaceManager
+
+MAX_SANDBOX_OUTPUT_BYTES = 512 * 1024
 
 
 def _now() -> str:
@@ -170,7 +172,7 @@ class ContainerTestRunner:
                     stream_closed = True
                 elif chunk:
                     output_size += len(chunk)
-                    if output_size > MAX_OUTPUT_BYTES:
+                    if output_size > MAX_SANDBOX_OUTPUT_BYTES:
                         self._terminate(process)
                         record.status = "output_limited"
                         break
