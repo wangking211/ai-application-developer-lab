@@ -1,0 +1,2 @@
+# Optional test client dependency for Starlette/FastAPI HTTP integration tests.
+httpx2>=1.0
