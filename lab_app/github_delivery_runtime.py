@@ -182,10 +182,6 @@ class GitHubDeliveryRuntime:
         while not self._stop.is_set():
             processed = False
             try:
-                if callable(getattr(self.queue.state_store, "heartbeat_worker", None)):
-                    self.queue.state_store.heartbeat_worker(
-                        worker_id=self.worker_id, instance_id=self.instance_id,
-                        status="running", metadata={"backend": "postgresql"})
                 tenant_ids = self.tenant_ids_provider()
                 if not isinstance(tenant_ids, (list, tuple, set)):
                     raise ValueError("tenant_ids_provider must return a collection")
