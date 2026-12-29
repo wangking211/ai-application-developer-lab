@@ -407,3 +407,58 @@ def decide_software_delivery(result: dict[str, Any], reviewer: dict[str, Any], *
     result["delivery"]["deployment_authorized"] = False
     return {"review_gate": decision, "delivery": result["delivery"],
             "artifact_status": target_status}
+
+
+def build_software_tool_router(deliveries: dict[str, dict]):
+    """Build governed, tenant-scoped LAB-005A actions over known deliveries.
+
+    The high-risk workspace action only records an intent; actual workspace
+    creation is intentionally deferred to LAB-005B.
+    """
+    from lab_app.agent.tool_router import ToolDefinition, ToolRouter
+
+    if not isinstance(deliveries, dict):
+        raise ValueError("deliveries must be a run_id-to-result mapping")
+    router = ToolRouter(max_calls_per_actor=20)
+
+    def get_delivery_status(actor, run_id: str):
+        delivery = deliveries.get(run_id)
+        if delivery is None or delivery.get("tenant_id") != actor.tenant_id:
+            raise PermissionError("delivery is not available to this tenant")
+        gate = delivery.get("review_gate", {})
+        return {
+            "run_id": run_id,
+            "project_id": delivery.get("project_id"),
+            "review_status": gate.get("status"),
+            "delivery_status": delivery.get("delivery", {}).get("delivery_status"),
+        }
+
+    def request_workspace_initialization(actor, run_id: str):
+        delivery = deliveries.get(run_id)
+        if delivery is None or delivery.get("tenant_id") != actor.tenant_id:
+            raise PermissionError("delivery is not available to this tenant")
+        if delivery.get("review_gate", {}).get("status") != "approved":
+            raise PermissionError("human delivery review must be approved first")
+        return {
+            "intent": "initialize_isolated_workspace",
+            "run_id": run_id,
+            "project_id": delivery.get("project_id"),
+            "requested_by": actor.user_id,
+            "side_effects_executed": False,
+            "next_stage": "LAB-005B",
+        }
+
+    router.register(ToolDefinition(
+        "get_software_delivery_status",
+        "Read the current tenant's software delivery status",
+        get_delivery_status, {"run_id": str}, with_actor=True,
+        allow_idempotency=False,
+    ))
+    router.register(ToolDefinition(
+        "request_workspace_initialization",
+        "Request an isolated workspace for an approved software delivery",
+        request_workspace_initialization, {"run_id": str},
+        required_roles=("engineering_lead",), risk_level="high",
+        with_actor=True, allow_idempotency=False,
+    ))
+    return router
