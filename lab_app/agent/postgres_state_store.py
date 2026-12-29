@@ -235,6 +235,78 @@ class PostgresStateStore:
                 """, (json.dumps(event, ensure_ascii=False), tenant_id, delivery_id))
                 return event
 
+    def renew_worker_leases(self, *, worker_id: str, lease_seconds: int) -> int:
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
+        if not 5 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 5 and 3600")
+        until = datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
+        with self._connect() as conn:
+            result = conn.execute("""
+                UPDATE state_records
+                SET payload_json=jsonb_set(payload_json, '{lease_until}', to_jsonb(%s::text)),
+                    updated_at=now()
+                WHERE namespace='github_webhook_events'
+                  AND payload_json->>'status'='processing'
+                  AND payload_json->>'worker_id'=%s
+            """, (until.isoformat(), worker_id))
+        return result.rowcount
+
+    def prometheus_metrics(self, *, stale_after_seconds: int = 30) -> str:
+        if not 5 <= stale_after_seconds <= 3600:
+            raise ValueError("stale_after_seconds must be between 5 and 3600")
+        lines = [
+            "# HELP github_delivery_workers Worker instances by state.",
+            "# TYPE github_delivery_workers gauge",
+        ]
+        with self._connect() as conn:
+            workers = conn.execute("""
+                SELECT CASE
+                    WHEN status='running' AND last_seen_at < now() - (%s * interval '1 second')
+                    THEN 'offline' ELSE status END AS effective_status,
+                    COUNT(*) AS count
+                FROM github_worker_heartbeats GROUP BY effective_status
+            """, (stale_after_seconds,)).fetchall()
+            queue_rows = conn.execute("""
+                SELECT tenant_id,payload_json->>'status' AS status,COUNT(*) AS count
+                FROM state_records
+                WHERE namespace='github_webhook_events'
+                GROUP BY tenant_id,payload_json->>'status'
+            """).fetchall()
+        for row in workers:
+            lines.append(f'github_delivery_workers{{state="{row["effective_status"]}"}} {row["count"]}')
+        lines.extend([
+            "# HELP github_delivery_queue_events Webhook events by tenant and state.",
+            "# TYPE github_delivery_queue_events gauge",
+        ])
+        for row in queue_rows:
+            tenant = str(row["tenant_id"]).replace("\\", "\\\\").replace('"', '\\\"').replace("\n", "")
+            status = str(row["status"] or "unknown").replace('"', "")
+            lines.append(f'github_delivery_queue_events{{tenant_id="{tenant}",state="{status}"}} {row["count"]}')
+        return "\\n".join(lines) + "\\n"
+
+    def cleanup_processed_events(self, *, older_than_days: int, limit: int = 500) -> int:
+        if not 1 <= older_than_days <= 3650:
+            raise ValueError("older_than_days must be between 1 and 3650")
+        if not 1 <= limit <= 5000:
+            raise ValueError("limit must be between 1 and 5000")
+        with self._connect() as conn:
+            with conn.transaction():
+                rows = conn.execute("""
+                    SELECT tenant_id,namespace,record_id FROM state_records
+                    WHERE namespace='github_webhook_events'
+                      AND payload_json->>'status'='processed'
+                      AND updated_at < now() - (%s * interval '1 day')
+                    ORDER BY updated_at ASC
+                    FOR UPDATE SKIP LOCKED LIMIT %s
+                """, (older_than_days, limit)).fetchall()
+                for row in rows:
+                    conn.execute("""
+                        DELETE FROM state_records
+                        WHERE tenant_id=%s AND namespace=%s AND record_id=%s
+                    """, (row["tenant_id"], row["namespace"], row["record_id"]))
+        return len(rows)
+
     def heartbeat_worker(self, *, worker_id: str, instance_id: str,
                          status: str, metadata: dict | None = None) -> dict:
         if not worker_id or len(worker_id) > 128:
