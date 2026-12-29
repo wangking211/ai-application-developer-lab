@@ -38,10 +38,15 @@ from lab_app.retrieval.pipeline import KnowledgePipeline
 pipeline = KnowledgePipeline(HashEmbedding(), SQLiteVectorStore("./data/knowledge.db"))
 result = pipeline.ingest("lesson.md", tenant_id="school-a", document_id="lesson-01", version="1")
 print(result)
-# 使用 result["chunk_count"] 删除指定版本索引
 pipeline.delete("lesson-01", "1", result["chunk_count"])
 ```
 SQLiteVectorStore 是单机教学持久化实现；检索采用全量扫描余弦相似度，不适合大规模生产。生产环境应以 PostgreSQL 等事务数据库保存权威元数据和 ACL，向量索引作为可重建副本。
+
+## LAB-003D 检索评测
+```bash
+python -m unittest tests.test_retrieval_evaluation -v
+```
+提供 query-level HitRate@K 和 MRR 教学评测；不是完整的标准 Recall@K/nDCG 评测套件。
 
 ## 目录
 - `chapters/ch01` ... `chapters/ch15`：章节实验指导
@@ -57,6 +62,7 @@ SQLiteVectorStore 是单机教学持久化实现；检索采用全量扫描余�
 - LAB-003：Embedding 抽象、向量存储、混合检索和知识权限隔离
 - LAB-003B：文档导入、解析、切分、版本与删除生命周期
 - LAB-003C：SQLite 持久化索引与知识导入流水线
+- LAB-003D：检索质量评测与验收
 - LAB-004（规划中）：MCP、Agent 工具协议与多 Agent 协作
 
 ## 安全边界
@@ -74,3 +80,4 @@ SQLiteVectorStore 是单机教学持久化实现；检索采用全量扫描余�
 - V1.2：LAB-003 Embedding 适配、向量存储接口、混合检索、租户/角色过滤与测试。
 - V1.3：LAB-003B 文档导入、切分、内容哈希、版本发布和删除 tombstone 教学实现。
 - V1.4：LAB-003C SQLite 持久化向量索引、统一导入流水线和删除接口。
+- V1.5：LAB-003D 检索质量评测与验收清单。
