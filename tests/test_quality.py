@@ -64,6 +64,7 @@ class QualityTests(unittest.TestCase):
         )
         self.assertEqual(result["gate_status"], "passed")
         self.assertAlmostEqual(result["line_coverage"], 0.8)
+        self.assertIsNotNone(result["coverage_report_sha256"])
 
     def test_missing_coverage_blocks_required_coverage_gate(self):
         result = self.manager.ingest(
@@ -102,6 +103,30 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.manager.create_repair_proposal(
                 evidence_id=evidence["evidence_id"], tenant_id="tenant-a")
+
+    def test_repair_budget_is_scoped_to_explicit_repair_cycle(self):
+        first = self.manager.ingest(
+            tenant_id="tenant-a", workspace_id="workspace-a",
+            test_run_id="cycle-1-run-1", repair_cycle_id="cycle-1",
+            junit_xml=FAIL_XML)
+        self.manager.create_repair_proposal(
+            evidence_id=first["evidence_id"], tenant_id="tenant-a")
+        second = self.manager.ingest(
+            tenant_id="tenant-a", workspace_id="workspace-a",
+            test_run_id="cycle-1-run-2", repair_cycle_id="cycle-1",
+            junit_xml=FAIL_XML)
+        self.manager.create_repair_proposal(
+            evidence_id=second["evidence_id"], tenant_id="tenant-a")
+        with self.assertRaises(RuntimeError):
+            self.manager.create_repair_proposal(
+                evidence_id=second["evidence_id"], tenant_id="tenant-a")
+        third = self.manager.ingest(
+            tenant_id="tenant-a", workspace_id="workspace-a",
+            test_run_id="cycle-2-run-1", repair_cycle_id="cycle-2",
+            junit_xml=FAIL_XML)
+        proposal = self.manager.create_repair_proposal(
+            evidence_id=third["evidence_id"], tenant_id="tenant-a")
+        self.assertEqual(proposal["attempt_number"], 1)
 
     def test_tenant_scope_is_enforced_for_evidence_and_proposals(self):
         evidence = self.ingest_failures()
