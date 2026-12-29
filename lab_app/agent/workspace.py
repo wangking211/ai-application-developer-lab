@@ -171,10 +171,13 @@ class WorkspaceManager:
         branch = f"lab/{_safe_slug(task_id)}-{workspace_id[:10]}"
         tenant_dir = self.root / _safe_slug(tenant_id)
         project_dir = tenant_dir / _safe_slug(project_id)
-        tenant_dir.mkdir(exist_ok=True)
-        project_dir.mkdir(exist_ok=True)
+        # Check each component before creating its child; never follow a
+        # pre-existing symlink while preparing a workspace destination.
         for directory in (tenant_dir, project_dir):
-            if directory.is_symlink() or not directory.resolve().is_relative_to(self.root):
+            if directory.is_symlink():
+                raise PermissionError("workspace directory symlinks are blocked")
+            directory.mkdir(exist_ok=True)
+            if directory.is_symlink() or not directory.resolve(strict=True).is_relative_to(self.root):
                 raise PermissionError("workspace root containment check failed")
         path = project_dir / workspace_id
         if path.exists() or path.is_symlink():
