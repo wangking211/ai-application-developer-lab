@@ -148,11 +148,9 @@ class SoftwareTeamTests(unittest.TestCase):
         result = run_software_team(sample_request())
         router = build_software_tool_router({result["run_id"]: result})
         other_tenant = ActorContext("user-b", "school-b", ("engineering_lead",))
-        denied = router.submit("get_software_delivery_status",
-                                {"run_id": result["run_id"]}, other_tenant)
-        self.assertEqual(denied["status"], "failed")
-        self.assertEqual(denied["error"], "PermissionError")
-        self.assertIsNone(denied["result"])
+        with self.assertRaises(PermissionError):
+            router.submit("get_software_delivery_status",
+                          {"run_id": result["run_id"]}, other_tenant)
 
     def test_rejection_never_authorizes_release(self):
         result = run_software_team(sample_request())
