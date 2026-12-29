@@ -50,7 +50,14 @@
 - worker_id 所有权校验。
 - 当前是单 worker process 协调原型；多实例生产部署需 PostgreSQL 行锁或专用消息队列，不能依赖 SQLite 的进程内锁。
 
-### 2.6 GitHubPullRequestSyncManager（github_sync.py）
+### 2.6 GitHubWebhookDispatcher（github_webhook_dispatcher.py）
+- 将已验签并入队的事件交给可信应用层注入的 handler。
+- 成功后 acknowledge；handler 抛错或返回 False 时进入 retry。
+- 未注册的事件不会被静默确认，会进入重试并最终死信。
+- 不从 webhook payload 读取租户授权或角色，不执行任意命令。
+- handler 应实现自身幂等，并对事件顺序与 GitHub 当前状态做 reconciliation。
+
+### 2.7 GitHubPullRequestSyncManager（github_sync.py）
 只读同步：
 - PR 状态、Draft/Merged 状态。
 - Base / Head branch 与 SHA。
