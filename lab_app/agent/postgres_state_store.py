@@ -183,7 +183,7 @@ class PostgresStateStore:
                                       '-infinity'::timestamptz) <= %s)
                       )
                     ORDER BY created_at ASC
-                    FOR UPDATE SKIP LOCKED LIMIT 1
+                    LIMIT 1 FOR UPDATE SKIP LOCKED
                 """, (tenant_id, now, now)).fetchone()
                 if row is None:
                     return None
@@ -298,7 +298,7 @@ class PostgresStateStore:
                       AND payload_json->>'status'='processed'
                       AND updated_at < now() - (%s * interval '1 day')
                     ORDER BY updated_at ASC
-                    FOR UPDATE SKIP LOCKED LIMIT %s
+                    LIMIT %s FOR UPDATE SKIP LOCKED
                 """, (older_than_days, limit)).fetchall()
                 for row in rows:
                     conn.execute("""
