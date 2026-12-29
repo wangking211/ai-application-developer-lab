@@ -33,7 +33,24 @@
 
 生产部署还应在 API Gateway 配置 TLS、请求速率限制、secret 轮换和来源监控；GitHub webhook 本身不保证事件按顺序到达，消费者必须按事件时间与当前 GitHub 状态进行 reconciliation。
 
-### 2.4 GitHubPullRequestSyncManager（github_sync.py）
+### 2.4 GitHubAppReadProvider（github_app_provider.py）
+- 使用可信服务端注入的 installation token supplier。
+- REST：读取 PR、reviews、commit statuses、Actions workflow runs。
+- GraphQL：分页读取 PR review threads。
+- 对 token 缺失、API 非 2xx、超大响应、非法 SHA 和仓库标识进行 fail-closed 处理。
+- HTTP transport 可注入，便于 Fake Provider 测试；生产默认使用标准库 HTTPS transport。
+- 不包含 App 私钥/JWT 签发逻辑；installation token 必须由部署环境中的安全认证组件提供，不能写入 Agent 参数或 SQLite。
+
+真实 GitHub 连接器对本仓库的 branch protection API 返回 HTTP 403（Resource not accessible by integration）。因此当前连接身份不能读取 classic branch protection；此状态必须显示 unknown，不能推断分支保护已开启或关闭。需要管理员调整 GitHub App 权限/安装授权，或由管理员提供受控的 ruleset 配置导出。不要尝试通过提高 Agent 权限绕过。
+
+### 2.5 GitHubWebhookQueue（github_webhook_queue.py）
+- 对验签后入库的事件提供持久化 claim / acknowledge / retry。
+- worker lease 防止同一进程内重复领取。
+- 指数退避与最大尝试次数，超限进入 dead_letter。
+- worker_id 所有权校验。
+- 当前是单 worker process 协调原型；多实例生产部署需 PostgreSQL 行锁或专用消息队列，不能依赖 SQLite 的进程内锁。
+
+### 2.6 GitHubPullRequestSyncManager（github_sync.py）
 只读同步：
 - PR 状态、Draft/Merged 状态。
 - Base / Head branch 与 SHA。
@@ -78,6 +95,8 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
     python -m unittest discover -s tests -p 'test_github_sync.py' -v
     python -m unittest discover -s tests -p 'test_lab005_persistence.py' -v
     python -m unittest discover -s tests -p 'test_github_webhook.py' -v
+    python -m unittest discover -s tests -p 'test_github_app_provider.py' -v
+    python -m unittest discover -s tests -p 'test_github_webhook_queue.py' -v
     python -m unittest discover -s tests -v
 
 覆盖：
@@ -92,7 +111,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 
 - 将 Workspace、Quality、Manifest、Review 全量迁移至 SQLite / PostgreSQL。
 - 真正的 GitHub App SDK/API Provider 实现。
-- Webhook HTTP endpoint、secret 安全注入与轮换、事件消费者、失败重试和死信队列。
+- Webhook HTTP endpoint、secret 安全注入与轮换、事件消费者业务 dispatch、失败告警和死信队列运营。
 - Branch protection / required status checks / CODEOWNERS 读取。
 - Git push transport。
 - Review thread 评论到修复任务的映射。
