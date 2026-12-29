@@ -1,0 +1,12 @@
+scrape_configs:
+  - job_name: github-delivery-runtime
+    metrics_path: /admin/github-delivery/metrics/prometheus
+    scrape_interval: 30s
+    scheme: https
+    static_configs:
+      - targets:
+          - delivery-runtime.example.internal
+    # Supply a short-lived service credential through a mounted secret file.
+    # The host admin_authorizer must validate this identity and scope it to
+    # metrics:read. Never commit a real token into this file.
+    bearer_token_file: /run/secrets/prometheus_delivery_token
