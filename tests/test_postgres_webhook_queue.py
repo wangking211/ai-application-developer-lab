@@ -114,7 +114,7 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
         exposition = self.store.prometheus_metrics()
         self.assertIn("github_delivery_workers{state=\\"running\\"}", exposition)
         self.assertIn('github_delivery_queue_events{tenant_id="', exposition)
-        self.assertTrue(exposition.endswith("\\n"))
+        self.assertTrue(exposition.endswith("\n"))
 
     def test_processed_event_retention_cleanup_is_bounded(self):
         self.queue.claim_next(tenant_id=self.tenant, worker_id="worker-a")
