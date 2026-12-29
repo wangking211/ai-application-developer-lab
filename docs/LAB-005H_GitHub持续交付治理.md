@@ -148,7 +148,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 
 - 将 Workspace、Quality、Manifest、Review 全量迁移至 SQLite / PostgreSQL。
 - 在目标部署环境配置 GitHub App private key / App ID / Installation ID，并验证最小权限。
-- 在目标部署环境调用 Delivery Runtime 安装函数，注入 Secret Manager、租户映射、租户注册表和真实业务 handlers；补齐告警与死信运营。
+- 在目标部署环境调用 Delivery Runtime 安装函数，注入 Secret Manager、租户映射、租户注册表和真实业务 handlers；补齐告警与死信运营。部署细节见 docs/LAB-005H-04_GitHub_Delivery_Runtime部署接入与验收.md。
 - 解决当前连接身份读取 Branch Protection 的 403，接入 required checks / CODEOWNERS 受控配置。
 - Git push transport。
 - Review thread 评论到修复任务的映射。
