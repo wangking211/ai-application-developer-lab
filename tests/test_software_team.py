@@ -4,6 +4,7 @@ from lab_app.agent.software_team import (
     SoftwareProjectRequest,
     decide_software_delivery,
     run_software_team,
+    verify_artifact_integrity,
 )
 
 
@@ -107,6 +108,18 @@ class SoftwareTeamTests(unittest.TestCase):
         request["shell_command"] = "echo unsafe"
         with self.assertRaises(ValueError):
             SoftwareProjectRequest.from_dict(request)
+
+
+    def test_artifact_tampering_blocks_review_without_consuming_gate(self):
+        result = run_software_team(sample_request())
+        result["artifacts"][0]["content"]["problem_statement"] = "tampered"
+        self.assertFalse(verify_artifact_integrity(result["artifacts"][0]))
+        with self.assertRaises(ValueError):
+            decide_software_delivery(
+                result, {"user_id": "reviewer-01", "tenant_id": "school-a",
+                         "roles": ["reviewer"]}, approved=True,
+            )
+        self.assertEqual(result["review_gate"]["status"], "pending")
 
     def test_rejection_never_authorizes_release(self):
         result = run_software_team(sample_request())
