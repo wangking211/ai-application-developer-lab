@@ -94,7 +94,12 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 
 应用应进一步采用按仓库最小权限授权；不要把 App installation token 交给 Coding Agent。权限读取与写入应分别封装，PR 状态同步模块只需要只读权限。
 
-### 2.9 PR Readiness Policy（github_pr_policy.py）
+### 2.9 PR Event Handler（github_pr_event_handler.py）
+- 将已验签的 pull_request 事件交给 PR Sync Manager。
+- reviewed head SHA 必须从可信 ChangeManifest resolver 获取，不能信任 webhook payload 的 head SHA 作为已审核 SHA。
+- manifest 尚不可用时保留重试，不确认事件成功。
+
+### 2.10 PR Readiness Policy（github_pr_policy.py）
 - 综合 PR open/draft/merged、manifest head SHA、未解决 review threads、最新 reviewer 决策、必需审批人数与 required status checks。
 - Branch protection 未能读取、必需规则缺失、必需检查未成功时一律 blocked。
 - 只输出 `ready_for_human_approval` 或 `blocked`；不执行自动合并。
@@ -148,7 +153,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 2. 为 SQLite schema 加 migration_version 和迁移工具。
 3. 完成真实 GitHub App Token provider 的目标环境 secret manager 注入与 token refresh 验收。
 4. 将 Webhook Router、Queue、Dispatcher 接入实际应用服务并部署。
-5. 绑定 PR sync handlers 与可信 manifest resolver，完成事件到 PR snapshot 的端到端验收。
+5. 将 PR Event Handler 绑定到生产 ChangeManifest resolver，完成事件到 PR snapshot 的端到端验收。
 6. 解决 Branch Protection 403，并核验 required checks / CODEOWNERS；无法读取时保持 unknown。
 7. 增加端到端验收：PR 新 commit -> head SHA 漂移 -> 新测试证据 -> 新 manifest -> 新审核。
 
