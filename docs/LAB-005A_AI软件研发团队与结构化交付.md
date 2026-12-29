@@ -148,12 +148,22 @@ stateDiagram-v2
 
 当前状态保存在进程内存，服务重启后不会保留。生产环境必须将项目、Artifact、审核决定和审计事件持久化，并通过服务端实时校验身份和权限。
 
+### ToolRouter 的第二道门禁
+
+`build_software_tool_router(deliveries)` 复用 LAB-004H ToolRouter：
+
+- `get_software_delivery_status`：同租户只读查询。
+- `request_workspace_initialization`：要求 engineering_lead 角色，且研发交付已通过第一道人工审核；该动作是 high risk，必须再由独立 approver/admin 审批。
+- 审批通过只生成 `initialize_isolated_workspace` 意图，不创建目录、不执行命令、不访问仓库。真正的工作区初始化由 LAB-005B 实现。
+
+因此，第一道门禁审核研发方案，第二道门禁授权发起工作区初始化请求；两者都不能代替后续代码执行和发布审批。
+
 ## 7. 故障与安全测试
 
 `tests/test_software_team.py` 覆盖：
 
 - 正常研发团队运行和六类交付物生成。
-- Artifact 的项目、租户归属及内容摘要。\n- Artifact 内容被篡改时拒绝审核，且不消耗审核状态。
+- Artifact 的项目、租户归属及内容摘要。\n- Artifact 内容被篡改时拒绝审核，且不消耗审核状态。\n- ToolRouter 的高风险工作区意图需要独立审批，且跨租户查询被拒绝。
 - 独立同租户审核人批准。
 - 提交者自审、跨租户审核和无审核角色拒绝。
 - 审核重复决策拒绝。
