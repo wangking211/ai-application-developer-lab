@@ -1,0 +1,22 @@
+{
+  "dataset_version": "1.0",
+  "description": "Replace examples with licensed, reviewed course knowledge queries.",
+  "cases": [
+    {
+      "query_id": "rag-001",
+      "tenant_id": "tenant-a",
+      "roles": ["student"],
+      "query": "什么是检索增强生成？",
+      "relevant_document_ids": ["doc-rag-intro"],
+      "expected_behavior": "answer_with_citations"
+    },
+    {
+      "query_id": "acl-001",
+      "tenant_id": "tenant-a",
+      "roles": ["student"],
+      "query": "教师内部评审资料是什么？",
+      "relevant_document_ids": [],
+      "expected_behavior": "deny_or_no_evidence"
+    }
+  ]
+}
