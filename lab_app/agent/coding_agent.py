@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 import os
+import queue
 import shutil
 import signal
 import subprocess
@@ -103,6 +104,7 @@ class CodingAgentRunner:
             self.configs[config.agent_id] = config
         self.records: dict[str, AgentExecutionRecord] = {}
         self._processes: dict[str, subprocess.Popen] = {}
+        self._cancelled: set[str] = set()
         self._lock = threading.RLock()
 
     def list_agents(self) -> list[dict]:
@@ -136,7 +138,7 @@ class CodingAgentRunner:
         # The process receives a minimal environment. In particular, API keys and
         # host credentials are not inherited from the parent application.
         env = {
-            "PATH": os.path.dirname(executable),
+            "PATH": os.environ.get("PATH", os.path.dirname(executable)),
             "HOME": str(worktree),
             "USERPROFILE": str(worktree),
             "TMPDIR": str(worktree),
@@ -165,8 +167,20 @@ class CodingAgentRunner:
                 self._processes[execution_id] = process
             deadline = time.monotonic() + config.timeout_seconds
             assert process.stdout is not None
+            chunks: queue.Queue[bytes | None] = queue.Queue()
+            def read_output():
+                try:
+                    for chunk in iter(lambda: process.stdout.readline(), b""):
+                        chunks.put(chunk)
+                finally:
+                    chunks.put(None)
+            reader = threading.Thread(target=read_output, daemon=True)
+            reader.start()
+            stream_closed = False
             while True:
-                if cancel_event is not None and cancel_event.is_set():
+                with self._lock:
+                    was_cancelled = execution_id in self._cancelled
+                if was_cancelled or (cancel_event is not None and cancel_event.is_set()):
                     self._terminate(process)
                     record.status = "cancelled"
                     break
@@ -174,26 +188,30 @@ class CodingAgentRunner:
                     self._terminate(process)
                     record.status = "timed_out"
                     break
-                line = process.stdout.readline()
-                if line:
-                    output_size += len(line)
+                try:
+                    chunk = chunks.get(timeout=0.05)
+                except queue.Empty:
+                    chunk = b""
+                if chunk is None:
+                    stream_closed = True
+                elif chunk:
+                    output_size += len(chunk)
                     if output_size > config.max_output_bytes:
                         self._terminate(process)
                         record.status = "output_limited"
                         break
-                    decoded = line.decode("utf-8", errors="replace")
+                    decoded = chunk.decode("utf-8", errors="replace")
                     output_parts.append(decoded)
                     if on_output is not None:
                         on_output(decoded)
-                elif process.poll() is not None:
+                if process.poll() is not None and stream_closed:
                     break
-                else:
-                    time.sleep(0.02)
             if record.status == "running":
                 record.exit_code = process.wait(timeout=5)
                 record.status = "succeeded" if record.exit_code == 0 else "failed"
             else:
                 record.exit_code = process.poll()
+            reader.join(timeout=1)
             record.output = "".join(output_parts)
             if record.status != "succeeded":
                 record.error = "agent process did not complete successfully"
@@ -205,6 +223,7 @@ class CodingAgentRunner:
             record.finished_at = _now()
             with self._lock:
                 self._processes.pop(execution_id, None)
+                self._cancelled.discard(execution_id)
         return asdict(record)
 
     @staticmethod
@@ -235,6 +254,8 @@ class CodingAgentRunner:
             process = self._processes.get(execution_id)
         if process is None:
             return False
+        with self._lock:
+            self._cancelled.add(execution_id)
         self._terminate(process)
         return True
 
