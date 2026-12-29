@@ -417,8 +417,15 @@ def build_software_tool_router(deliveries: dict[str, dict]):
     """
     from lab_app.agent.tool_router import ToolDefinition, ToolRouter
 
-    if not isinstance(deliveries, dict):
-        raise ValueError("deliveries must be a run_id-to-result mapping")
+    if not isinstance(deliveries, dict) or not deliveries:
+        raise ValueError("deliveries must contain at least one registered delivery")
+    allowed_tenants = tuple(sorted({
+        item.get("tenant_id") for item in deliveries.values()
+        if isinstance(item, dict) and isinstance(item.get("tenant_id"), str)
+        and item.get("tenant_id")
+    }))
+    if not allowed_tenants:
+        raise ValueError("deliveries have no valid tenant assignments")
     router = ToolRouter(max_calls_per_actor=20)
 
     def get_delivery_status(actor, run_id: str):
@@ -452,7 +459,7 @@ def build_software_tool_router(deliveries: dict[str, dict]):
         "get_software_delivery_status",
         "Read the current tenant's software delivery status",
         get_delivery_status, {"run_id": str}, with_actor=True,
-        allow_idempotency=False,
+        allow_idempotency=False, allowed_tenants=allowed_tenants,
     ))
     router.register(ToolDefinition(
         "request_workspace_initialization",
