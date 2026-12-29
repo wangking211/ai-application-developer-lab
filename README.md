@@ -250,3 +250,22 @@ LAB_TEST_POSTGRES_DSN='postgresql://lab:password@localhost:5432/lab_test' python
 ```
 
 详见 `docs/LAB-005H-05_PostgreSQL多实例队列与交付可观测性.md`。当前指标是受保护的 JSON 快照，不是 Prometheus exporter；跨实例 heartbeat、dead-letter 管理与生产连接池仍需后续实现。
+
+
+## LAB-005H-06 Worker 心跳与 Dead Letter 运维
+
+PostgreSQL 后端新增：
+- Worker heartbeat upsert 与 stale worker 识别。
+- 租户隔离的 Dead Letter 查询。
+- 仅允许 dead_letter 状态的事件通过显式人工操作重放；记录 replayed_at / replayed_by。
+- Runtime 在启动、轮询和停止时更新 Worker 心跳。
+- 管理 API 仅在显式注入 admin_authorizer 时挂载；重放 API 需要独立 replay_authorizer。
+
+新增管理路由：
+- `GET /admin/github-delivery/workers`
+- `GET /admin/github-delivery/dead-letters/{tenant_id}`
+- `POST /admin/github-delivery/dead-letters/{tenant_id}/{delivery_id}/replay`
+
+生产环境必须由宿主应用实现 tenant-scoped RBAC、审批策略和不可篡改审计；不能将测试依赖或静态身份用于生产。当前 heartbeat 在 worker 轮询循环内刷新，长时间阻塞 handler 的独立心跳续期仍是后续改进项。
+
+详见 `docs/LAB-005H-06_Worker心跳与DeadLetter运维.md`。
