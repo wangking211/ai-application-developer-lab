@@ -52,8 +52,8 @@ class GitHubAppReadProvider:
     def _repository(repository: str) -> str:
         if not isinstance(repository, str) or not re.fullmatch(
             r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository
-        ):
-            raise ValueError("repository must be owner/name")
+        ) or any(part in {".", ".."} for part in repository.split("/")):
+            raise ValueError("repository must be a safe owner/name identifier")
         return repository
 
     def _request(self, url: str, *, method: str = "GET", payload=None):
