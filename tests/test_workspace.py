@@ -154,12 +154,10 @@ class WorkspaceTests(unittest.TestCase):
         router = build_workspace_tool_router(
             self.manager, {self.record["workspace_id"]: self.record})
         outsider = ActorContext("dev-2", "tenant-b", ("developer",))
-        denied = router.submit("workspace_read_file", {
-            "workspace_id": self.record["workspace_id"], "relative_path": "README.md",
-        }, outsider)
-        self.assertEqual(denied["status"], "failed")
-        self.assertEqual(denied["error"], "PermissionError")
-        self.assertIsNone(denied["result"])
+        with self.assertRaises(PermissionError):
+            router.submit("workspace_read_file", {
+                "workspace_id": self.record["workspace_id"], "relative_path": "README.md",
+            }, outsider)
 
     def test_approved_lab005a_delivery_creates_project_bound_worktree(self):
         delivery = run_software_team({
