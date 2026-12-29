@@ -5,7 +5,11 @@ import unittest
 from pathlib import Path
 
 from lab_app.agent.tool_router import ActorContext
-from lab_app.agent.workspace import WorkspaceManager, build_workspace_tool_router
+from lab_app.agent.workspace import (
+    WorkspaceManager, build_workspace_tool_router,
+    create_workspace_for_approved_delivery,
+)
+from lab_app.agent.software_team import run_software_team, decide_software_delivery
 
 
 def git(repo, *args):
@@ -156,6 +160,46 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(denied["status"], "failed")
         self.assertEqual(denied["error"], "PermissionError")
         self.assertIsNone(denied["result"])
+
+    def test_approved_lab005a_delivery_creates_project_bound_worktree(self):
+        delivery = run_software_team({
+            "project_id": "project-a",
+            "tenant_id": "tenant-a",
+            "requester_id": "owner-1",
+            "title": "Implement API endpoint",
+            "goal": "Add one API endpoint.",
+            "scope_in": ["endpoint"],
+            "acceptance_criteria": ["endpoint returns expected response"],
+        })
+        decide_software_delivery(
+            delivery,
+            {"user_id": "reviewer-1", "tenant_id": "tenant-a",
+             "roles": ["reviewer"]},
+            approved=True,
+        )
+        created = create_workspace_for_approved_delivery(
+            self.manager, delivery, repository_id="repo-1",
+            tenant_id="tenant-a", task_id="implement-endpoint",
+        )
+        self.assertEqual(created["project_id"], "project-a")
+        self.assertEqual(created["tenant_id"], "tenant-a")
+        self.assertTrue(Path(created["worktree_path"]).is_dir())
+
+    def test_unapproved_delivery_cannot_create_worktree(self):
+        delivery = run_software_team({
+            "project_id": "project-a",
+            "tenant_id": "tenant-a",
+            "requester_id": "owner-1",
+            "title": "Implement API endpoint",
+            "goal": "Add one API endpoint.",
+            "scope_in": ["endpoint"],
+            "acceptance_criteria": ["endpoint returns expected response"],
+        })
+        with self.assertRaises(PermissionError):
+            create_workspace_for_approved_delivery(
+                self.manager, delivery, repository_id="repo-1",
+                tenant_id="tenant-a", task_id="must-not-run",
+            )
 
     def test_worktree_can_be_removed_by_governed_manager(self):
         result = self.manager.remove_worktree(
