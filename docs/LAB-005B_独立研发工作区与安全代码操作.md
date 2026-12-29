@@ -152,7 +152,7 @@ workspace = create_workspace_for_approved_delivery(
 - 拒绝符号链接文件、路径中的符号链接目录以及工作区根目录下预置的符号链接租户/项目目录。
 - 单文件读写上限为 256 KiB；Git 输出上限为 128 KiB。
 - Git 子进程有固定超时，禁用终端交互，不使用 Shell。
-- 所有工作区读取、状态、写入和删除均需匹配可信 tenant。
+- 所有工作区读取、状态、写入和删除均需匹配可信 tenant。\n- ToolRouter 注册时将当前 workspace registry 中的 tenant 范围固化为 allowed_tenants；新增租户后必须通过可信管理流程重建/刷新 Router，避免跨租户请求先进入高风险审批队列。
 - 文件写入与删除被标记为 high risk，必须通过独立 ToolRouter 审批。
 
 **教学实现的限制：** 当前 Worktree 注册表、租户映射和 ToolRouter 审批状态保存在内存中；路径检查与文件 I/O 之间仍存在并发竞态窗口，不适合对抗恶意本机进程。生产环境应使用独立容器/OS 用户、只读挂载、原子安全文件操作、持久化授权记录、仓库级访问凭据隔离和更严格的沙箱策略。
