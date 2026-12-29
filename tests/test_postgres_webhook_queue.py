@@ -85,14 +85,20 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
         self.assertEqual(items[0]["delivery_id"], self.delivery)
         replayed = self.store.replay_dead_letter_event(
             tenant_id=self.tenant, delivery_id=self.delivery,
-            approved_by="admin@example.test")
+            approved_by="admin@example.test", reason="Verified handler dependency recovered")
         self.assertEqual(replayed["status"], "queued")
         self.assertEqual(replayed["attempts"], 0)
         self.assertEqual(replayed["replayed_by"], "admin@example.test")
+        self.assertEqual(replayed["replay_reason"], "Verified handler dependency recovered")
+        audit = self.store.list_delivery_audit(tenant_id=self.tenant)
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[0]["action"], "dead_letter_replay")
+        self.assertEqual(audit[0]["actor_id"], "admin@example.test")
+        self.assertEqual(audit[0]["reason"], "Verified handler dependency recovered")
         with self.assertRaises(ValueError):
             self.store.replay_dead_letter_event(
                 tenant_id=self.tenant, delivery_id=self.delivery,
-                approved_by="admin@example.test")
+                approved_by="admin@example.test", reason="Second replay should be rejected")
 
     def test_worker_lease_renewal_extends_only_owned_processing_events(self):
         worker_id = "lease-test-" + uuid.uuid4().hex
