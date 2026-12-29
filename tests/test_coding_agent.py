@@ -134,6 +134,7 @@ class CodingAgentTests(unittest.TestCase):
         }, outsider)
         self.assertEqual(denied["status"], "failed")
         self.assertEqual(denied["error"], "PermissionError")
+        self.assertIsNone(denied["approval_id"])
         self.assertEqual(len(runner.records), 0)
 
 
