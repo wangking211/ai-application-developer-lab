@@ -35,7 +35,7 @@ flowchart TD
 - Agent ID、可执行程序、参数模板、环境变量、超时和输出限制均由管理员配置。
 - LLM 只能提供 prompt；不能选择 executable、argv、workspace 路径或 tenant。
 - 工作区由 LAB-005B 的可信应用流程创建并绑定。
-- Agent 启动被视为高风险操作，必须经过 ToolRouter 独立审批。
+- Agent 启动被视为高风险操作，必须经过 ToolRouter 独立审批。租户范围在工具注册时预先限定，跨租户请求不能生成待审批记录。
 - Agent 执行结果不能自动合并、推送、发布或部署。
 
 ## 3. 当前实现
@@ -83,7 +83,7 @@ print(result["status"], result["exit_code"])
 
 `build_coding_agent_tool_router(runner, workspace_registry)` 注册：
 - `coding_agent_execute`：engineering_lead 角色可提交；high risk；必须由同租户独立 approver/admin 审批。
-- workspace 必须存在于可信 workspace registry，且 tenant 匹配。
+- workspace 必须存在于可信 workspace registry，且 tenant 匹配。Router 注册时将 registry 的租户范围固化为 allowed_tenants，在请求进入审批队列前完成租户级拒绝；新增租户后必须通过可信管理流程刷新 Router。
 - 审批之前不创建子进程。
 - 审批后 runner 只使用已登记的 Agent 配置和绑定的 Worktree。
 
