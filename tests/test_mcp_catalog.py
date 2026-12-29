@@ -2,7 +2,7 @@ import unittest
 from lab_app.mcp.catalog import search_courses,get_course,request_enrollment
 
 class MCPCatalogTests(unittest.TestCase):
-    def test_search_is_read_only_and_filters(selfn=None):
+    def test_search_is_read_only_and_filters(self):
         result=search_courses("RAG")
         self.assertEqual([x["course_id"] for x in result],["RAG201"])
     def test_detail_unknown_course(self):
