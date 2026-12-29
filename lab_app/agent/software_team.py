@@ -466,6 +466,6 @@ def build_software_tool_router(deliveries: dict[str, dict]):
         "Request an isolated workspace for an approved software delivery",
         request_workspace_initialization, {"run_id": str},
         required_roles=("engineering_lead",), risk_level="high",
-        with_actor=True, allow_idempotency=False,
+        with_actor=True, allow_idempotency=False, allowed_tenants=allowed_tenants,
     ))
     return router
