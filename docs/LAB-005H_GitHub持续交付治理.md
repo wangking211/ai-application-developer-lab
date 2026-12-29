@@ -22,7 +22,18 @@
 ### 2.2 GitHubHandoffManager 持久化
 可选注入 SQLiteStateStore；保存 handoff 结果，并在重启后通过 tenant + manifest idempotency key 恢复既有记录。注意：SQLite 幂等索引在外部 PR 创建之后写入，因此还不能完全消除“GitHub 创建成功、应用落库前崩溃”的重复创建窗口。生产应采用持久化的 pending 状态、外部请求关联标识与 PR reconciliation。
 
-### 2.3 GitHubPullRequestSyncManager（github_sync.py）
+### 2.3 GitHubWebhookIngress（github_webhook.py）
+- 校验 GitHub `X-Hub-Signature-256` 的 HMAC-SHA256 签名，使用常量时间比较。
+- 限制请求体最大 1 MiB。
+- 校验 `X-GitHub-Delivery` UUID 与事件 allowlist。
+- 解析仓库 full_name，并通过可信 tenant_resolver 映射租户；不信任 payload 中的租户或角色字段。
+- 只持久化最小事件信封、payload SHA-256 与 queued 状态，不保存完整 webhook body。
+- 通过 SQLite 幂等键去重；相同 delivery ID 不同 payload 将拒绝。
+- 当前仅负责验签和入队，不执行 PR 修改、代码执行或合并。
+
+生产部署还应在 API Gateway 配置 TLS、请求速率限制、secret 轮换和来源监控；GitHub webhook 本身不保证事件按顺序到达，消费者必须按事件时间与当前 GitHub 状态进行 reconciliation。
+
+### 2.4 GitHubPullRequestSyncManager（github_sync.py）
 只读同步：
 - PR 状态、Draft/Merged 状态。
 - Base / Head branch 与 SHA。
@@ -66,6 +77,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
     python -m unittest discover -s tests -p 'test_state_store.py' -v
     python -m unittest discover -s tests -p 'test_github_sync.py' -v
     python -m unittest discover -s tests -p 'test_lab005_persistence.py' -v
+    python -m unittest discover -s tests -p 'test_github_webhook.py' -v
     python -m unittest discover -s tests -v
 
 覆盖：
@@ -80,7 +92,7 @@ GitHub App 已安装并可访问该仓库，具备 repository read/write/admin �
 
 - 将 Workspace、Quality、Manifest、Review 全量迁移至 SQLite / PostgreSQL。
 - 真正的 GitHub App SDK/API Provider 实现。
-- Webhook 签名校验、时间戳容差、重放保护、事件幂等与失败重试。
+- Webhook HTTP endpoint、secret 安全注入与轮换、事件消费者、失败重试和死信队列。
 - Branch protection / required status checks / CODEOWNERS 读取。
 - Git push transport。
 - Review thread 评论到修复任务的映射。
