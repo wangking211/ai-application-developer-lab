@@ -1,27 +1,38 @@
 """Persistent SQLite vector store for reproducible classroom labs.
 
-This is a small local persistence adapter, not a replacement for a production
-vector database. It stores vectors and document metadata in one SQLite database.
+This local teaching adapter persists vectors and ACL metadata. It is not a
+production-scale ANN index. Document IDs must be globally unique in this DB.
 """
 import json
 import math
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from lab_app.retrieval.models import KnowledgeDocument
 
 class SQLiteVectorStore:
     def __init__(self, database_path: str = "knowledge_lab.sqlite3"):
+        if database_path == ":memory:":
+            raise ValueError("use a file-backed SQLite path; each operation opens a connection")
         self.database_path=str(database_path)
-        Path(self.database_path).parent.mkdir(parents=True,exist_ok=True) if self.database_path != ":memory:" else None
+        Path(self.database_path).parent.mkdir(parents=True,exist_ok=True)
         with self._connect() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS knowledge_vectors (
                 document_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, vector_json TEXT NOT NULL,
                 document_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active')""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_tenant_status ON knowledge_vectors(tenant_id,status)")
+    @contextmanager
     def _connect(self):
         conn=sqlite3.connect(self.database_path,timeout=10)
         conn.row_factory=sqlite3.Row
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
     @staticmethod
     def _serialize(doc: KnowledgeDocument) -> str:
         return json.dumps({**doc.__dict__,"allowed_roles":list(doc.allowed_roles)},ensure_ascii=False)
