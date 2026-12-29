@@ -332,3 +332,36 @@ def build_workspace_tool_router(manager: WorkspaceManager,
         required_roles=("engineering_lead",), risk_level="high",
         with_actor=True, allow_idempotency=False))
     return router
+
+
+def create_workspace_for_approved_delivery(manager: WorkspaceManager,
+                                           delivery_result: dict[str, Any], *,
+                                           repository_id: str, tenant_id: str,
+                                           task_id: str, base_ref: str | None = None) -> dict:
+    """Bridge LAB-005A's approved delivery into a LAB-005B isolated workspace.
+
+    This is a trusted application service function, not an Agent-callable tool.
+    It never trusts project or tenant values supplied by an Agent.
+    """
+    if not isinstance(manager, WorkspaceManager) or not isinstance(delivery_result, dict):
+        raise ValueError("manager and delivery result are required")
+    gate = delivery_result.get("review_gate")
+    manifest = delivery_result.get("delivery")
+    if not isinstance(gate, dict) or gate.get("status") != "approved":
+        raise PermissionError("LAB-005A human review must be approved")
+    if not isinstance(manifest, dict) or manifest.get("delivery_status") != "approved_for_next_stage":
+        raise PermissionError("delivery is not approved for the next stage")
+    trusted_tenant = _required(tenant_id, "tenant_id")
+    if delivery_result.get("tenant_id") != trusted_tenant:
+        raise PermissionError("delivery tenant does not match trusted context")
+    registration = manager._get_repository(repository_id, trusted_tenant)
+    project_id = delivery_result.get("project_id")
+    if project_id != registration.project_id:
+        raise PermissionError("delivery project does not own the registered repository")
+    return manager.create_worktree(
+        repository_id=repository_id,
+        tenant_id=trusted_tenant,
+        project_id=registration.project_id,
+        task_id=task_id,
+        base_ref=base_ref,
+    )
