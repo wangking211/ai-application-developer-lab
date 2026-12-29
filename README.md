@@ -38,11 +38,11 @@ pipeline = KnowledgePipeline(HashEmbedding(), SQLiteVectorStore("./data/knowledg
 result = pipeline.ingest("lesson.md", tenant_id="school-a", document_id="lesson-01", version="1")
 pipeline.delete("lesson-01", "1", result["chunk_count"])
 ```
-SQLiteVectorStore 是单机教学实现，不适合大规模生产。生产环境应以事务数据库保存权威元数据和 ACL。
+SQLiteVectorStore 是单机教学实现，不适合大规模生产。
 
 ## LAB-003D 检索评测
 ```bash
-python -m unittest tests.test_retrieval_evaluation -v
+python -m unittest discover -s tests -p 'test_retrieval_evaluation.py' -v
 ```
 提供 query-level HitRate@K 和 MRR 教学评测；不是完整的标准 Recall@K/nDCG 评测套件。
 
@@ -51,12 +51,18 @@ python -m unittest tests.test_retrieval_evaluation -v
 pip install -r requirements-mcp.txt
 python -m lab_app.mcp.client_demo
 ```
-客户端会启动本地 stdio MCP Server，列出工具并调用只读课程搜索。`request_course_enrollment` 只生成待审核请求，不执行真实报名或收费。不要将示例服务直接暴露公网。
+客户端会启动本地 stdio MCP Server，列出工具并调用只读课程搜索。报名工具只生成待审核请求，不执行真实报名或收费。
+
+## LAB-004B Agent Tool Router
+```bash
+python -m unittest discover -s tests -p 'test_tool_router.py' -v
+```
+提供白名单工具注册、参数校验、角色授权、风险分级、审批、幂等和执行轨迹。审批与轨迹目前仅保存在内存中，属于教学原型。
 
 ## 目录
 - `chapters/ch01` ... `chapters/ch15`：章节实验指导
 - `common/`：基础工具、工作流与评测
-- `lab_app/`：Provider、RAG、工具治理、FastAPI、retrieval 和 MCP 子模块
+- `lab_app/`：Provider、RAG、工具治理、FastAPI、retrieval、MCP 和 Agent 子模块
 - `demos/`：可运行演示
 - `tests/`：自动化测试
 - `docs/`：实验规范、教师指南、评分量规及 LAB 实验指导
@@ -69,7 +75,7 @@ python -m lab_app.mcp.client_demo
 - LAB-003C：SQLite 持久化知识流水线
 - LAB-003D：检索质量评测与验收
 - LAB-004A：MCP Server / Client 与安全工具调用
-- LAB-004B（规划中）：Agent Tool Router、审批与执行轨迹
+- LAB-004B：Agent Tool Router、审批与执行轨迹
 - LAB-004C（规划中）：多 Agent 协作
 
 ## 安全边界
@@ -78,8 +84,9 @@ python -m lab_app.mcp.client_demo
 3. 工具参数和 MCP 调用内容均是不可信输入，必须服务端校验。
 4. 写操作必须独立授权、人工确认、幂等和审计；本示例不执行真实外部副作用。
 5. 不允许通过工具执行任意 shell、eval、任意文件路径读写或未受控网络请求。
-6. 禁止提交 `.env`、访问令牌、真实个人数据或生产数据导出。
-7. 生产部署前必须补齐认证、授权、租户隔离、传输安全、限流、监控和安全评审。
+6. 审批、幂等键和执行轨迹当前为内存教学实现，不能作为生产审计记录。
+7. 禁止提交 `.env`、访问令牌、真实个人数据或生产数据导出。
+8. 生产部署前必须补齐认证、授权、租户隔离、传输安全、限流、监控和安全评审。
 
 ## 版本
 - V1.0：15 章实验目录、标准库演示和教学规范。
@@ -89,3 +96,4 @@ python -m lab_app.mcp.client_demo
 - V1.4：LAB-003C SQLite 持久化知识流水线。
 - V1.5：LAB-003D 检索评测。
 - V1.6：LAB-004A MCP Server / Client 与安全工具调用。
+- V1.7：LAB-004B Agent Tool Router、风险审批、幂等和执行轨迹。
