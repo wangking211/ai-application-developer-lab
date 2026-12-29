@@ -1,0 +1,70 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from lab_app.agent.state_store import SQLiteStateStore
+
+
+class SQLiteStateStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / "state.db"
+        self.store = SQLiteStateStore(self.path)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_persists_across_store_instances(self):
+        self.store.put(tenant_id="tenant-a", namespace="handoff",
+                       record_id="record-1", payload={"status": "created"})
+        restarted = SQLiteStateStore(self.path)
+        self.assertEqual(
+            restarted.get(tenant_id="tenant-a", namespace="handoff",
+                          record_id="record-1"),
+            {"status": "created"},
+        )
+
+    def test_tenant_isolation_for_get_and_list(self):
+        self.store.put(tenant_id="tenant-a", namespace="evidence",
+                       record_id="e1", payload={"result": "passed"})
+        with self.assertRaises(KeyError):
+            self.store.get(tenant_id="tenant-b", namespace="evidence", record_id="e1")
+        self.assertEqual(
+            self.store.list(tenant_id="tenant-b", namespace="evidence"), []
+        )
+
+    def test_idempotency_key_returns_existing_record(self):
+        self.store.put(tenant_id="tenant-a", namespace="handoff",
+                       record_id="h1", payload={"pr": 12}, idempotency_key="manifest-1")
+        self.assertEqual(
+            self.store.get_by_idempotency_key(
+                tenant_id="tenant-a", namespace="handoff",
+                idempotency_key="manifest-1"),
+            ("h1", {"pr": 12}),
+        )
+        with self.assertRaises(ValueError):
+            self.store.put(tenant_id="tenant-a", namespace="handoff",
+                           record_id="h2", payload={"pr": 13},
+                           idempotency_key="manifest-1")
+
+    def test_upsert_updates_payload_without_losing_identity(self):
+        self.store.put(tenant_id="tenant-a", namespace="reviews",
+                       record_id="r1", payload={"status": "pending"})
+        self.store.put(tenant_id="tenant-a", namespace="reviews",
+                       record_id="r1", payload={"status": "approved"})
+        self.assertEqual(
+            self.store.get(tenant_id="tenant-a", namespace="reviews", record_id="r1"),
+            {"status": "approved"},
+        )
+
+    def test_rejects_invalid_payload_and_oversized_record(self):
+        with self.assertRaises(ValueError):
+            self.store.put(tenant_id="tenant-a", namespace="x",
+                           record_id="1", payload=[])
+        with self.assertRaises(ValueError):
+            self.store.put(tenant_id="tenant-a", namespace="x",
+                           record_id="2", payload={"large": "x" * (2 * 1024 * 1024)})
+
+
+if __name__ == "__main__":
+    unittest.main()
