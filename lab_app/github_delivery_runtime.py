@@ -10,7 +10,7 @@ import asyncio
 import logging
 import uuid
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -30,14 +30,14 @@ class DeadLetterReplayRequest(BaseModel):
 def _require_tenant_access(principal, tenant_id: str):
     """Fail-closed tenant authorization for administrative tenant routes."""
     if not isinstance(principal, dict):
-        raise PermissionError("authenticated principal is required")
+        raise HTTPException(status_code=403, detail="authenticated principal is required")
     if principal.get("is_platform_admin") is True:
         return
     allowed = principal.get("tenant_ids")
     if not isinstance(allowed, (list, tuple, set)):
         allowed = [principal.get("tenant_id")]
     if tenant_id not in allowed:
-        raise PermissionError("principal is not authorized for this tenant")
+        raise HTTPException(status_code=403, detail="principal is not authorized for this tenant")
 
 
 class GitHubDeliveryRuntime:
