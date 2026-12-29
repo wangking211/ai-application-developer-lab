@@ -102,6 +102,12 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
         poll_interval_seconds=poll_interval_seconds, worker_id=worker_id)
     app.include_router(create_github_webhook_router(runtime.ingress))
     app.state.github_delivery_runtime = runtime
-    app.add_event_handler("startup", runtime.start)
-    app.add_event_handler("shutdown", runtime.stop)
+    # Register on the router's lifecycle hooks for compatibility with current
+    # FastAPI versions where the legacy app.add_event_handler API may be absent.
+    startup_handlers = getattr(getattr(app, "router", None), "on_startup", None)
+    shutdown_handlers = getattr(getattr(app, "router", None), "on_shutdown", None)
+    if not isinstance(startup_handlers, list) or not isinstance(shutdown_handlers, list):
+        raise TypeError("FastAPI application does not expose lifecycle hook registries")
+    startup_handlers.append(runtime.start)
+    shutdown_handlers.append(runtime.stop)
     return runtime
