@@ -72,6 +72,13 @@ python -c "from lab_app.agent.team_demo import run_demo; r=run_demo(); print(r.s
 python -m unittest discover -s tests -p 'test_llm_planner.py' -v
 ```
 
+## LAB-004E LLM-backed Multi-Agent Research Team
+离线测试无需 API Key：
+```bash
+python -m unittest discover -s tests -p 'test_llm_team.py' -v
+```
+真实模型配置 AI_BASE_URL、AI_API_KEY、AI_MODEL 后，使用 `run_llm_research` 执行受控多 Agent 流程。知识上下文由调用方传入；Agent 不直接执行工具或外部副作用。详见 `docs/LAB-004E_真实模型多Agent端到端实战.md`。
+
 ## 目录
 - `chapters/ch01` ... `chapters/ch15`：章节实验指导
 - `common/`：基础工具、工作流与评测
@@ -91,6 +98,7 @@ python -m unittest discover -s tests -p 'test_llm_planner.py' -v
 - LAB-004B：Agent Tool Router、审批与执行轨迹
 - LAB-004C：多 Agent 协作与任务编排
 - LAB-004D：真实模型适配与受控任务规划
+- LAB-004E：真实模型多 Agent 端到端执行
 
 ## 安全边界
 1. 模型输出不是身份、授权或业务规则的依据。
@@ -113,3 +121,4 @@ python -m unittest discover -s tests -p 'test_llm_planner.py' -v
 - V1.7：LAB-004B Agent Tool Router、风险审批、幂等和执行轨迹。
 - V1.8：LAB-004C 多 Agent 任务编排、重试与协作轨迹。
 - V1.9：LAB-004D LLM Provider 适配与受控 Planner。
+- V2.0：LAB-004E LLM-backed 多 Agent 研究团队与端到端 trace。
