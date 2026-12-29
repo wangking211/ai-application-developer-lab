@@ -59,6 +59,13 @@ python -m unittest discover -s tests -p 'test_tool_router.py' -v
 ```
 提供白名单工具注册、参数校验、角色授权、风险分级、审批、幂等和执行轨迹。审批与轨迹目前仅保存在内存中，属于教学原型。
 
+## LAB-004C Multi-Agent Team
+```bash
+python -m unittest discover -s tests -p 'test_agent_team.py' -v
+python -c "from lab_app.agent.team_demo import run_demo; r=run_demo(); print(r.status); print(r.outputs.get('report'))"
+```
+提供确定性 Agent 团队、依赖任务图、共享上下文、重试和执行轨迹。当前不包含 LLM 自主规划、并行调度或持久化队列。
+
 ## 目录
 - `chapters/ch01` ... `chapters/ch15`：章节实验指导
 - `common/`：基础工具、工作流与评测
@@ -76,7 +83,8 @@ python -m unittest discover -s tests -p 'test_tool_router.py' -v
 - LAB-003D：检索质量评测与验收
 - LAB-004A：MCP Server / Client 与安全工具调用
 - LAB-004B：Agent Tool Router、审批与执行轨迹
-- LAB-004C（规划中）：多 Agent 协作
+- LAB-004C：多 Agent 协作与任务编排
+- LAB-004D（规划中）：真实 LLM Planner、检索 Agent 与端到端综合项目
 
 ## 安全边界
 1. 模型输出不是身份、授权或业务规则的依据。
@@ -84,7 +92,7 @@ python -m unittest discover -s tests -p 'test_tool_router.py' -v
 3. 工具参数和 MCP 调用内容均是不可信输入，必须服务端校验。
 4. 写操作必须独立授权、人工确认、幂等和审计；本示例不执行真实外部副作用。
 5. 不允许通过工具执行任意 shell、eval、任意文件路径读写或未受控网络请求。
-6. 审批、幂等键和执行轨迹当前为内存教学实现，不能作为生产审计记录。
+6. 审批、幂等键、执行轨迹和多 Agent 任务状态当前为内存教学实现，不能作为生产审计记录。
 7. 禁止提交 `.env`、访问令牌、真实个人数据或生产数据导出。
 8. 生产部署前必须补齐认证、授权、租户隔离、传输安全、限流、监控和安全评审。
 
@@ -97,3 +105,4 @@ python -m unittest discover -s tests -p 'test_tool_router.py' -v
 - V1.5：LAB-003D 检索评测。
 - V1.6：LAB-004A MCP Server / Client 与安全工具调用。
 - V1.7：LAB-004B Agent Tool Router、风险审批、幂等和执行轨迹。
+- V1.8：LAB-004C 多 Agent 任务编排、重试与协作轨迹。
