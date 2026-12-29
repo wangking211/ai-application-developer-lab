@@ -220,7 +220,7 @@ python -m unittest discover -s tests -p 'test_github_handoff.py' -v
 - LAB-005G：GitHub PR 受控交付
 
 ## LAB-005H GitHub 持续交付治理（阶段一）
-新增 tenant-scoped SQLiteStateStore（WAL、复合主键、幂等键、重启恢复），已接入 RepositoryRegistration、WorkspaceRecord、QualityEvidence、RepairProposal、修复预算、ChangeManifest、DeliveryReview、GitHub Handoff 与只读 PR/Review/Review Thread/CI 快照持久化。新增 GitHub App RS256 JWT 与 Installation Token 自动交换/内存缓存、REST/GraphQL 只读 Provider、PR Review/Thread/CI 查询、Webhook HMAC-SHA256 验签与 FastAPI 路由、租户映射、delivery ID 去重、持久化重试队列、Dispatcher，以及 fail-closed PR readiness policy。生产部署仍需注入 Secret Manager、租户映射和真实业务 handlers；当前 branch protection API 对本连接返回 403，必须保持 unknown。CI 已验证 199 项测试通过（1 项可选依赖测试跳过），MCP integration 通过。详见 `docs/LAB-005H_GitHub持续交付治理.md`。
+新增 tenant-scoped SQLiteStateStore（WAL、复合主键、幂等键、重启恢复），已接入 RepositoryRegistration、WorkspaceRecord、QualityEvidence、RepairProposal、修复预算、ChangeManifest、DeliveryReview、GitHub Handoff 与只读 PR/Review/Review Thread/CI 快照持久化。新增 GitHub App RS256 JWT 与 Installation Token 自动交换/内存缓存、REST/GraphQL 只读 Provider、PR Review/Thread/CI 查询、Webhook HMAC-SHA256 验签与 FastAPI 路由、租户映射、delivery ID 去重、持久化重试队列、Dispatcher，以及 fail-closed PR readiness policy。新增可组合的 GitHub Delivery Runtime：将 FastAPI Webhook、持久化队列、事件 Dispatcher 和后台 Worker 接入独立应用；生产部署仍需注入 Secret Manager、可信租户注册表、租户映射和真实业务 handlers。当前 branch protection API 对本连接返回 403，必须保持 unknown。详见 `docs/LAB-005H_GitHub持续交付治理.md`。
 
 ```bash
 python -m unittest discover -s tests -p 'test_state_store.py' -v
