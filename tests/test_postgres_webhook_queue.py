@@ -94,6 +94,44 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
                 tenant_id=self.tenant, delivery_id=self.delivery,
                 approved_by="admin@example.test")
 
+    def test_worker_lease_renewal_extends_only_owned_processing_events(self):
+        event = self.queue.claim_next(tenant_id=self.tenant, worker_id="worker-a")
+        before = event["lease_until"]
+        renewed = self.store.renew_worker_leases(
+            worker_id="worker-a", lease_seconds=120)
+        self.assertEqual(renewed, 1)
+        current = self.store.get(
+            tenant_id=self.tenant, namespace="github_webhook_events",
+            record_id=self.delivery)
+        self.assertGreater(current["lease_until"], before)
+        self.assertEqual(self.store.renew_worker_leases(
+            worker_id="other-worker", lease_seconds=120), 0)
+
+    def test_prometheus_metrics_include_queue_and_worker_states(self):
+        self.store.heartbeat_worker(
+            worker_id="metrics-worker", instance_id="metrics-instance",
+            status="running")
+        exposition = self.store.prometheus_metrics()
+        self.assertIn("github_delivery_workers{state=\\"running\\"}", exposition)
+        self.assertIn('github_delivery_queue_events{tenant_id="', exposition)
+        self.assertTrue(exposition.endswith("\\n"))
+
+    def test_processed_event_retention_cleanup_is_bounded(self):
+        self.queue.claim_next(tenant_id=self.tenant, worker_id="worker-a")
+        self.queue.acknowledge(
+            tenant_id=self.tenant, delivery_id=self.delivery, worker_id="worker-a")
+        with self.store._connect() as conn:
+            conn.execute("""
+                UPDATE state_records SET updated_at=now() - interval '10 days'
+                WHERE tenant_id=%s AND namespace='github_webhook_events' AND record_id=%s
+            """, (self.tenant, self.delivery))
+        removed = self.store.cleanup_processed_events(older_than_days=7, limit=1)
+        self.assertEqual(removed, 1)
+        with self.assertRaises(KeyError):
+            self.store.get(
+                tenant_id=self.tenant, namespace="github_webhook_events",
+                record_id=self.delivery)
+
     def test_state_store_is_tenant_scoped_and_idempotent(self):
         self.assertEqual(
             self.store.get_by_idempotency_key(
