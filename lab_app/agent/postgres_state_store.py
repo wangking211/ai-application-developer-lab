@@ -401,6 +401,7 @@ class PostgresStateStore:
                 event = row["payload_json"]
                 if event.get("status") != "dead_letter":
                     raise ValueError("only dead-letter events can be replayed")
+                previous_attempts = int(event.get("attempts", 0))
                 event["status"] = "queued"
                 event["attempts"] = 0
                 event["available_at"] = datetime.now(timezone.utc).isoformat()
@@ -419,7 +420,7 @@ class PostgresStateStore:
                         (tenant_id,delivery_id,action,actor_id,reason,details)
                     VALUES(%s,%s,'dead_letter_replay',%s,%s,%s::jsonb)
                 """, (tenant_id, delivery_id, approved_by.strip(), reason.strip(),
-                      json.dumps({"replay_attempt": event.get("attempts", 0)})))
+                      json.dumps({"previous_attempts": previous_attempts})))
         return event
 
     def list_delivery_audit(self, *, tenant_id: str, limit: int = 100) -> list[dict]:
