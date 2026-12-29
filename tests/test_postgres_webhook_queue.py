@@ -95,6 +95,7 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
         self.assertEqual(audit[0]["action"], "dead_letter_replay")
         self.assertEqual(audit[0]["actor_id"], "admin@example.test")
         self.assertEqual(audit[0]["reason"], "Verified handler dependency recovered")
+        self.assertEqual(audit[0]["details"]["previous_attempts"], 1)
         with self.assertRaises(ValueError):
             self.store.replay_dead_letter_event(
                 tenant_id=self.tenant, delivery_id=self.delivery,
