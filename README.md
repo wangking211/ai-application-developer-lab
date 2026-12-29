@@ -220,7 +220,7 @@ python -m unittest discover -s tests -p 'test_github_handoff.py' -v
 - LAB-005G：GitHub PR 受控交付
 
 ## LAB-005H GitHub 持续交付治理（阶段一）
-新增 tenant-scoped SQLiteStateStore（WAL、复合主键、幂等键、重启恢复），已接入 RepositoryRegistration、WorkspaceRecord、QualityEvidence、RepairProposal、修复预算、ChangeManifest、DeliveryReview、GitHub Handoff 与只读 PR/Review/Review Thread/CI 快照持久化。真实线上 GitHub Provider、Webhook 验签/重放防护、Branch Protection 读取仍待接入；当前 Fake Provider 测试不代表真实线上 PR 同步已完成。详见 `docs/LAB-005H_GitHub持续交付治理.md`。
+新增 tenant-scoped SQLiteStateStore（WAL、复合主键、幂等键、重启恢复），已接入 RepositoryRegistration、WorkspaceRecord、QualityEvidence、RepairProposal、修复预算、ChangeManifest、DeliveryReview、GitHub Handoff 与只读 PR/Review/Review Thread/CI 快照持久化。新增 GitHub Webhook HMAC-SHA256 验签、事件白名单、租户映射、最小事件信封与 delivery ID 幂等去重。真实线上 GitHub Provider、HTTP ingress/consumer、Branch Protection 读取仍待接入；当前 Fake Provider 测试不代表真实线上 PR 同步已完成。详见 `docs/LAB-005H_GitHub持续交付治理.md`。
 
 ```bash
 python -m unittest discover -s tests -p 'test_state_store.py' -v
