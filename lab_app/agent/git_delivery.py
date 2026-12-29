@@ -82,9 +82,11 @@ class DeliveryReview:
 class GitDeliveryManager:
     """Create immutable-in-memory change snapshots and independent review records."""
 
-    def __init__(self, workspace_manager: WorkspaceManager, quality_manager=None):
+    def __init__(self, workspace_manager: WorkspaceManager, quality_manager=None,
+                 state_store=None):
         self.workspace_manager = workspace_manager
         self.quality_manager = quality_manager
+        self.state_store = state_store
         self.manifests: dict[str, ChangeManifest] = {}
         self.reviews: dict[str, DeliveryReview] = {}
 
@@ -181,13 +183,16 @@ class GitDeliveryManager:
             untracked_files=untracked,
         )
         self.manifests[manifest.manifest_id] = manifest
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="git_change_manifests",
+                record_id=manifest.manifest_id, payload=asdict(manifest))
         return {**asdict(manifest), "quality_gate_status": gate_status}
 
     def submit_for_review(self, *, manifest_id: str, tenant_id: str,
                           author_id: str, quality_evidence_id: str | None = None) -> dict:
-        manifest = self.manifests.get(manifest_id)
-        if manifest is None or manifest.tenant_id != tenant_id:
-            raise PermissionError("change manifest is not available to this tenant")
+        manifest_data = self.get_manifest(manifest_id, tenant_id)
+        manifest = self.manifests[manifest_id]
         if not author_id or not author_id.strip():
             raise ValueError("author_id is required")
         gate_status = "missing"
@@ -212,13 +217,19 @@ class GitDeliveryManager:
         )
         self.reviews[review.review_id] = review
         manifest.status = "awaiting_review"
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="git_delivery_reviews",
+                record_id=review.review_id, payload=asdict(review))
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="git_change_manifests",
+                record_id=manifest.manifest_id, payload=asdict(manifest))
         return asdict(review)
 
     def decide_review(self, *, review_id: str, tenant_id: str,
                       reviewer_id: str, approved: bool, comment: str = "") -> dict:
-        review = self.reviews.get(review_id)
-        if review is None or review.tenant_id != tenant_id:
-            raise PermissionError("delivery review is not available to this tenant")
+        review_data = self.get_review(review_id, tenant_id)
+        review = self.reviews[review_id]
         if review.status != "awaiting_review":
             raise ValueError("delivery review is not pending")
         if not reviewer_id or reviewer_id.strip() == review.author_id:
@@ -231,18 +242,44 @@ class GitDeliveryManager:
         review.reviewer_comment = comment
         review.reviewed_at = _now()
         review.status = "approved_for_merge" if approved else "changes_requested"
-        manifest = self.manifests[review.manifest_id]
+        manifest = self.manifests.get(review.manifest_id)
+        if manifest is None:
+            self.get_manifest(review.manifest_id, tenant_id)
+            manifest = self.manifests[review.manifest_id]
         manifest.status = review.status
+        if self.state_store is not None:
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="git_delivery_reviews",
+                record_id=review.review_id, payload=asdict(review))
+            self.state_store.put(
+                tenant_id=tenant_id, namespace="git_change_manifests",
+                record_id=manifest.manifest_id, payload=asdict(manifest))
         return asdict(review)
 
     def get_manifest(self, manifest_id: str, tenant_id: str) -> dict:
         item = self.manifests.get(manifest_id)
+        if item is None and self.state_store is not None:
+            try:
+                item = ChangeManifest(**self.state_store.get(
+                    tenant_id=tenant_id, namespace="git_change_manifests",
+                    record_id=manifest_id))
+                self.manifests[manifest_id] = item
+            except KeyError:
+                item = None
         if item is None or item.tenant_id != tenant_id:
             raise PermissionError("change manifest is not available to this tenant")
         return asdict(item)
 
     def get_review(self, review_id: str, tenant_id: str) -> dict:
         item = self.reviews.get(review_id)
+        if item is None and self.state_store is not None:
+            try:
+                item = DeliveryReview(**self.state_store.get(
+                    tenant_id=tenant_id, namespace="git_delivery_reviews",
+                    record_id=review_id))
+                self.reviews[review_id] = item
+            except KeyError:
+                item = None
         if item is None or item.tenant_id != tenant_id:
             raise PermissionError("delivery review is not available to this tenant")
         return asdict(item)
