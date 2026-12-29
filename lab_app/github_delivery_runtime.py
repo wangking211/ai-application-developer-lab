@@ -12,6 +12,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
 
 from lab_app.agent.github_webhook import GitHubWebhookIngress
 from lab_app.agent.github_webhook_dispatcher import GitHubWebhookDispatcher
@@ -20,6 +21,23 @@ from lab_app.agent.postgres_state_store import PostgresGitHubWebhookQueue
 from lab_app.github_webhook_api import create_github_webhook_router
 
 logger = logging.getLogger(__name__)
+
+
+class DeadLetterReplayRequest(BaseModel):
+    reason: str = Field(min_length=8, max_length=1000)
+
+
+def _require_tenant_access(principal, tenant_id: str):
+    """Fail-closed tenant authorization for administrative tenant routes."""
+    if not isinstance(principal, dict):
+        raise PermissionError("authenticated principal is required")
+    if principal.get("is_platform_admin") is True:
+        return
+    allowed = principal.get("tenant_ids")
+    if not isinstance(allowed, (list, tuple, set)):
+        allowed = [principal.get("tenant_id")]
+    if tenant_id not in allowed:
+        raise PermissionError("principal is not authorized for this tenant")
 
 
 class GitHubDeliveryRuntime:
@@ -265,10 +283,21 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
         @admin_router.get("/admin/github-delivery/dead-letters/{tenant_id}")
         def github_delivery_dead_letters(tenant_id: str, limit: int = 100,
                                          _principal=Depends(admin_authorizer)):
+            _require_tenant_access(_principal, tenant_id)
             store = runtime.queue.state_store
             if not callable(getattr(store, "list_dead_letter_events", None)):
                 return {"events": [], "supported": False}
             return {"events": store.list_dead_letter_events(
+                tenant_id=tenant_id, limit=limit), "supported": True}
+
+        @admin_router.get("/admin/github-delivery/audit/{tenant_id}")
+        def github_delivery_audit(tenant_id: str, limit: int = 100,
+                                  _principal=Depends(admin_authorizer)):
+            _require_tenant_access(_principal, tenant_id)
+            store = runtime.queue.state_store
+            if not callable(getattr(store, "list_delivery_audit", None)):
+                return {"events": [], "supported": False}
+            return {"events": store.list_delivery_audit(
                 tenant_id=tenant_id, limit=limit), "supported": True}
 
         app.include_router(admin_router)
@@ -280,17 +309,19 @@ def install_github_delivery_runtime(app, *, state_store, webhook_secret: str,
 
         @replay_router.post("/admin/github-delivery/dead-letters/{tenant_id}/{delivery_id}/replay")
         def replay_github_delivery_event(tenant_id: str, delivery_id: str,
+                                         request: DeadLetterReplayRequest,
                                          principal=Depends(replay_authorizer)):
             store = runtime.queue.state_store
             if not callable(getattr(store, "replay_dead_letter_event", None)):
                 raise RuntimeError("audited dead-letter replay is not supported by this backend")
+            _require_tenant_access(principal, tenant_id)
             principal_id = (principal.get("sub") or principal.get("user_id")
                             if isinstance(principal, dict) else None)
             if not isinstance(principal_id, str) or not principal_id.strip():
                 raise PermissionError("replay approver identity is required")
             return store.replay_dead_letter_event(
                 tenant_id=tenant_id, delivery_id=delivery_id,
-                approved_by=principal_id)
+                approved_by=principal_id, reason=request.reason)
 
         app.include_router(replay_router)
     app.state.github_delivery_runtime = runtime
