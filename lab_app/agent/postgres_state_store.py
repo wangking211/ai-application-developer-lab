@@ -373,8 +373,15 @@ class PostgresStateStore:
                   AND payload_json->>'status'='dead_letter'
                 ORDER BY updated_at DESC LIMIT %s
             """, (tenant_id, limit)).fetchall()
-        return [{"delivery_id": row["record_id"], "event": row["payload_json"],
-                 "updated_at": row["updated_at"].isoformat()} for row in rows]
+        safe_fields = ("delivery_id", "event_name", "status", "attempts",
+                       "last_error", "created_at", "replayed_at", "replayed_by")
+        result = []
+        for row in rows:
+            payload = row["payload_json"]
+            summary = {key: payload.get(key) for key in safe_fields if key in payload}
+            result.append({"delivery_id": row["record_id"], "event": summary,
+                           "updated_at": row["updated_at"].isoformat()})
+        return result
 
     def replay_dead_letter_event(self, *, tenant_id: str, delivery_id: str,
                                  approved_by: str, reason: str) -> dict:
