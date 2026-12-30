@@ -158,9 +158,11 @@ class AgentNodeWorkerTests(unittest.TestCase):
         self.assertEqual(self.api.calls[-1][0], "complete")
 
     def test_api_client_rejects_non_tls_remote_endpoint(self):
-        with self.assertRaises(ValueError):
-            AgentNodeApiClient(
-                base_url="http://example.com", node_id="node-a", node_secret="secret")
+        for url in ("http://example.com", "http://localhost.evil.test",
+                    "https://user:pass@example.com", "https://example.com/path?token=x"):
+            with self.assertRaises(ValueError):
+                AgentNodeApiClient(
+                    base_url=url, node_id="node-a", node_secret="secret")
 
 
 if __name__ == "__main__":
