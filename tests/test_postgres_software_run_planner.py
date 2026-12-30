@@ -177,7 +177,7 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
         # Exhaust attempts to create a terminal prerequisite failure.
         with self.store._connect() as conn:
             conn.execute("""
-                UPDATE agent_tasks SET attempts=max_attempts
+                UPDATE agent_tasks SET attempts=max_attempts,available_at=now()
                 WHERE tenant_id=%s AND task_id=%s
             """, (run["tenant_id"], task["task_id"]))
         task2 = self.queue.claim_next(
