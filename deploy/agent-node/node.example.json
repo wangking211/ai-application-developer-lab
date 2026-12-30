@@ -3,7 +3,7 @@
   "tenant_id": "replace-with-tenant-id",
   "runtime_id": "codex",
   "runtime_version": "replace-with-installed-cli-version",
-  "capabilities": ["coding", "test"],
+  "capabilities": ["coding"],
   "workspace_root": "/var/lib/mindos-agent/worktrees",
   "state_db": "/var/lib/mindos-agent/node-state.sqlite3",
   "repositories": [
