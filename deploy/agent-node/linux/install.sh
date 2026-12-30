@@ -88,22 +88,25 @@ RELEASE_DIR="$RELEASES_DIR/$RELEASE_ID"
 PREVIOUS_TARGET="$(readlink "$PREFIX/current" 2>/dev/null || true)"
 PREVIOUS_RELEASE="${PREVIOUS_TARGET##*/}"
 
-if [[ ! -d "$RELEASE_DIR" ]]; then
+if [[ ! -f "$RELEASE_DIR/.install-complete" ]]; then
+  rm -rf -- "$RELEASE_DIR"
   install -d -m 0755 "$RELEASE_DIR"
   tar -C "$SOURCE_DIR" \
     --exclude=.git --exclude=.venv --exclude=venv --exclude=__pycache__ \
     --exclude='*.pyc' --exclude=.pytest_cache --exclude=.mypy_cache \
     -cf - . | tar -C "$RELEASE_DIR" -xf -
-fi
 
-python3 -m venv "$RELEASE_DIR/venv"
-"$RELEASE_DIR/venv/bin/python" -m pip install --upgrade pip
-"$RELEASE_DIR/venv/bin/pip" install -r "$RELEASE_DIR/requirements.txt"
+  python3 -m venv "$RELEASE_DIR/venv"
+  "$RELEASE_DIR/venv/bin/python" -m pip install --upgrade pip
+  "$RELEASE_DIR/venv/bin/pip" install -r "$RELEASE_DIR/requirements.txt"
+  "$RELEASE_DIR/venv/bin/python" -m compileall -q "$RELEASE_DIR/lab_app"
+  touch "$RELEASE_DIR/.install-complete"
+fi
 
 chown -R root:mindos-agent "$RELEASE_DIR"
 find "$RELEASE_DIR" -type d -exec chmod 0750 {} +
-find "$RELEASE_DIR" -type f -exec chmod 0640 {} +
-chmod 0750 "$RELEASE_DIR/venv/bin/python" "$RELEASE_DIR/venv/bin/pip"
+# Preserve executable bits on venv entry points and package scripts.
+find "$RELEASE_DIR" -type f -exec chmod go-w,o-rwx {} +
 
 # Keep app code immutable to the service account; data and registered Git
 # checkouts remain writable only at their explicitly configured locations.
