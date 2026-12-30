@@ -235,31 +235,6 @@ class AgentNodeWorker:
         fencing = task["fencing_token"]
         task_type = task["task_type"]
         workspace_id = task.get("workspace_id")
-        try:
-            if task_type in ("coding", "test"):
-                if workspace_id is None:
-                    payload = task["payload"]
-                    workspace = self.workspace_manager.create_worktree(
-                        repository_id=payload["repository_id"],
-                        tenant_id=self.tenant_id, project_id=task["project_id"],
-                        task_id=task_id, base_ref=payload["target_branch"])
-                    workspace_id = workspace["workspace_id"]
-                    self.api.assign_workspace(
-                        task_id=task_id, instance_id=self.instance_id,
-                        fencing_token=fencing, workspace_id=workspace_id)
-                else:
-                    self.workspace_manager._workspace(workspace_id, self.tenant_id)
-            self.api.start(task_id=task_id, instance_id=self.instance_id,
-                           fencing_token=fencing)
-        except Exception as exc:
-            try:
-                failed = self.api.fail(
-                    task_id=task_id, instance_id=self.instance_id,
-                    fencing_token=fencing, error_code=type(exc).__name__.upper()[:100],
-                    error="Agent Node workspace preparation failed")
-                return {"task_id": task_id, "status": failed["status"]}
-            except Exception:
-                return {"task_id": task_id, "status": "lease_lost"}
         stop_renewal = threading.Event()
         cancel_event = threading.Event()
         cancel_requested = threading.Event()
@@ -287,6 +262,8 @@ class AgentNodeWorker:
             interval = max(2.0, self.lease_seconds / 3)
             while not stop_renewal.wait(interval):
                 try:
+                    # Renew while the task is still claimed as well as while
+                    # the local Worktree is being provisioned.
                     self.api.renew(
                         task_id=task_id, instance_id=self.instance_id,
                         fencing_token=fencing, lease_seconds=self.lease_seconds)
@@ -308,8 +285,34 @@ class AgentNodeWorker:
 
         renewer = threading.Thread(target=renew_loop, daemon=True)
         renewer.start()
-        result = None
+        created_workspace_id = None
         try:
+            if task_type in ("coding", "test"):
+                if workspace_id is None:
+                    payload = task["payload"]
+                    workspace = self.workspace_manager.create_worktree(
+                        repository_id=payload["repository_id"],
+                        tenant_id=self.tenant_id, project_id=task["project_id"],
+                        task_id=task_id, base_ref=payload["target_branch"])
+                    workspace_id = workspace["workspace_id"]
+                    created_workspace_id = workspace_id
+                    if cancel_requested.is_set() or lease_lost.is_set():
+                        raise PermissionError("task lease or cancellation changed during workspace setup")
+                    self.api.assign_workspace(
+                        task_id=task_id, instance_id=self.instance_id,
+                        fencing_token=fencing, workspace_id=workspace_id)
+                else:
+                    self.workspace_manager._workspace(workspace_id, self.tenant_id)
+            if lease_lost.is_set():
+                return {"task_id": task_id, "status": "lease_lost"}
+            if cancel_requested.is_set():
+                self.api.acknowledge_cancel(
+                    task_id=task_id, instance_id=self.instance_id,
+                    fencing_token=fencing)
+                return {"task_id": task_id, "status": "cancelled"}
+            self.api.start(task_id=task_id, instance_id=self.instance_id,
+                           fencing_token=fencing)
+
             if task_type == "coding":
                 result = self.coding_runner.run(
                     agent_id=self.runtime_id, workspace_id=workspace_id,
@@ -353,6 +356,12 @@ class AgentNodeWorker:
             return {"task_id": task_id, "status": failed["status"],
                     "result": result}
         except Exception as exc:
+            if created_workspace_id:
+                try:
+                    self.workspace_manager.remove_worktree(
+                        workspace_id=created_workspace_id, tenant_id=self.tenant_id)
+                except Exception:
+                    pass
             if lease_lost.is_set():
                 return {"task_id": task_id, "status": "lease_lost"}
             if cancel_requested.is_set():
