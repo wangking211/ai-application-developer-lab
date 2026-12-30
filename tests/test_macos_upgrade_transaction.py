@@ -36,7 +36,7 @@ class MacOSUpgradeTransactionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()  # macOS /var aliases /private/var
         self.old = self.root / "old"
         self.new = self.root / "new"
         for p, version in [(self.old, "old"), (self.new, "new")]:
