@@ -243,23 +243,42 @@ class PostgresAgentNodeRegistry:
             raise PermissionError("Agent Node credential is invalid")
         return self._public_node(row)
 
+    @staticmethod
+    def _has_active_tasks(conn, *, tenant_id, node_id):
+        # Registry can be used without the Agent task queue in standalone
+        # enrollment deployments. If the table exists, it is authoritative.
+        if conn.execute("SELECT to_regclass('agent_tasks') AS tasks").fetchone()["tasks"] is None:
+            return False
+        return conn.execute("""
+            SELECT EXISTS(SELECT 1 FROM agent_tasks
+                WHERE tenant_id=%s AND assigned_node_id=%s
+                  AND status IN ('claimed','running','cancel_requested')) AS active
+        """, (tenant_id, node_id)).fetchone()["active"]
+
     def activate_instance(self, *, node_id: str, node_secret: str,
                           instance_id: str) -> dict:
         node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
         instance_id = self._required(instance_id, "instance_id")
         with self.store._connect() as conn:
             with conn.transaction():
+                # Lock registry first (same order as admitted claim). Never
+                # rotate a Node away from unresolved assignments or slots.
+                current = conn.execute("""
+                    SELECT * FROM agent_nodes WHERE node_id=%s AND tenant_id=%s
+                      AND revoked_at IS NULL AND status <> 'disabled' FOR UPDATE
+                """, (node_id, node["tenant_id"])).fetchone()
+                if current is None:
+                    raise PermissionError("Node activation refused during revocation")
+                rotating = current["instance_id"] != instance_id
+                if rotating or current["maintenance_id"] is not None:
+                    if (current["current_concurrency"] != 0
+                            or self._has_active_tasks(conn, tenant_id=node["tenant_id"], node_id=node_id)
+                            or (rotating and current["maintenance_id"] is not None)):
+                        raise PermissionError("Node activation refused while assignments, reservations or maintenance remain")
                 row = conn.execute("""
-                    UPDATE agent_nodes SET instance_id=%s,status='online',
-                      current_concurrency=CASE WHEN instance_id IS DISTINCT FROM %s THEN 0
-                                               ELSE current_concurrency END,last_heartbeat_at=now()
-                    WHERE node_id=%s AND tenant_id=%s AND revoked_at IS NULL
-                      AND (maintenance_id IS NULL OR
-                           (instance_id=%s AND current_concurrency=0))
-                    RETURNING *
-                """, (instance_id, instance_id, node_id, node["tenant_id"], instance_id)).fetchone()
-                if row is None:
-                    raise PermissionError("Node activation refused during maintenance or revocation")
+                    UPDATE agent_nodes SET instance_id=%s,status='online',last_heartbeat_at=now()
+                    WHERE node_id=%s AND tenant_id=%s RETURNING *
+                """, (instance_id, node_id, node["tenant_id"])).fetchone()
                 self._audit(conn, tenant_id=node["tenant_id"], action="node_instance_activated",
                             actor_id=node_id, node_id=node_id,
                             details={"instance_id": instance_id})
@@ -393,16 +412,22 @@ class PostgresAgentNodeRegistry:
         maintenance_id = self._required(maintenance_id, "maintenance_id")
         with self.store._connect() as conn:
             with conn.transaction():
+                # Recheck both counters under the same registry lock as
+                # admitted claim, not only the API's earlier drain snapshot.
+                current = conn.execute("""
+                    SELECT * FROM agent_nodes
+                    WHERE tenant_id=%s AND node_id=%s AND instance_id=%s
+                      AND maintenance_id=%s AND revoked_at IS NULL AND status <> 'disabled'
+                    FOR UPDATE
+                """, (tenant_id, node_id, instance_id, maintenance_id)).fetchone()
+                if (current is None or current["current_concurrency"] != 0
+                        or self._has_active_tasks(conn, tenant_id=tenant_id, node_id=node_id)):
+                    raise ValueError("maintenance generation changed or unresolved assignments/reservations remain")
                 row = conn.execute("""
                     UPDATE agent_nodes SET maintenance_id=NULL,
                         maintenance_requested_at=NULL,maintenance_requested_by=NULL
-                    WHERE tenant_id=%s AND node_id=%s AND instance_id=%s
-                      AND maintenance_id=%s AND current_concurrency=0
-                      AND revoked_at IS NULL AND status <> 'disabled'
-                    RETURNING *
-                """, (tenant_id, node_id, instance_id, maintenance_id)).fetchone()
-                if row is None:
-                    raise ValueError("maintenance generation changed or reserved slots remain")
+                    WHERE tenant_id=%s AND node_id=%s RETURNING *
+                """, (tenant_id, node_id)).fetchone()
                 self._audit(conn, tenant_id=tenant_id, node_id=node_id,
                             actor_id=resumed_by, action="node_maintenance_ended",
                             details={"maintenance_id": maintenance_id, "instance_id": instance_id})

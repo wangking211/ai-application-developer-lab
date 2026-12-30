@@ -210,6 +210,25 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
             except Exception as exc:
                 _http_error(exc)
 
+        @router.get("/admin/agent-nodes/{node_id}/maintenance/reconciliation")
+        def inspect_reconciliation(node_id: str,
+                                   tenant_id: str = Query(..., min_length=1, max_length=256),
+                                   instance_id: str = Query(..., min_length=1, max_length=256),
+                                   maintenance_id: str = Query(..., pattern=r"^[a-f0-9]{32}$"),
+                                   limit: int = Query(100, ge=1, le=200),
+                                   principal=Depends(admin_authorizer)):
+            require_admin_scope(principal, tenant_id)
+            try:
+                report = task_queue.inspect_node_reconciliation(
+                    tenant_id=tenant_id, node_id=node_id, instance_id=instance_id, limit=limit)
+                if report["maintenance_id"] != maintenance_id:
+                    raise HTTPException(status_code=409, detail="maintenance generation changed")
+                return report
+            except HTTPException:
+                raise
+            except Exception as exc:
+                _http_error(exc)
+
         @router.post("/admin/agent-nodes/{node_id}/maintenance/resume")
         def resume_maintenance(node_id: str, request: AdminResumeRequest,
                                principal=Depends(admin_authorizer)):

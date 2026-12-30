@@ -290,12 +290,114 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["active_tasks"], 1)
         self.assertFalse(response.json()["drained"])
-        self.queue.recover_expired_leases(tenant_id=self.tenant)
+        self.assertEqual(self.queue.recover_expired_leases(tenant_id=self.tenant), [])
         check = self.client.get(path, params=scope)
-        self.assertEqual(check.json()["active_tasks"], 0)
+        self.assertEqual(check.json()["active_tasks"], 1)
         self.assertEqual(check.json()["reserved_slots"], 1)
-        # A lease timeout may leave a local process; never silently force a drain.
         self.assertFalse(check.json()["drained"])
+        # Expired enrolled Node task remains assigned (not available to B).
+        self.assertEqual(self.queue.get_task(tenant_id=self.tenant, task_id=task["task_id"])["status"], "claimed")
+        generation = response.json()["maintenance_id"]
+        report = self.client.get(path + "/reconciliation",
+            params={**scope, "maintenance_id": generation})
+        self.assertEqual(report.status_code, 200, report.text)
+        d = report.json()
+        self.assertEqual(d["decision"], "expired_lease_quarantined")
+        self.assertEqual(d["expired_leases"], 1)
+        self.assertEqual(d["current_instance_tasks"], 1)
+        self.assertFalse(d["release_authorized"])
+        self.assertFalse(d["process_exit_verified"])
+        self.assertEqual(d["tasks"][0]["task_id"], task["task_id"])
+        self.assertEqual(d["tasks"][0]["fencing_token"], task["fencing_token"])
+        self.assertNotIn("payload", d["tasks"][0])
+        self.assertNotIn("lease_owner_id", d["tasks"][0])
+        self.assertEqual(self.client.post(path + "/resume",
+            json={**scope, "maintenance_id": generation}).status_code, 409)
+        # Simulate legacy counter drift. A zero count cannot allow resume or
+        # instance rotation while the active assignment still exists.
+        with self.store._connect() as conn:
+            conn.execute("UPDATE agent_nodes SET current_concurrency=0 WHERE node_id=%s",
+                         (a["node_id"],))
+        with self.assertRaises(ValueError):
+            self.registry.end_maintenance(**scope, node_id=a["node_id"],
+                maintenance_id=generation, resumed_by="test-admin")
+        self.assertEqual(self.api("node-a", "POST", "/agent-nodes/instance/activate",
+            {"instance_id": a["instance_id"]}).status_code, 403)
+
+    def test_reconciliation_preserves_legacy_and_remote_tasks_and_counts_complete(self):
+        a = self.nodes["node-a"]["node"]
+        b = self.nodes["node-b"]["node"]
+        for _ in range(2):
+            self.queue.enqueue(tenant_id=self.tenant, project_id=self.project,
+                run_id="reconcile-" + uuid.uuid4().hex, task_type="review",
+                payload={"private": "must-not-leak"}, agent_runtime_id="codex",
+                required_capabilities=["review"])
+        first, second = self.claim("node-a"), self.claim("node-a")
+        self.assertEqual(first["lease_instance_id"], a["instance_id"])
+        # Queue-only legacy executor is still eligible for normal recovery.
+        legacy = self.queue.enqueue(tenant_id=self.tenant, project_id=self.project,
+            run_id="legacy-" + uuid.uuid4().hex, task_type="review", payload={},
+            agent_runtime_id="legacy", required_capabilities=["review"])
+        self.queue.claim_next(tenant_id=self.tenant, node_id="legacy-worker",
+            lease_owner_id="legacy-owner", capabilities=["review"], agent_runtime_ids=["legacy"])
+        with self.store._connect() as conn:
+            conn.execute("UPDATE agent_tasks SET lease_until=now()-interval '10 seconds' WHERE task_id=%s",
+                         (first["task_id"],))
+            # Protect old assignments created before the new provenance column.
+            conn.execute("UPDATE agent_tasks SET lease_instance_id=NULL WHERE task_id=%s",
+                         (first["task_id"],))
+            conn.execute("UPDATE agent_tasks SET lease_until=now()-interval '1 second' WHERE task_id=%s",
+                         (legacy["task_id"],))
+        # The expired enrolled assignment is skipped even before maintenance.
+        recovered = self.queue.recover_expired_leases(tenant_id=self.tenant, limit=1)
+        self.assertEqual([t["task_id"] for t in recovered], [legacy["task_id"]])
+        self.assertEqual(self.queue.get_task(tenant_id=self.tenant, task_id=first["task_id"])["status"], "claimed")
+        path = f"/api/admin/agent-nodes/{a['node_id']}/maintenance"
+        scope = {"tenant_id": self.tenant, "instance_id": a["instance_id"]}
+        gen = self.client.post(path, json=scope).json()["maintenance_id"]
+        params = {**scope, "maintenance_id": gen, "limit": 1}
+        report = self.client.get(path + "/reconciliation", params=params).json()
+        self.assertEqual(report["active_tasks"], 2)
+        self.assertEqual(report["expired_leases"], 1)
+        self.assertEqual(report["unexpired_leases"], 1)
+        self.assertEqual(report["legacy_assignments"], 1)
+        self.assertTrue(report["details_truncated"])
+        self.assertEqual(len(report["tasks"]), 1)
+        self.assertEqual(report["tasks"][0]["task_id"], first["task_id"])
+        self.assertNotIn("must-not-leak", str(report))
+        self.assertEqual(self.client.get(path + "/reconciliation",
+            params={**params, "maintenance_id": "f"*32}).status_code, 409)
+        self.assertEqual(self.client.get(path + "/reconciliation",
+            params={**params, "instance_id": b["instance_id"]}).status_code, 404)
+        # A direct call cannot bypass registered-Node admission.
+        self.assertIsNone(self.queue.claim_next(tenant_id=self.tenant,
+            node_id=a["node_id"], lease_owner_id="legacy-bypass",
+            capabilities=["review"], agent_runtime_ids=["legacy"]))
+        # B remains independently operational.
+        self.queue.enqueue(tenant_id=self.tenant, project_id=self.project,
+            run_id="node-b-" + uuid.uuid4().hex, task_type="review", payload={},
+            agent_runtime_id="opencode", required_capabilities=["review"])
+        task_b = self.claim("node-b")
+        self.run_workspace_task_on_review("node-b", task_b)
+        self.assertEqual(self.queue.get_task(tenant_id=self.tenant, task_id=second["task_id"])["status"], "claimed")
+
+    def test_reconciliation_identifies_residual_slot_without_releasing_it(self):
+        a = self.nodes["node-a"]["node"]
+        self.assertTrue(self.registry.reserve_slot(node_id=a["node_id"],
+            node_secret=self.nodes["node-a"]["secret"], instance_id=a["instance_id"]))
+        scope = {"tenant_id": self.tenant, "instance_id": a["instance_id"]}
+        path = f"/api/admin/agent-nodes/{a['node_id']}/maintenance"
+        gen = self.client.post(path, json=scope).json()["maintenance_id"]
+        for _ in range(2):
+            report = self.client.get(path + "/reconciliation",
+                params={**scope, "maintenance_id": gen}).json()
+            self.assertEqual(report["reserved_slots"], 1)
+            self.assertEqual(report["active_tasks"], 0)
+            self.assertEqual(report["unaccounted_reservations"], 1)
+            self.assertEqual(report["decision"], "residual_reservations_manual_review")
+            self.assertFalse(report["release_authorized"])
+        self.assertEqual(self.client.post(path + "/resume",
+            json={**scope, "maintenance_id": gen}).status_code, 409)
 
     def run_workspace_task_on_review(self, key, task):
         node = self.nodes[key]["node"]

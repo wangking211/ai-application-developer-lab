@@ -95,6 +95,11 @@ class FakeQueue:
     def count_active_node_tasks(self, **kwargs):
         return self.active_count
 
+    def inspect_node_reconciliation(self, **kwargs):
+        self.inspect_args = kwargs
+        return {"maintenance_id": "a" * 32, "read_only": True,
+                "release_authorized": False, "active_tasks": self.active_count}
+
     def claim_next(self, **kwargs):
         self.claim_args = kwargs
         return dict(self.task)
@@ -247,6 +252,25 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertTrue(r.json()["maintenance"])
         self.assertEqual(self.registry.reserved, 0)
         self.assertIsNone(self.queue.claim_args)
+
+    def test_reconciliation_admin_scope_and_generation(self):
+        app = FastAPI()
+        install_agent_node_api(app, registry=self.registry, task_queue=self.queue,
+            admin_authorizer=lambda: {"sub": "tenant-admin", "tenant_ids": ["tenant-a"]})
+        client = TestClient(app)
+        path = "/api/admin/agent-nodes/node-1/maintenance/reconciliation"
+        params = {"tenant_id": "tenant-a", "instance_id": "instance-1",
+                  "maintenance_id": "a"*32, "limit": 1}
+        self.assertEqual(self.client.get(path, params=params).status_code, 404)
+        self.assertEqual(client.get(path, params={**params, "tenant_id": "other"}).status_code, 403)
+        self.assertEqual(client.get(path, params={**params, "maintenance_id": "b"*32}).status_code, 409)
+        self.assertEqual(client.get(path, params={**params, "limit": 201}).status_code, 422)
+        response = client.get(path, params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["read_only"])
+        self.assertFalse(response.json()["release_authorized"])
+        self.assertEqual(self.queue.inspect_args, {"tenant_id": "tenant-a",
+            "node_id": "node-1", "instance_id": "instance-1", "limit": 1})
 
     def test_admin_maintenance_is_tenant_scoped_and_resume_requires_drained_generation(self):
         app = FastAPI()

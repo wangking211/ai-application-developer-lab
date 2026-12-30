@@ -499,3 +499,38 @@ sudo python3 deploy/agent-node/repair_upgrade.py --root /opt/mindos-agent --inst
 跨平台 fixture 验证真实 NTFS Junction/POSIX Symlink 绑定移动、Windows 两次改名间缺失 current、故障后恢复、终态归档、历史失败链接清理、错误 transaction/generation、未知/普通目录、服务 probe 失效、归档失败重试、双实例和 data/release 保留。Windows runner 增加 CreateFileW 与 PowerShell 原生锁冲突及未注册服务拒绝验证；macOS probe 输出分支使用模拟命令响应。真实已注册 WinSW/LaunchDaemon 的停机与 disabled 正向验证、进程树隔离、物理断电测试未完成。
 
 下一增量：残留 slot/lease 只读对账与进程/任务身份的 fencing 证据，再设计有明确前提的 reconciliation；不可用简单 set concurrency=0 替代安全对账。保留此前要求的 Windows 实际服务身份下 drain 证据与真实双实例试点。
+
+## 18. R1-04B-02B-02B-01：远程租约隔离与残留槽位只读对账
+
+### 18.1 为什么先隔离再对账
+
+现有 API 的预约计数与任务领取/结束分别提交：在 reserve 成功而 claim 未完成、任务已完成而 release 尚未提交时，进程/请求异常可留下残余计数。租约过期只能说明旧 fencing token 无法继续正常提交，不代表 Coding Agent 或其子进程已经停止；自动让其他 Node 重领可能重复写入或者产生外部副作用。因此本阶段不自动清零、不自动重新派发已登记远程节点的过期任务，也不以 heartbeat 超时作为执行退出证据。优先安全，异常任务可能持续阻塞，直至后续授权对账/人工事件处置。
+
+- agent_tasks 增量新增可空 lease_instance_id；新 Agent Node API admission claim 记录登记 instance，核对 lease_owner_id 与 node_id:instance_id 精确对应。原记录未迁移为虚假的 instance。
+- 背景 recover_expired_leases 排除 lease_instance_id 非空的远程分配；同时排除 tenant_id + assigned_node_id 匹配任何 registry Node 的旧记录（包括 revoked）。即使尚未进入维护亦不自动将这些任务重排队、自动确认取消或 dead letter。旧 worker 仍会因租约超时而被拒绝续租/提交；原分配、fencing token、worktree 和预约计数保留。
+- 纯 queue-only、未登记 worker 的旧超时恢复机制保持兼容；过滤在 LIMIT 前执行，隔离任务不会堵住其他可回收工作。新 admission 持久标记即使登记表不再存在，仍不会自动回收。
+- 已登记 Node 不能以没有 admitted_instance_id 的 queue-only claim 路径绕过 admission。
+- activate_instance 在登记行锁内核对不存在残余预约/活跃分配后才允许切换 instance；维护中只允许同一 instance 且真正无活跃分配/预约时重启登记。end_maintenance 同样在登记行锁内同时核对任务表和预约计数，防止 API 先前快照或非 API 调用绕过任务状态检查。登记行锁与 admitted claim 的 FOR SHARE 互斥。未初始化 task queue 的独立 registry 部署兼容。
+
+### 18.2 管理员对账 API（只读）
+
+`GET /api/admin/agent-nodes/{node_id}/maintenance/reconciliation?tenant_id=...&instance_id=...&maintenance_id=...&limit=100`
+
+仅在配置可信 admin_authorizer 时挂载；同 tenant 管理员或平台管理员才可访问，且必须带精确当前 maintenance generation。实例缺失 404、范围拒绝 403、代次不匹配 409、limit 1..200。Node bearer 不授予此管理员权限。
+
+所有统计与样本使用同一 PostgreSQL statement/MVCC snapshot（observed_at），不存在将两个时间点的计数硬拼成自动 release 指令。包括 reserved_slots、active_tasks、current_instance_tasks、foreign_owner_tasks、expired/unexpired/missing_leases、legacy_assignments、unaccounted_reservations、current_tasks_without_reservations。详情仅包含 task_id/status/fencing_token/lease_until/attempts/max_attempts/owner_matches_instance/instance_recorded/lease_state，不输出任务 payload、凭据、原始 owner、路径；超过 limit 时 details_truncated=true，统计仍完整。优先列缺失/过期租约。process_exit_verified=false、release_authorized=false 与 read_only=true 是固定约束。
+
+| decision | 含义 |
+|---|---|
+| maintenance_required | 尚未维护（内部快照；公开接口要求当前代次） |
+| assignment_inconsistency_manual_review | 非当前 instance 所有、缺少租约或任务数超过预约；保留现场 |
+| expired_lease_quarantined | 过期任务仍保持分配，不能根据超时自动重跑 |
+| wait_for_active_tasks | 已领取任务仍可正常续租、结束；等待 |
+| residual_reservations_manual_review | 当前无活跃任务但预约仍存在，不证明可以安全清零 |
+| drained | 当前快照中维护已激活、无任务或预约；不代表独立的 OS 进程树证明 |
+
+unaccounted_reservations 是数量差值（可能包含在途 poll 或残余预约），不是可直接清理的槽位 ID 或数量。对账不修改队列、登记、维护状态，不恢复领取。滚动更新前需协调所有 API/Worker/后台 lease recovery 副本一致升级；旧副本的恢复逻辑仍可能重派远程任务。此前已被旧版本重派的任务无法靠本次迁移追溯实际进程状态。
+
+### 18.3 验收与下一增量
+
+真实 PostgreSQL 两节点 E2E 检查过期远程任务隔离（含旧记录）、其他 legacy 任务仍可恢复、limit 截断不影响统计、错误代次/实例拒绝、跨 Node 独立运行、剩余预约只读识别、历史计数漂移下不可 resume/activate；HTTP 合约测试验证管理员授权及界限。当前未实现异常任务安全释放或新的预约唯一 token。下一阶段需改造预约为可追踪的持久事务（claim 与 slot 同事务，任务终态与 slot release 同事务），并为隔离任务设计管理员授权、实际执行进程终止证据、精确 task/fencing token 及代次核对的处置协议。禁止仅根据 lease timeout、报告差值或人工清零重派。

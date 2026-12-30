@@ -63,7 +63,8 @@ class PostgresAgentTaskQueue:
             """)
             conn.execute("""
                 ALTER TABLE agent_tasks
-                ADD COLUMN IF NOT EXISTS affinity_node_id TEXT
+                ADD COLUMN IF NOT EXISTS affinity_node_id TEXT,
+                ADD COLUMN IF NOT EXISTS lease_instance_id TEXT
             """)
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_agent_tasks_claimable
@@ -389,6 +390,9 @@ class PostgresAgentTaskQueue:
         with self.store._connect() as conn:
             with conn.transaction():
                 if admitted_instance_id is not None:
+                    admitted_instance_id = self._required(admitted_instance_id, "admitted_instance_id")
+                    if lease_owner_id != f"{node_id}:{admitted_instance_id}":
+                        raise PermissionError("admitted instance and lease owner mismatch")
                     # Agent Node API admission path: hold the registry row lock
                     # until task claim commits. This serializes claim vs the
                     # admin's maintenance UPDATE, not just a stale polling read.
@@ -400,6 +404,14 @@ class PostgresAgentTaskQueue:
                         FOR SHARE
                     """, (tenant_id, node_id, admitted_instance_id)).fetchone()
                     if admitted is None:
+                        return None
+                elif conn.execute("SELECT to_regclass('agent_nodes') AS registry").fetchone()["registry"] is not None:
+                    # Keep legacy queue-only callers working for unregistered
+                    # workers, but never bypass admission for enrolled Nodes.
+                    registered = conn.execute("""
+                        SELECT node_id FROM agent_nodes WHERE tenant_id=%s AND node_id=%s FOR SHARE
+                    """, (tenant_id, node_id)).fetchone()
+                    if registered is not None:
                         return None
                 row = conn.execute("""
                     SELECT t.* FROM agent_tasks t
@@ -424,12 +436,13 @@ class PostgresAgentTaskQueue:
                 fencing = int(row["fencing_token"]) + 1
                 updated = conn.execute("""
                     UPDATE agent_tasks SET status='claimed', attempts=attempts+1,
-                      assigned_node_id=%s, lease_owner_id=%s,
+                      assigned_node_id=%s, lease_owner_id=%s, lease_instance_id=%s,
                       lease_until=%s, fencing_token=%s,
                       started_at=COALESCE(started_at,now()), updated_at=now()
                     WHERE task_id=%s AND tenant_id=%s
                     RETURNING *
-                """, (node_id, lease_owner_id, now + timedelta(seconds=lease_seconds),
+                """, (node_id, lease_owner_id, admitted_instance_id,
+                      now + timedelta(seconds=lease_seconds),
                       fencing, row["task_id"], tenant_id)).fetchone()
         return self._row(updated)
 
@@ -579,19 +592,39 @@ class PostgresAgentTaskQueue:
         return self._row(updated)
 
     def recover_expired_leases(self, *, tenant_id: str, limit: int = 100) -> list[dict]:
+        """Recover legacy queue-only leases, not admitted remote Node work.
+
+        Lease timeout fences API mutations, but is not process-exit evidence.
+        Remote assignments stay quarantined in their active state until a
+        separately authorized reconciliation protocol can establish quiescence.
+        Legacy admitted tasks predating lease_instance_id are protected by
+        matching their enrolled Node; revocation also does not prove exit.
+        """
         if not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         recovered = []
         now = _now()
         with self.store._connect() as conn:
             with conn.transaction():
+                has_registry = conn.execute(
+                    "SELECT to_regclass('agent_nodes') AS registry").fetchone()["registry"] is not None
+                # Only a static SQL fragment is selected; all external values
+                # remain bound parameters. Skip registered Node assignments,
+                # including revoked and legacy rows, before applying LIMIT.
+                registry_guard = ("""
+                      AND NOT EXISTS (
+                        SELECT 1 FROM agent_nodes n
+                        WHERE n.tenant_id=t.tenant_id AND n.node_id=t.assigned_node_id
+                      )
+                """ if has_registry else "")
                 rows = conn.execute("""
-                    SELECT * FROM agent_tasks
-                    WHERE tenant_id=%s
-                      AND status IN ('claimed','running','cancel_requested')
-                      AND lease_until <= %s
-                    ORDER BY lease_until ASC LIMIT %s
-                    FOR UPDATE SKIP LOCKED
+                    SELECT t.* FROM agent_tasks t
+                    WHERE t.tenant_id=%s
+                      AND t.status IN ('claimed','running','cancel_requested')
+                      AND t.lease_until <= %s AND t.lease_instance_id IS NULL
+                """ + registry_guard + """
+                    ORDER BY t.lease_until ASC,t.task_id ASC LIMIT %s
+                    FOR UPDATE OF t SKIP LOCKED
                 """, (tenant_id, now, limit)).fetchall()
                 for task in rows:
                     if task["status"] == "cancel_requested":
@@ -664,6 +697,90 @@ class PostgresAgentTaskQueue:
                             or row["payload"] != json.loads(encoded)):
                         raise ValueError("event sequence is already bound to different content")
         return self._row(row)
+
+    def inspect_node_reconciliation(self, *, tenant_id: str, node_id: str,
+                                    instance_id: str, limit: int = 100) -> dict:
+        """One statement/MVCC snapshot; strictly read-only operational evidence.
+
+        Never infer local process termination or safe releases from the counts.
+        No task payloads, workspace paths, credentials or raw owner IDs leave
+        this method. Counts remain complete even when detail is truncated.
+        """
+        tenant_id = self._required(tenant_id, "tenant_id")
+        node_id = self._required(node_id, "node_id")
+        instance_id = self._required(instance_id, "instance_id")
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                WITH node AS (
+                    SELECT tenant_id,node_id,instance_id,maintenance_id,
+                           current_concurrency,max_concurrency,last_heartbeat_at
+                    FROM agent_nodes
+                    WHERE tenant_id=%s AND node_id=%s AND instance_id=%s
+                      AND revoked_at IS NULL AND status <> 'disabled'
+                ), active AS (
+                    SELECT t.task_id,t.status,t.fencing_token,t.lease_until,
+                           t.attempts,t.max_attempts,
+                           t.lease_instance_id IS NOT NULL AS instance_recorded,
+                           COALESCE(
+                             t.lease_owner_id=n.node_id || ':' || n.instance_id
+                             AND (t.lease_instance_id IS NULL OR t.lease_instance_id=n.instance_id),
+                             false) AS owner_matches_instance,
+                           CASE WHEN t.lease_until IS NULL THEN 'missing'
+                                WHEN t.lease_until <= statement_timestamp() THEN 'expired'
+                                ELSE 'unexpired' END AS lease_state
+                    FROM agent_tasks t JOIN node n
+                      ON t.tenant_id=n.tenant_id AND t.assigned_node_id=n.node_id
+                    WHERE t.status IN ('claimed','running','cancel_requested')
+                ), stats AS (
+                    SELECT count(*) AS active_tasks,
+                           count(*) FILTER (WHERE owner_matches_instance) AS current_instance_tasks,
+                           count(*) FILTER (WHERE NOT owner_matches_instance) AS foreign_owner_tasks,
+                           count(*) FILTER (WHERE lease_state='expired') AS expired_leases,
+                           count(*) FILTER (WHERE lease_state='missing') AS missing_leases,
+                           count(*) FILTER (WHERE lease_state='unexpired') AS unexpired_leases,
+                           count(*) FILTER (WHERE NOT instance_recorded) AS legacy_assignments
+                    FROM active
+                ), sample AS (
+                    SELECT * FROM active ORDER BY
+                        CASE lease_state WHEN 'missing' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END,
+                        task_id LIMIT %s
+                )
+                SELECT n.node_id,n.instance_id,n.maintenance_id,
+                       n.current_concurrency AS reserved_slots,n.max_concurrency,
+                       n.last_heartbeat_at, statement_timestamp() AS observed_at,
+                       stats.*, COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY
+                           CASE s.lease_state WHEN 'missing' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END,
+                           s.task_id) FROM sample s),'[]'::jsonb) AS tasks
+                FROM node n CROSS JOIN stats
+            """, (tenant_id, node_id, instance_id, limit)).fetchone()
+        if row is None:
+            raise KeyError("active Node instance not found")
+        report = dict(row)
+        reserved, active_count = report["reserved_slots"], report["active_tasks"]
+        own = report["current_instance_tasks"]
+        report.update(
+            schema_version=1, read_only=True, process_exit_verified=False,
+            release_authorized=False, maintenance_active=report["maintenance_id"] is not None,
+            unaccounted_reservations=max(0, reserved-own),
+            current_tasks_without_reservations=max(0, own-reserved),
+            details_truncated=active_count > len(report["tasks"]),
+            drained=report["maintenance_id"] is not None and reserved == 0 and active_count == 0)
+        if not report["maintenance_active"]:
+            decision = "maintenance_required"
+        elif report["foreign_owner_tasks"] or report["missing_leases"] or own > reserved:
+            decision = "assignment_inconsistency_manual_review"
+        elif report["expired_leases"]:
+            decision = "expired_lease_quarantined"
+        elif active_count:
+            decision = "wait_for_active_tasks"
+        elif reserved:
+            decision = "residual_reservations_manual_review"
+        else:
+            decision = "drained"
+        report["decision"] = decision
+        return report
 
     def count_active_node_tasks(self, *, tenant_id: str, node_id: str) -> int:
         """Conservative drain check, including expired but unreconciled leases.

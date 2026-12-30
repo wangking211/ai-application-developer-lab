@@ -70,6 +70,13 @@ class PostgresAgentNodeRegistryTests(unittest.TestCase):
             agent_version="node-agent/1.0", metadata={"load": "normal"})
         self.assertEqual(beat["current_concurrency"], 2)
         rotated = "instance-restart-" + uuid.uuid4().hex
+        # A new instance must not zero unresolved server reservations.
+        with self.assertRaises(PermissionError):
+            self.registry.activate_instance(
+                node_id=node["node_id"], node_secret=secret, instance_id=rotated)
+        for _ in range(2):
+            self.registry.release_slot(node_id=node["node_id"], node_secret=secret,
+                                       instance_id=node["instance_id"])
         self.registry.activate_instance(
             node_id=node["node_id"], node_secret=secret, instance_id=rotated)
         with self.assertRaises(PermissionError):
