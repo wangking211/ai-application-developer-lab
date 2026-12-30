@@ -20,7 +20,7 @@ done
 [[ -d "$SOURCE" && -f "$SOURCE/requirements.txt" && -f "$SOURCE/lab_app/agent/node_cli.py" ]] || { echo "Invalid Agent Node source." >&2; exit 2; }
 [[ "$INSTANCE" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || { echo "Invalid instance." >&2; exit 2; }
 id "$SERVICE_USER" >/dev/null 2>&1 || { echo "Unknown service user: $SERVICE_USER" >&2; exit 2; }
-[[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "Invalid health timeout." >&2; exit 2; }
+[[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] && (( HEALTH_TIMEOUT >= 5 && HEALTH_TIMEOUT <= 300 )) || { echo "Health timeout must be 5-300 seconds." >&2; exit 2; }
 command -v python3 >/dev/null && command -v git >/dev/null || { echo "Python 3.11+ and Git required." >&2; exit 2; }
 
 LABEL="system/com.mizhike.mindos-agent-node.$INSTANCE"
@@ -64,7 +64,12 @@ if [[ -e "$BACKUP_LINK" || -e "$FAILED_LINK" ]]; then
   echo "A previous upgrade recovery artifact exists; inspect it before retrying." >&2
   exit 2
 fi
-SHA="$(git -C "$SOURCE" rev-parse --short=12 HEAD 2>/dev/null || date -u +%Y%m%d%H%M%S)"
+git -C "$SOURCE" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "Source must be a Git checkout." >&2; exit 2; }
+if [[ -n "$(git -C "$SOURCE" status --porcelain)" ]]; then
+  echo "Source checkout has uncommitted changes; commit or clean it before upgrading." >&2
+  exit 2
+fi
+SHA="$(git -C "$SOURCE" rev-parse --short=12 HEAD)"
 REL="$PREFIX/releases/$SHA"
 if [[ ! -f "$REL/.install-complete" ]]; then
   rm -rf "$REL"
