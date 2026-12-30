@@ -78,6 +78,10 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_upgrade_repair.py' -v
       - name: Test redacted read-only runtime diagnostics
         run: python -m unittest discover -s tests -p 'test_node_diagnostics.py' -v
+      - name: Exercise persistent execution journal and real cross-process worker lock
+        run: python -m unittest discover -s tests -p 'test_execution_journal.py' -v
+      - name: Exercise real root subprocess observations
+        run: python -m unittest discover -s tests -p 'test_agent_execution_identity.py' -v
       - name: Validate macOS shell syntax and plist
         if: runner.os == 'macOS'
         run: |

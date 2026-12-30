@@ -164,6 +164,56 @@ class AgentNodeCliConfigTests(unittest.TestCase):
             self.assertEqual(main(["maintenance-status", "--config", "unused",
                                    "--maintenance-id", "b" * 32]), 2)
 
+    def test_execution_journal_status_is_read_only_without_credentials(self):
+        from lab_app.agent.node_cli import execution_journal_status
+        from lab_app.agent.execution_journal import ExecutionJournal,journal_path
+        with tempfile.TemporaryDirectory() as temp:
+            config={"tenant_id":"tenant-a","node_id":"node-a","instance_id":"instance-a",
+                    "state_db":str(Path(temp)/"state.sqlite3")}
+            with patch("lab_app.agent.node_cli._load_config",return_value=(None,config)), \
+                 patch("lab_app.agent.node_cli.OSSecretStore") as secret, \
+                 patch("lab_app.agent.node_cli.build_worker") as build:
+                report=execution_journal_status("unused")
+                self.assertFalse(report["initialized"])
+                path=journal_path(config["state_db"])
+                self.assertFalse(path.exists())
+                journal=ExecutionJournal(path,tenant_id="tenant-a",node_id="node-a",instance_id="instance-a")
+                with journal.worker_session():
+                    op=journal.begin_claim()
+                report=execution_journal_status("unused",operation_id=op)
+                self.assertEqual(report["pending_count"],1)
+                self.assertEqual(report["operation"]["phase"],"claim_pending")
+                self.assertFalse(report["process_tree_verified"])
+                secret.assert_not_called()
+                build.assert_not_called()
+
+    def test_execution_journal_cli_close_requires_modern_held_ledger_response(self):
+        from lab_app.agent.node_cli import execution_journal_resolve
+        from lab_app.agent.execution_journal import ExecutionJournal,journal_path
+        with tempfile.TemporaryDirectory() as temp:
+            config={"tenant_id":"tenant-a","node_id":"node-a","instance_id":"instance-a",
+                    "state_db":str(Path(temp)/"state.sqlite3"),"server_url":"https://example.invalid"}
+            journal=ExecutionJournal(journal_path(config["state_db"]),
+                tenant_id="tenant-a",node_id="node-a",instance_id="instance-a")
+            with journal.worker_session():
+                op=journal.begin_claim()
+            raw={"node_id":"node-a","instance_id":"instance-a","maintenance_active":True,
+                 "maintenance_id":"c"*32,"reserved_slots":0,"active_tasks":0,"drained":True}
+            args=dict(operation_id=op,maintenance_id="c"*32,evidence_ref="INC-001",
+                confirm_service_disabled_and_stopped=True,confirm_all_processes_quiesced=True,
+                confirm_side_effects_reviewed=True)
+            with patch("lab_app.agent.node_cli._load_config",return_value=(None,config)), \
+                 patch("lab_app.agent.node_cli.OSSecretStore"), \
+                 patch("lab_app.agent.node_cli.AgentNodeApiClient") as client:
+                client.return_value.maintenance_status.return_value=raw
+                with self.assertRaisesRegex(ValueError,"ledger status required"):
+                    execution_journal_resolve("unused",**args)
+                self.assertEqual(journal.status()["pending_count"],1)
+                raw["held_reservations"]=0
+                receipt=execution_journal_resolve("unused",**args)
+                self.assertFalse(receipt["server_mutated"])
+                self.assertEqual(journal.status()["pending_count"],0)
+
     def test_save_config_does_not_add_credentials_and_restricts_posix_mode(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "node.json"

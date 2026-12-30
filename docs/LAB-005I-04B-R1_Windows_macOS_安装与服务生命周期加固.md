@@ -623,3 +623,43 @@ unaccounted_reservations 是数量差值（可能包含在途 poll 或残余预�
 这不是 Job Object/cgroup/进程树收容方案。root PID 是节点报告的观测值，不是防 PID 复用证据；容器 CLI 退出也不代表容器退出。服务重启后仍可能重新使用 instance，需后续 boot/process identity fencing 和独立持久本地 journal；当前停止轮询仅限制当前 worker 进程，不声称阻止服务管理器重启。因此 process_exit_verified 恒 false，管理员处置仍需外部完整停机证据；不自动释放历史残余计数。
 
 部署要求：先完整停止旧 API、后台回收和旧 worker，协调 gate 和 schema，再统一升级；禁止混用。新增真实 PostgreSQL E2E 检查 claim ID 与 ledger、全部错误身份操作拒绝、start 持久化、事件 exact replay、retry 独立 ID、篡改 ledger 绑定阻止 renew；本地真实 Python 子进程验证 root spawn/exit 和重复 ID 拒绝，容器 CLI 测试仅以 subprocess fixture 验证边界，不是真实容器验收。下一增量 03B-02：跨平台根进程/子进程身份、本地持久 journal、服务重启 fencing 及实际 Job Object / POSIX 收容验证。
+
+## 22. R1-04B-02B-02B-03B-02A：本地执行日志、互斥启动及重启隔离
+
+### 22.1 持久化与准入
+
+- CLI 构建的 Agent Node 在原 state_db 同一持久数据目录使用 `<state_db>.execution-journal.sqlite3` 与稳定 `.lock` 文件；SQLite FULL 同步事务，按 tenant/node 绑定数据库，按 instance/随机 worker session 区分每次运行。POSIX 使用 flock，Windows 使用非阻塞字节范围锁；worker 从 initialize 前到轮询结束持有锁。锁释放（包括进程崩溃）不删除日志。需使用本机受保护持久磁盘，权限由管理员配置；不可将目录同步/迁移/复制给其他节点，不可删除/替换 lock 或 DB。日志非防恶意管理员篡改的安全边界。
+- 每次 claim 发出前持久化 claim_pending（含随机 operation_id）；只有收到明确空结果才关闭为 no_task。丢失或格式不合法响应、SQLite 写入失败、进程退出均保持待处置记录，即使尚不知道 task_id。已确认的空轮询仅保留最近100条，不无限增长；真实执行记录不自动删除。
+- 领取后、操作工作树前验证服务器完整 tenant/node/instance/owner、状态、reservation_id、execution_id 和 fence；记录 claimed -> workspace_intent -> start_intent -> runner_intent。实际 Popen 根进程观测在远程事件请求之前落盘（PID、退出码、kind），不存任务 payload、输出、凭据、env 或工作树路径。终态请求前写入 terminal_pending；只有响应精确匹配 task/reservation/execution/fence、动作许可的状态时才写 settled；正常 coding/test 提交还要求本地已记录根进程退出观测。服务器可能已提交而客户端未确认，此时仍保持本地待处置，不能盲目重试或补发 fail。
+- 启动时任何未结记录（含不同 instance）阻止 worker 激活与领取；同目录并发进程也拒绝。CLI check 额外显示 pending 数和警告。服务端 activate_instance 在 registry 锁内即使同一 instance、未进入维护，也拒绝存在 active task、slot 或 held ledger 的启动，避免旧版缺日志节点/复制配置绕开已有分配。正常已运行 worker 的续租、终态不依赖再次 activate。
+- 该机制防止本地重启丢失待处置记录；不声明能阻止复制 credential 到另一目录/机器、旧版本程序绕过或服务管理器自动重启。编程库单独调用 AgentNodeWorker 可不注入日志，仅供测试/专用集成，真实 CLI 总是注入。服务器未进入维护但无待处理分配时仍可以启动注册实例。
+
+### 22.2 检查与明确处置流程
+
+以下命令以同一服务配置执行；status 不调用凭据/服务端，不创建数据库，不读取任务正文或输出：
+
+```bash
+python -m lab_app.agent.node_cli execution-journal-status --config node.json
+python -m lab_app.agent.node_cli execution-journal-status --config node.json --operation-id <operation-id>
+```
+
+状态退出 0 表示日志已初始化且无 pending；2 表示未初始化、存在 pending 或读取失败。不代表没有正在运行的 worker 或已验证进程树退出。发生 claim_pending/runner_intent/terminal_pending 等异常时：
+
+1. 禁用并停止实际服务与自动重启，确认所有执行进程、后代、容器和在途请求完全静止，检查工作树及外部副作用。禁止仅根据本地 PID、根退出、服务 stopped 或租约超时作判断。
+2. 管理员在服务器开启 maintenance，按第20节独立处理异常任务；读取同一 maintenance_id 的实时结果，确保 active_tasks=reserved_slots=held_reservations=0。若服务器已正常提交但响应丢失，仍需获取明确 drained 状态。历史残余/损坏记录由事件处置流程调查。
+3. 在保持同一维护代次和真实停机的条件下，用同一配置及能够读取 Node 凭据的授权服务身份明确关闭一个本地 operation（不修改服务器）：
+
+```bash
+python -m lab_app.agent.node_cli execution-journal-resolve --config node.json \
+  --operation-id <operation-id> --maintenance-id <maintenance-id> \
+  --evidence-ref INC-20261231-001 --confirm-service-disabled-and-stopped \
+  --confirm-all-processes-quiesced --confirm-side-effects-reviewed
+```
+
+处置要求存在日志、精确 operation/instance、三项真实声明与不含秘密的事件编号、获取同一配置对应节点的现代 held ledger 字段及精确 drained maintenance；同时持有执行锁。实际检查与本地 SQLite 提交并非跨服务器分布式事务，因此管理员必须维持 gate，禁止他人并发 resume。关闭状态 operator_closed，保留原身份、事件历史、maintenance_id、evidence_ref；相同历史回执可重放，不再次关闭或修改服务器。返回 process_tree_verified=false、server_mutated=false、maintenance_resumed=false。对损坏日志不自动初始化、不清零、不删文件、不自动强杀进程。恢复前先重新检查日志、服务真实身份/凭据/健康与服务器维护状态，然后由管理员独立恢复启动和授权 resume。
+
+### 22.3 测试与后续边界
+
+真实 SQLite + 子进程测试模拟持锁时并发拒绝、强制杀死 worker 后日志仍在且重启拒绝；精确终态回执、无进程树假证明、错误代次/缺 ledger/未确认副作用/跨 instance/损坏 DB 均保持阻塞；CLI 只读、不调用凭据、显式处置必须读取服务器现代 ledger；worker 领取响应丢失或身份不匹配不执行也不补发终态；真实 PostgreSQL 同 instance 重启必须待预约结束。Windows/macOS CI 增加真实跨进程锁与 Python 根进程观测测试。
+
+本增量未实现 Windows Job Object、不支持自动收容已逃逸的 POSIX 子进程，也未证明容器 CLI 对应容器退出、磁盘物理断电 durability 或同账号恶意代码无法篡改数据。下一增量 03B-02B：Windows Job Object（从创建阶段无竞态收容）与 POSIX 受控进程组、子进程退出及超时清理的真实平台验证；随后再补容器实例隔离、重启证据与服务实机测试。本次升级要求旧版 worker/后台/服务协调停机、维护 gate 及原持久目录保留，禁止混合版本并行运行。

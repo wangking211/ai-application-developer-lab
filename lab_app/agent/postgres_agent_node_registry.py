@@ -289,12 +289,14 @@ class PostgresAgentNodeRegistry:
                 if current is None:
                     raise PermissionError("Node activation refused during revocation")
                 rotating = current["instance_id"] != instance_id
-                if rotating or current["maintenance_id"] is not None:
-                    if (current["current_concurrency"] != 0
-                            or self._has_active_tasks(conn, tenant_id=node["tenant_id"], node_id=node_id)
-                            or self._held_reservations(conn, tenant_id=node["tenant_id"], node_id=node_id)
-                            or (rotating and current["maintenance_id"] is not None)):
-                        raise PermissionError("Node activation refused while assignments, reservations or maintenance remain")
+                # Even same-instance startup may be a service restart (or a
+                # copied config). Do not activate before all reservations and
+                # assignments have been resolved, regardless of gate state.
+                if (current["current_concurrency"] != 0
+                        or self._has_active_tasks(conn, tenant_id=node["tenant_id"], node_id=node_id)
+                        or self._held_reservations(conn, tenant_id=node["tenant_id"], node_id=node_id)
+                        or (rotating and current["maintenance_id"] is not None)):
+                    raise PermissionError("Node activation refused while assignments, reservations or maintenance remain")
                 row = conn.execute("""
                     UPDATE agent_nodes SET instance_id=%s,status='online',last_heartbeat_at=now()
                     WHERE node_id=%s AND tenant_id=%s RETURNING *

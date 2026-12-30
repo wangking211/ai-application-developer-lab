@@ -122,7 +122,10 @@ class AgentNodeApiClient:
             "instance_id": instance_id, "runtime_id": runtime_id,
             "wait_seconds": wait_seconds, "execution_protocol": 1,
         })
-        return response.get("task")
+        if (not isinstance(response, dict) or "task" not in response
+                or (response["task"] is not None and not isinstance(response["task"], dict))):
+            raise NodeApiError(502, "Agent Node claim response is invalid")
+        return response["task"]
 
     def assign_workspace(self, *, task_id: str, instance_id: str,
                          fencing_token: int, workspace_id: str, execution_id: str):
@@ -186,7 +189,7 @@ class AgentNodeWorker:
                  review_handler: Callable[[dict], dict] | None = None,
                  lease_seconds: int = 60, poll_wait_seconds: int = 10,
                  agent_version: str = "lab-agent-node/0.1",
-                 activate_on_initialize: bool = True):
+                 activate_on_initialize: bool = True, execution_journal=None):
         if not 10 <= lease_seconds <= 3600:
             raise ValueError("lease_seconds must be between 10 and 3600")
         if not 0 <= poll_wait_seconds <= 20:
@@ -207,6 +210,7 @@ class AgentNodeWorker:
         self.poll_wait_seconds = poll_wait_seconds
         self.agent_version = agent_version
         self.activate_on_initialize = activate_on_initialize
+        self.execution_journal = execution_journal
 
     def initialize(self):
         if self.activate_on_initialize:
@@ -233,11 +237,24 @@ class AgentNodeWorker:
         )
 
     def run_once(self) -> dict | None:
-        task = self.api.claim(
-            instance_id=self.instance_id, runtime_id=self.runtime_id,
-            wait_seconds=self.poll_wait_seconds)
-        if task is None:
-            return None
+        journal = self.execution_journal
+        # Persist intent BEFORE the request; a lost claim response is an
+        # unresolved operation even when we do not know its task identity.
+        operation = journal.begin_claim() if journal is not None else None
+        try:
+            task = self.api.claim(
+                instance_id=self.instance_id, runtime_id=self.runtime_id,
+                wait_seconds=self.poll_wait_seconds)
+            if task is None:
+                if journal is not None:
+                    journal.no_task(operation)
+                return None
+            if journal is not None:
+                journal.bind_claim(operation,task)
+        except Exception:
+            if journal is None:
+                raise
+            return {"task_id":None,"status":"claim_uncertain"}
         task_id = task["task_id"]
         fencing = task["fencing_token"]
         task_type = task["task_type"]
@@ -255,12 +272,25 @@ class AgentNodeWorker:
         sequence_lock = threading.Lock()
         sequence = 0
 
+        def phase(name, **kwargs):
+            if journal is not None:
+                journal.advance(operation,name,**kwargs)
+
+        def terminal(action, call, **kwargs):
+            phase("terminal_pending",terminal_action=action)
+            receipt = call(**kwargs)
+            if journal is not None:
+                journal.settle(operation,receipt)
+            return receipt
+
         def report_event(event_type: str, payload: dict):
             nonlocal sequence
             with sequence_lock:
                 sequence += 1
                 current_sequence = sequence
             try:
+                if journal is not None:
+                    journal.observe(operation,event_type,payload)
                 self.api.event(
                     task_id=task_id, instance_id=self.instance_id,
                     fencing_token=fencing, execution_id=execution_id,
@@ -279,8 +309,8 @@ class AgentNodeWorker:
                 task_id=task_id, instance_id=self.instance_id, fencing_token=fencing,
                 execution_id=execution_id, lease_seconds=self.lease_seconds)
             if state.get("status") == "cancel_requested":
-                self.api.acknowledge_cancel(task_id=task_id, instance_id=self.instance_id,
-                    fencing_token=fencing, execution_id=execution_id)
+                terminal("cancelled",self.api.acknowledge_cancel,task_id=task_id,
+                    instance_id=self.instance_id,fencing_token=fencing,execution_id=execution_id)
                 return {"task_id": task_id, "status": "cancelled"}
             if state.get("status") != "claimed":
                 return {"task_id": task_id, "status": "execution_binding_invalid"}
@@ -316,6 +346,7 @@ class AgentNodeWorker:
         renewer.start()
         try:
             if task_type in ("coding", "test"):
+                phase("workspace_intent")
                 if workspace_id is None:
                     payload = task["payload"]
                     workspace = self.workspace_manager.create_worktree(
@@ -333,15 +364,17 @@ class AgentNodeWorker:
             if lease_lost.is_set():
                 return {"task_id": task_id, "status": "lease_lost"}
             if cancel_requested.is_set():
-                self.api.acknowledge_cancel(
+                terminal("cancelled",self.api.acknowledge_cancel,
                     task_id=task_id, instance_id=self.instance_id,
                     fencing_token=fencing, execution_id=execution_id)
                 return {"task_id": task_id, "status": "cancelled"}
+            phase("start_intent")
             self.api.start(task_id=task_id, instance_id=self.instance_id,
                            fencing_token=fencing, execution_id=execution_id)
 
             if cancel_event.is_set():
                 return {"task_id": task_id, "status": "lease_lost"}
+            phase("runner_intent")
             if task_type == "coding":
                 result = self.coding_runner.run(
                     agent_id=self.runtime_id, workspace_id=workspace_id,
@@ -374,19 +407,19 @@ class AgentNodeWorker:
                 # exit after an abnormal stop. Do not auto-release/retry.
                 return {"task_id": task_id, "status": "execution_uncertain"}
             if cancel_requested.is_set():
-                self.api.acknowledge_cancel(
+                terminal("cancelled",self.api.acknowledge_cancel,
                     task_id=task_id, instance_id=self.instance_id,
                     fencing_token=fencing, execution_id=execution_id)
                 return {"task_id": task_id, "status": "cancelled"}
             successful = result.get("status") in ("succeeded", "passed", "approved")
             if successful:
-                completed = self.api.complete(
+                completed = terminal("complete",self.api.complete,
                     task_id=task_id, instance_id=self.instance_id,
                     fencing_token=fencing, execution_id=execution_id, result=result)
                 return {"task_id": task_id, "status": completed["status"],
                         "result": result}
             status = result.get("status", "failed")
-            failed = self.api.fail(
+            failed = terminal("fail",self.api.fail,
                 task_id=task_id, instance_id=self.instance_id,
                 fencing_token=fencing, execution_id=execution_id, error_code=str(status).upper()[:100],
                 error=result.get("error") or "Agent task did not pass")
@@ -405,6 +438,12 @@ class AgentNodeWorker:
     def run_forever(self, stop_event: threading.Event, *, idle_seconds: float = 1.0):
         if not isinstance(stop_event, threading.Event):
             raise ValueError("stop_event must be a threading.Event")
+        if self.execution_journal is not None:
+            with self.execution_journal.worker_session():
+                return self._poll_loop(stop_event,idle_seconds=idle_seconds)
+        return self._poll_loop(stop_event,idle_seconds=idle_seconds)
+
+    def _poll_loop(self, stop_event, *, idle_seconds):
         self.initialize()
         backoff = 1.0
         while not stop_event.is_set():
@@ -417,10 +456,10 @@ class AgentNodeWorker:
                 backoff = 1.0
                 if result is None:
                     stop_event.wait(idle_seconds)
-                elif result["status"] in ("lease_lost", "execution_uncertain",
+                elif result["status"] in ("lease_lost", "execution_uncertain", "claim_uncertain",
                                           "execution_binding_missing", "execution_binding_invalid"):
-                    # Do not poll for further work in this worker process.
-                    # A service-manager restart still requires host-level fencing.
+                    # Persisted unsettled intent also blocks subsequent CLI
+                    # restarts against this protected data directory.
                     stop_event.set()
                     return
             except NodeApiError:

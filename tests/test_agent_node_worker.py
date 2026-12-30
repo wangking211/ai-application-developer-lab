@@ -182,6 +182,80 @@ class AgentNodeWorkerTests(unittest.TestCase):
         self.assertEqual(self.worker.run_once()["status"],"execution_uncertain")
         self.assertNotIn("fail",[call[0] for call in self.api.calls])
 
+    def _journal_worker(self):
+        import tempfile
+        from pathlib import Path
+        from lab_app.agent.execution_journal import ExecutionJournal
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal = ExecutionJournal(Path(temp.name)/"execution.sqlite3",
+            tenant_id="tenant-a",node_id="node-a",instance_id="instance-a")
+        self.worker.execution_journal = journal
+        self.api.task.update(tenant_id="tenant-a",assigned_node_id="node-a",
+            lease_instance_id="instance-a",lease_owner_id="node-a:instance-a",status="claimed")
+        return journal
+
+    def test_journal_persists_intent_before_claim_and_blocks_restart_after_lost_response(self):
+        from lab_app.agent.execution_journal import ExecutionJournalBlocked
+        journal = self._journal_worker()
+        def lost_claim(**kwargs):
+            self.assertEqual(journal.status()["pending"][0]["phase"],"claim_pending")
+            raise RuntimeError("claim response lost")
+        self.api.claim = lost_claim
+        with journal.worker_session():
+            self.assertEqual(self.worker.run_once()["status"],"claim_uncertain")
+        self.assertEqual(self.workspace_manager.created,[])
+        self.assertEqual(journal.status()["pending_count"],1)
+        self.api.calls.clear()
+        with self.assertRaises(ExecutionJournalBlocked):
+            self.worker.run_forever(threading.Event())
+        self.assertEqual(self.api.calls,[])
+
+    def test_journal_normal_execution_settles_only_after_matching_terminal_receipt(self):
+        journal = self._journal_worker()
+        def run(**kwargs):
+            self.assertEqual(journal.status()["pending"][0]["phase"],"runner_intent")
+            observe=kwargs["process_observer"]
+            observe("process_root_spawned",{"kind":"coding_agent","pid":123})
+            observe("process_root_exited",{"kind":"coding_agent","pid":123,"exit_code":0,
+                                           "process_tree_verified":False})
+            return {"status":"succeeded","root_exit_observed":True}
+        self.worker.coding_runner.run=run
+        def complete(**kwargs):
+            pending=journal.status()["pending"][0]
+            self.assertEqual(pending["phase"],"terminal_pending")
+            self.assertEqual(pending["root_exit_observed"],1)
+            return {"status":"succeeded","task_id":"task-1","reservation_id":"b"*32,
+                    "execution_id":"a"*32,"fencing_token":3}
+        self.api.complete=complete
+        with journal.worker_session():
+            self.assertEqual(self.worker.run_once()["status"],"succeeded")
+        self.assertEqual(journal.status()["pending_count"],0)
+
+    def test_journal_terminal_response_failure_preserves_attempt_and_no_compensation(self):
+        journal = self._journal_worker()
+        def run(**kwargs):
+            observe=kwargs["process_observer"]
+            observe("process_root_spawned",{"kind":"coding_agent","pid":123})
+            observe("process_root_exited",{"kind":"coding_agent","pid":123,"exit_code":0,
+                                           "process_tree_verified":False})
+            return {"status":"succeeded","root_exit_observed":True}
+        self.worker.coding_runner.run=run
+        self.api.complete=lambda **kwargs:{"status":"succeeded","execution_id":"wrong"}
+        with journal.worker_session():
+            self.assertEqual(self.worker.run_once()["status"],"execution_uncertain")
+        pending=journal.status()["pending"][0]
+        self.assertEqual(pending["phase"],"terminal_pending")
+        self.assertNotIn("fail",[x[0] for x in self.api.calls])
+
+    def test_client_rejects_missing_claim_response_instead_of_clearing_intent(self):
+        from unittest.mock import patch
+        from lab_app.agent.agent_node_worker import NodeApiError
+        client=AgentNodeApiClient(base_url="https://example.invalid",node_id="node-a",node_secret="secret")
+        with patch.object(client,"_request",return_value={}):
+            with self.assertRaises(NodeApiError):
+                client.claim(instance_id="instance-a",runtime_id="codex")
+
     def test_api_client_rejects_non_tls_remote_endpoint(self):
         for url in ("http://example.com", "http://localhost.evil.test",
                     "https://user:pass@example.com", "https://example.com/path?token=x"):

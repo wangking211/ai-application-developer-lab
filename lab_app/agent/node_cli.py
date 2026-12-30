@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from lab_app.agent.agent_node_worker import AgentNodeApiClient, AgentNodeWorker
+from lab_app.agent.execution_journal import ExecutionJournal, journal_path
 from lab_app.agent.coding_agent import AgentCommandConfig, CodingAgentRunner
 from lab_app.agent.sandbox import ContainerTestRunner, TestProfile
 from lab_app.agent.state_store import SQLiteStateStore
@@ -183,14 +184,20 @@ def build_worker(config_path: str):
         lease_seconds=int(config.get("lease_seconds", 60)),
         poll_wait_seconds=int(config.get("poll_wait_seconds", 10)),
         agent_version=config.get("agent_version", "lab-agent-node/0.1"),
+        execution_journal=ExecutionJournal(journal_path(local_state_path),
+            tenant_id=config["tenant_id"],node_id=node_id,instance_id=instance_id),
     )
     return worker, manager, state
 
 
-def maintenance_status(config_path: str) -> dict:
+def maintenance_status(config_path: str, *, require_ledger=False) -> dict:
     """Query the enrolled Node's gate without creating a Worker or SQLite state."""
-    import re
     _, config = _load_config(config_path)
+    return _maintenance_status_for_config(config,require_ledger=require_ledger)
+
+
+def _maintenance_status_for_config(config, *, require_ledger=False):
+    import re
     node_id, instance_id = config.get("node_id"), config.get("instance_id")
     if not all(isinstance(value, str) and value.strip() for value in (node_id, instance_id)):
         raise ValueError("Node is not enrolled")
@@ -205,6 +212,8 @@ def maintenance_status(config_path: str) -> dict:
     generation = raw.get("maintenance_id")
     slots, tasks = raw.get("reserved_slots"), raw.get("active_tasks")
     # Older servers omitted this field; modern servers include held ledger rows.
+    if require_ledger and "held_reservations" not in raw:
+        raise ValueError("server ledger status required")
     held = raw.get("held_reservations", 0)
     if (type(gate) is not bool or
             (gate and (not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{32}", generation))) or
@@ -219,6 +228,29 @@ def maintenance_status(config_path: str) -> dict:
     return {"schema_version": 1, "kind": "agent_node_maintenance_status",
             "maintenance_active": gate, "maintenance_id": generation,
             "reserved_slots": slots, "active_tasks": tasks, "held_reservations": held, "drained": drained}
+
+
+def _journal_for_config(config):
+    return ExecutionJournal(journal_path(config["state_db"]),
+        tenant_id=config["tenant_id"],node_id=config.get("node_id"),
+        instance_id=config.get("instance_id"))
+
+
+def execution_journal_status(config_path, *, operation_id=None):
+    _, config = _load_config(config_path)
+    return _journal_for_config(config).status(operation_id=operation_id)
+
+
+def execution_journal_resolve(config_path, *, operation_id, maintenance_id, evidence_ref,
+                              confirm_service_disabled_and_stopped,
+                              confirm_all_processes_quiesced, confirm_side_effects_reviewed):
+    _, config = _load_config(config_path)
+    return _journal_for_config(config).operator_close(
+        operation_id=operation_id,maintenance_id=maintenance_id,evidence_ref=evidence_ref,
+        confirm_service_disabled_and_stopped=confirm_service_disabled_and_stopped,
+        confirm_all_processes_quiesced=confirm_all_processes_quiesced,
+        confirm_side_effects_reviewed=confirm_side_effects_reviewed,
+        read_server_status=lambda:_maintenance_status_for_config(config,require_ledger=True))
 
 
 def preflight_report(worker, manager) -> dict:
@@ -243,6 +275,15 @@ def preflight_report(worker, manager) -> dict:
     agents = worker.coding_runner.list_agents()
     if not agents:
         raise RuntimeError("no coding Runtime is configured")
+    journal = getattr(worker,"execution_journal",None)
+    journal_summary = None
+    if journal is not None:
+        status = journal.status()
+        journal_summary = {"initialized":status["initialized"],
+                           "pending_count":status["pending_count"],
+                           "process_tree_verified":False}
+        if status["pending_count"]:
+            warnings.append("Unsettled execution journal blocks worker activation; inspect before restart.")
     return {
         "node_id": worker.node_id,
         "runtime_id": worker.runtime_id,
@@ -250,6 +291,7 @@ def preflight_report(worker, manager) -> dict:
         "coding_runtimes": agents,
         "workspace_root_writable": True,
         "sandbox_enabled": worker.sandbox_runner is not None,
+        "execution_journal": journal_summary,
         "warnings": warnings,
     }
 
@@ -299,6 +341,19 @@ def main(argv=None) -> int:
     maintenance_parser = sub.add_parser("maintenance-status", help="query the current server-side maintenance gate")
     maintenance_parser.add_argument("--config", required=True)
     maintenance_parser.add_argument("--maintenance-id", help="require this generation to be drained")
+    journal_status_parser = sub.add_parser("execution-journal-status",
+        help="inspect local persistent execution journal without credentials")
+    journal_status_parser.add_argument("--config",required=True)
+    journal_status_parser.add_argument("--operation-id")
+    journal_resolve_parser = sub.add_parser("execution-journal-resolve",
+        help="explicitly close a local execution latch after verified maintenance")
+    journal_resolve_parser.add_argument("--config",required=True)
+    journal_resolve_parser.add_argument("--operation-id",required=True)
+    journal_resolve_parser.add_argument("--maintenance-id",required=True)
+    journal_resolve_parser.add_argument("--evidence-ref",required=True)
+    journal_resolve_parser.add_argument("--confirm-service-disabled-and-stopped",action="store_true")
+    journal_resolve_parser.add_argument("--confirm-all-processes-quiesced",action="store_true")
+    journal_resolve_parser.add_argument("--confirm-side-effects-reviewed",action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "discover":
@@ -328,6 +383,17 @@ def main(argv=None) -> int:
             print(json.dumps(report, ensure_ascii=False, indent=2))
             if args.maintenance_id is not None:
                 return 0 if report["drained"] and report["maintenance_id"] == args.maintenance_id else 2
+        elif args.command == "execution-journal-status":
+            report = execution_journal_status(args.config,operation_id=args.operation_id)
+            print(json.dumps(report,ensure_ascii=False,indent=2))
+            return 0 if report["initialized"] and report["pending_count"] == 0 else 2
+        elif args.command == "execution-journal-resolve":
+            report = execution_journal_resolve(args.config,operation_id=args.operation_id,
+                maintenance_id=args.maintenance_id,evidence_ref=args.evidence_ref,
+                confirm_service_disabled_and_stopped=args.confirm_service_disabled_and_stopped,
+                confirm_all_processes_quiesced=args.confirm_all_processes_quiesced,
+                confirm_side_effects_reviewed=args.confirm_side_effects_reviewed)
+            print(json.dumps(report,ensure_ascii=False,indent=2))
         elif args.command == "check":
             worker, manager, _ = build_worker(args.config)
             report = preflight_report(worker, manager)
@@ -339,7 +405,8 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        if args.command in ("run", "diagnose", "maintenance-status"):
+        if args.command in ("run", "diagnose", "maintenance-status",
+                            "execution-journal-status","execution-journal-resolve"):
             # Exceptions from OS backends or Runtime config may include sensitive data.
             print(f"Agent Node {args.command} failed: {type(exc).__name__}", file=sys.stderr)
         else:

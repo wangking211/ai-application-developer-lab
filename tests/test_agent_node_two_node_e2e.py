@@ -726,6 +726,19 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         self.assertEqual(self._reservation_count(),1)
         self.assertEqual(self._recovery_audits(task),[])
 
+    def test_same_instance_restart_refused_until_active_reservation_is_resolved(self):
+        self._enqueue_review()
+        task=self.claim("node-a")
+        a=self.nodes["node-a"]["node"]
+        response=self.api("node-a","POST","/agent-nodes/instance/activate",
+                          {"instance_id":a["instance_id"]})
+        self.assertEqual(response.status_code,403,response.text)
+        self.assertEqual(self._reservation_count(),1)
+        self.run_workspace_task_on_review("node-a",task)
+        response=self.api("node-a","POST","/agent-nodes/instance/activate",
+                          {"instance_id":a["instance_id"]})
+        self.assertEqual(response.status_code,200,response.text)
+
     def test_execution_binding_claim_start_events_and_retry_fencing(self):
         self._enqueue_review()
         first = self.claim("node-a")
