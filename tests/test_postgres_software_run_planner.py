@@ -158,7 +158,9 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
             self.approve(run)
 
     def test_failed_prerequisite_propagates_to_downstream_dag(self):
-        run = self.planner.create_run(self.make_request())
+        request = self.make_request()
+        request["acceptance_criteria"] = ["Single coding task must pass"]
+        run = self.planner.create_run(request)
         self.approve(run)
         manager = FakeWorkspaceManager(run["project_id"])
         self.planner.schedule_approved_run(
