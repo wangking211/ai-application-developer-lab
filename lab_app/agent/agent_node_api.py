@@ -51,6 +51,12 @@ class ClaimRequest(BaseModel):
     wait_seconds: int = Field(default=0, ge=0, le=20)
 
 
+class WorkspaceAssignRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+    fencing_token: int = Field(ge=1)
+    workspace_id: str = Field(min_length=1, max_length=256)
+
+
 class TaskLeaseRequest(BaseModel):
     instance_id: str = Field(min_length=1, max_length=256)
     fencing_token: int = Field(ge=1)
@@ -234,6 +240,19 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id)
             raise
+
+    @router.post("/agent-nodes/tasks/{task_id}/workspace")
+    def assign_task_workspace(task_id: str, request: WorkspaceAssignRequest,
+                              node=Depends(authenticated_node)):
+        owner = lease_owner(node, request.instance_id)
+        try:
+            return task_queue.assign_claimed_workspace(
+                tenant_id=node["tenant_id"], task_id=task_id,
+                node_id=node["node_id"], lease_owner_id=owner,
+                fencing_token=request.fencing_token,
+                workspace_id=request.workspace_id)
+        except Exception as exc:
+            _http_error(exc)
 
     @router.post("/agent-nodes/tasks/{task_id}/start")
     def start_task(task_id: str, request: TaskLeaseRequest,
