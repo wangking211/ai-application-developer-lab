@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from lab_app.agent.node_cli import _load_config, _save_config
+from lab_app.agent.node_cli import _load_config, _save_config, _resolve_runtime_env
 
 
 class AgentNodeCliConfigTests(unittest.TestCase):
@@ -39,6 +39,26 @@ class AgentNodeCliConfigTests(unittest.TestCase):
             path.write_text('{"server_url":"https://example.com"}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "missing required fields"):
                 _load_config(path)
+
+    def test_runtime_secrets_are_resolved_from_keyring_provider(self):
+        class FakeStore:
+            def get(self, account):
+                self.account = account
+                return "runtime-secret-value"
+
+        store = FakeStore()
+        env = _resolve_runtime_env({
+            "extra_env": {"LANG": "C.UTF-8"},
+            "secret_env": {"OPENAI_API_KEY": "codex-key"},
+        }, secret_store=store)
+        self.assertEqual(env, {
+            "LANG": "C.UTF-8", "OPENAI_API_KEY": "runtime-secret-value"})
+        self.assertEqual(store.account, "codex-key")
+
+    def test_runtime_config_rejects_plaintext_secret_values(self):
+        with self.assertRaisesRegex(ValueError, "OS Keyring"):
+            _resolve_runtime_env({
+                "extra_env": {"OPENAI_API_KEY": "do-not-store-here"}})
 
     def test_save_config_does_not_add_credentials_and_restricts_posix_mode(self):
         with tempfile.TemporaryDirectory() as temp:
