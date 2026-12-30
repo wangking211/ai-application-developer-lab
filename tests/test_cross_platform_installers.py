@@ -50,7 +50,8 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn("Stop-Service", script)
         self.assertIn("previous binding was restored", script)
         self.assertIn('$serviceName="MindOSAgentNode-$Instance"', script)
-        self.assertNotIn("node_cli check", script)
+        self.assertIn("Credential Manager is per-user", script)
+        self.assertIn("Service liveness passed", script)
 
     def test_macos_upgrade_uses_instance_symlink_and_rollback(self):
         script = self.read("deploy/agent-node/macos/upgrade.sh")
