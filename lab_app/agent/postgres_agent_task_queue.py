@@ -1,0 +1,467 @@
+"""LAB-005I-01A: durable tenant-scoped Agent task queue for PostgreSQL.
+
+This queue is intentionally separate from the GitHub webhook delivery queue.
+It provides atomic claims, leases with fencing tokens, dependency gating,
+bounded retries, cancellation, and idempotent execution events.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+class PostgresAgentTaskQueue:
+    def __init__(self, state_store, *, max_payload_bytes: int = 256 * 1024,
+                 max_event_bytes: int = 64 * 1024):
+        if not 1024 <= max_payload_bytes <= 2 * 1024 * 1024:
+            raise ValueError("max_payload_bytes must be between 1 KiB and 2 MiB")
+        if not 1024 <= max_event_bytes <= 512 * 1024:
+            raise ValueError("max_event_bytes must be between 1 KiB and 512 KiB")
+        if not callable(getattr(state_store, "_connect", None)):
+            raise TypeError("a PostgreSQL state store is required")
+        self.store = state_store
+        self.max_payload_bytes = max_payload_bytes
+        self.max_event_bytes = max_event_bytes
+        with self.store._connect() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    workspace_id TEXT,
+                    task_type TEXT NOT NULL,
+                    agent_runtime_id TEXT,
+                    required_capabilities JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    payload JSONB NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 5,
+                    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    assigned_node_id TEXT,
+                    lease_owner_id TEXT,
+                    lease_until TIMESTAMPTZ,
+                    fencing_token BIGINT NOT NULL DEFAULT 0,
+                    idempotency_key TEXT,
+                    last_error_code TEXT,
+                    last_error TEXT,
+                    result JSONB,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    started_at TIMESTAMPTZ,
+                    finished_at TIMESTAMPTZ,
+                    UNIQUE (tenant_id, idempotency_key)
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_tasks_claimable
+                ON agent_tasks(status, available_at, priority DESC, created_at)
+                WHERE status IN ('queued','retry_wait')
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_tasks_tenant_run
+                ON agent_tasks(tenant_id, run_id, created_at)
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_tasks_expired_lease
+                ON agent_tasks(lease_until)
+                WHERE status IN ('claimed','running','cancel_requested')
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_task_dependencies (
+                    tenant_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL REFERENCES agent_tasks(task_id) ON DELETE CASCADE,
+                    depends_on_task_id TEXT NOT NULL REFERENCES agent_tasks(task_id),
+                    PRIMARY KEY (tenant_id, task_id, depends_on_task_id),
+                    CHECK (task_id <> depends_on_task_id)
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_task_dependencies_parent
+                ON agent_task_dependencies(tenant_id, depends_on_task_id)
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_execution_events (
+                    event_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL REFERENCES agent_tasks(task_id) ON DELETE CASCADE,
+                    execution_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    sequence BIGINT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    payload JSONB NOT NULL,
+                    UNIQUE(task_id, execution_id, sequence)
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_execution_events_task_time
+                ON agent_execution_events(tenant_id, task_id, occurred_at)
+            """)
+
+    @staticmethod
+    def _required(value: str, name: str, limit: int = 256) -> str:
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise ValueError(f"{name} must be a non-empty string up to {limit} characters")
+        return value.strip()
+
+    @staticmethod
+    def _json(value: Any, name: str, limit: int) -> str:
+        try:
+            raw = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be valid JSON") from exc
+        if len(raw.encode("utf-8")) > limit:
+            raise ValueError(f"{name} exceeds {limit} bytes")
+        return raw
+
+    @staticmethod
+    def _row(row):
+        if row is None:
+            return None
+        return dict(row)
+
+    def enqueue(self, *, tenant_id: str, project_id: str, run_id: str,
+                task_type: str, payload: dict, workspace_id: str | None = None,
+                agent_runtime_id: str | None = None,
+                required_capabilities: list[str] | None = None,
+                depends_on: list[str] | None = None, priority: int = 0,
+                max_attempts: int = 5, available_at=None,
+                idempotency_key: str | None = None) -> dict:
+        tenant_id = self._required(tenant_id, "tenant_id")
+        project_id = self._required(project_id, "project_id")
+        run_id = self._required(run_id, "run_id")
+        task_type = self._required(task_type, "task_type", 100)
+        if workspace_id is not None:
+            workspace_id = self._required(workspace_id, "workspace_id")
+        if agent_runtime_id is not None:
+            agent_runtime_id = self._required(agent_runtime_id, "agent_runtime_id")
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+        payload_json = self._json(payload, "payload", self.max_payload_bytes)
+        capabilities = required_capabilities or []
+        if (not isinstance(capabilities, list)
+                or any(not isinstance(x, str) or not x.strip() for x in capabilities)
+                or len(capabilities) > 50):
+            raise ValueError("required_capabilities must be a list of up to 50 non-empty strings")
+        capabilities = sorted(set(x.strip() for x in capabilities))
+        capabilities_json = self._json(capabilities, "required_capabilities", 8192)
+        dependencies = depends_on or []
+        if (not isinstance(dependencies, list)
+                or any(not isinstance(x, str) or not x.strip() for x in dependencies)
+                or len(dependencies) > 100):
+            raise ValueError("depends_on must be a list of up to 100 task IDs")
+        dependencies = list(dict.fromkeys(x.strip() for x in dependencies))
+        if len(dependencies) != len(set(dependencies)):
+            raise ValueError("duplicate dependencies are not allowed")
+        if not isinstance(priority, int) or not -100 <= priority <= 100:
+            raise ValueError("priority must be between -100 and 100")
+        if not isinstance(max_attempts, int) or not 1 <= max_attempts <= 20:
+            raise ValueError("max_attempts must be between 1 and 20")
+        if idempotency_key is not None:
+            idempotency_key = self._required(idempotency_key, "idempotency_key")
+        task_id = uuid.uuid4().hex
+        available_at = available_at or _now()
+        with self.store._connect() as conn:
+            with conn.transaction():
+                if idempotency_key:
+                    prior = conn.execute("""
+                        SELECT * FROM agent_tasks
+                        WHERE tenant_id=%s AND idempotency_key=%s FOR UPDATE
+                    """, (tenant_id, idempotency_key)).fetchone()
+                    if prior:
+                        if (prior["project_id"] != project_id or prior["run_id"] != run_id
+                                or prior["task_type"] != task_type
+                                or prior["payload"] != json.loads(payload_json)):
+                            raise ValueError("idempotency key is already bound to another task")
+                        return self._row(prior)
+                if dependencies:
+                    rows = conn.execute("""
+                        SELECT task_id,status FROM agent_tasks
+                        WHERE tenant_id=%s AND task_id = ANY(%s)
+                        FOR KEY SHARE
+                    """, (tenant_id, dependencies)).fetchall()
+                    found = {r["task_id"] for r in rows}
+                    if found != set(dependencies):
+                        raise ValueError("every dependency must exist in the same tenant")
+                conn.execute("""
+                    INSERT INTO agent_tasks
+                    (task_id,tenant_id,project_id,run_id,workspace_id,task_type,
+                     agent_runtime_id,required_capabilities,payload,priority,
+                     max_attempts,available_at,idempotency_key)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s)
+                """, (task_id, tenant_id, project_id, run_id, workspace_id, task_type,
+                      agent_runtime_id, capabilities_json, payload_json, priority,
+                      max_attempts, available_at, idempotency_key))
+                for parent in dependencies:
+                    conn.execute("""
+                        INSERT INTO agent_task_dependencies
+                        (tenant_id,task_id,depends_on_task_id) VALUES(%s,%s,%s)
+                    """, (tenant_id, task_id, parent))
+                row = conn.execute(
+                    "SELECT * FROM agent_tasks WHERE task_id=%s", (task_id,)).fetchone()
+        return self._row(row)
+
+    def claim_next(self, *, tenant_id: str, node_id: str, lease_owner_id: str,
+                   capabilities: list[str], agent_runtime_ids: list[str],
+                   lease_seconds: int = 60) -> dict | None:
+        tenant_id = self._required(tenant_id, "tenant_id")
+        node_id = self._required(node_id, "node_id")
+        lease_owner_id = self._required(lease_owner_id, "lease_owner_id")
+        if not 5 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 5 and 3600")
+        if not isinstance(capabilities, list) or not isinstance(agent_runtime_ids, list):
+            raise ValueError("capabilities and agent_runtime_ids must be lists")
+        if any(not isinstance(x, str) or not x.strip() for x in capabilities + agent_runtime_ids):
+            raise ValueError("capabilities and runtime IDs must contain non-empty strings")
+        now = _now()
+        with self.store._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT t.* FROM agent_tasks t
+                    WHERE t.tenant_id=%s
+                      AND t.status IN ('queued','retry_wait')
+                      AND t.available_at <= %s
+                      AND (t.agent_runtime_id IS NULL OR t.agent_runtime_id = ANY(%s))
+                      AND t.required_capabilities <@ %s::jsonb
+                      AND NOT EXISTS (
+                        SELECT 1 FROM agent_task_dependencies d
+                        JOIN agent_tasks p ON p.task_id=d.depends_on_task_id
+                        WHERE d.tenant_id=t.tenant_id AND d.task_id=t.task_id
+                          AND p.status <> 'succeeded'
+                      )
+                    ORDER BY t.priority DESC,t.created_at ASC
+                    LIMIT 1 FOR UPDATE OF t SKIP LOCKED
+                """, (tenant_id, now, agent_runtime_ids,
+                      json.dumps(sorted(set(capabilities))))).fetchone()
+                if row is None:
+                    return None
+                fencing = int(row["fencing_token"]) + 1
+                updated = conn.execute("""
+                    UPDATE agent_tasks SET status='claimed', attempts=attempts+1,
+                      assigned_node_id=%s, lease_owner_id=%s,
+                      lease_until=%s, fencing_token=%s,
+                      started_at=COALESCE(started_at,now()), updated_at=now()
+                    WHERE task_id=%s AND tenant_id=%s
+                    RETURNING *
+                """, (node_id, lease_owner_id, now + timedelta(seconds=lease_seconds),
+                      fencing, row["task_id"], tenant_id)).fetchone()
+        return self._row(updated)
+
+    def _lock_owned(self, conn, *, tenant_id, task_id, node_id,
+                    lease_owner_id, fencing_token):
+        row = conn.execute("""
+            SELECT * FROM agent_tasks
+            WHERE tenant_id=%s AND task_id=%s FOR UPDATE
+        """, (tenant_id, task_id)).fetchone()
+        if (row is None or row["assigned_node_id"] != node_id
+                or row["lease_owner_id"] != lease_owner_id
+                or row["fencing_token"] != fencing_token
+                or row["status"] not in ("claimed", "running", "cancel_requested")
+                or row["lease_until"] is None or row["lease_until"] <= _now()):
+            raise PermissionError("task lease ownership or fencing token is no longer valid")
+        return row
+
+    def start(self, *, tenant_id: str, task_id: str, node_id: str,
+              lease_owner_id: str, fencing_token: int) -> dict:
+        with self.store._connect() as conn:
+            with conn.transaction():
+                self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
+                                 node_id=node_id, lease_owner_id=lease_owner_id,
+                                 fencing_token=fencing_token)
+                row = conn.execute("""
+                    UPDATE agent_tasks SET status='running',updated_at=now()
+                    WHERE tenant_id=%s AND task_id=%s AND status='claimed'
+                    RETURNING *
+                """, (tenant_id, task_id)).fetchone()
+                if row is None:
+                    raise PermissionError("task is not in claimed state")
+        return self._row(row)
+
+    def renew_lease(self, *, tenant_id: str, task_id: str, node_id: str,
+                    lease_owner_id: str, fencing_token: int,
+                    lease_seconds: int = 60) -> dict:
+        if not 5 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be between 5 and 3600")
+        with self.store._connect() as conn:
+            with conn.transaction():
+                self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
+                                 node_id=node_id, lease_owner_id=lease_owner_id,
+                                 fencing_token=fencing_token)
+                row = conn.execute("""
+                    UPDATE agent_tasks SET lease_until=%s,updated_at=now()
+                    WHERE tenant_id=%s AND task_id=%s RETURNING *
+                """, (_now() + timedelta(seconds=lease_seconds), tenant_id, task_id)).fetchone()
+        return self._row(row)
+
+    def complete(self, *, tenant_id: str, task_id: str, node_id: str,
+                 lease_owner_id: str, fencing_token: int, result: dict) -> dict:
+        if not isinstance(result, dict):
+            raise ValueError("result must be an object")
+        result_json = self._json(result, "result", self.max_payload_bytes)
+        with self.store._connect() as conn:
+            with conn.transaction():
+                current = self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
+                                           node_id=node_id, lease_owner_id=lease_owner_id,
+                                           fencing_token=fencing_token)
+                if current["status"] == "cancel_requested":
+                    raise PermissionError("task cancellation has been requested")
+                row = conn.execute("""
+                    UPDATE agent_tasks SET status='succeeded',result=%s::jsonb,
+                      lease_until=NULL,lease_owner_id=NULL,finished_at=now(),updated_at=now()
+                    WHERE tenant_id=%s AND task_id=%s RETURNING *
+                """, (result_json, tenant_id, task_id)).fetchone()
+        return self._row(row)
+
+    def fail(self, *, tenant_id: str, task_id: str, node_id: str,
+             lease_owner_id: str, fencing_token: int, error_code: str,
+             error: str, retry_delay_seconds: int | None = None) -> dict:
+        error_code = self._required(error_code, "error_code", 100)
+        if not isinstance(error, str):
+            raise ValueError("error must be text")
+        with self.store._connect() as conn:
+            with conn.transaction():
+                current = self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
+                                           node_id=node_id, lease_owner_id=lease_owner_id,
+                                           fencing_token=fencing_token)
+                if current["status"] == "cancel_requested":
+                    target = "cancelled"
+                    available = None
+                    finished = True
+                else:
+                    target = "retry_wait" if current["attempts"] < current["max_attempts"] else "dead_letter"
+                    delay = retry_delay_seconds
+                    if delay is None:
+                        delay = min(2 ** max(0, current["attempts"] - 1), 900)
+                    if not isinstance(delay, int) or not 0 <= delay <= 86400:
+                        raise ValueError("retry_delay_seconds must be between 0 and 86400")
+                    available = _now() + timedelta(seconds=delay) if target == "retry_wait" else None
+                    finished = target == "dead_letter"
+                row = conn.execute("""
+                    UPDATE agent_tasks SET status=%s,available_at=COALESCE(%s,available_at),
+                      lease_until=NULL,lease_owner_id=NULL,last_error_code=%s,last_error=%s,
+                      finished_at=CASE WHEN %s THEN now() ELSE NULL END,updated_at=now()
+                    WHERE tenant_id=%s AND task_id=%s RETURNING *
+                """, (target, available, error_code, error[:2000], finished,
+                      tenant_id, task_id)).fetchone()
+        return self._row(row)
+
+    def request_cancel(self, *, tenant_id: str, task_id: str) -> dict:
+        with self.store._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT * FROM agent_tasks WHERE tenant_id=%s AND task_id=%s FOR UPDATE
+                """, (tenant_id, task_id)).fetchone()
+                if row is None:
+                    raise KeyError("task not found")
+                if row["status"] in ("succeeded", "failed", "cancelled", "dead_letter"):
+                    return self._row(row)
+                if row["status"] in ("queued", "retry_wait"):
+                    status = "cancelled"
+                    finished = _now()
+                else:
+                    status = "cancel_requested"
+                    finished = None
+                updated = conn.execute("""
+                    UPDATE agent_tasks SET status=%s,finished_at=%s,updated_at=now()
+                    WHERE tenant_id=%s AND task_id=%s RETURNING *
+                """, (status, finished, tenant_id, task_id)).fetchone()
+        return self._row(updated)
+
+    def recover_expired_leases(self, *, tenant_id: str, limit: int = 100) -> list[dict]:
+        if not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        recovered = []
+        now = _now()
+        with self.store._connect() as conn:
+            with conn.transaction():
+                rows = conn.execute("""
+                    SELECT * FROM agent_tasks
+                    WHERE tenant_id=%s
+                      AND status IN ('claimed','running','cancel_requested')
+                      AND lease_until <= %s
+                    ORDER BY lease_until ASC LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                """, (tenant_id, now, limit)).fetchall()
+                for task in rows:
+                    if task["status"] == "cancel_requested":
+                        status = "cancelled"
+                    elif task["attempts"] >= task["max_attempts"]:
+                        status = "dead_letter"
+                    else:
+                        status = "retry_wait"
+                    available = now + timedelta(seconds=min(2 ** max(0, task["attempts"] - 1), 900))
+                    updated = conn.execute("""
+                        UPDATE agent_tasks SET status=%s,
+                          available_at=CASE WHEN %s='retry_wait' THEN %s ELSE available_at END,
+                          assigned_node_id=NULL,lease_owner_id=NULL,lease_until=NULL,
+                          finished_at=CASE WHEN %s IN ('cancelled','dead_letter') THEN now() ELSE NULL END,
+                          last_error_code='LEASE_EXPIRED',last_error='Agent node lease expired',
+                          updated_at=now()
+                        WHERE tenant_id=%s AND task_id=%s RETURNING *
+                    """, (status, status, available, status, tenant_id, task["task_id"])).fetchone()
+                    recovered.append(self._row(updated))
+        return recovered
+
+    def append_event(self, *, tenant_id: str, task_id: str, execution_id: str,
+                     node_id: str, sequence: int, event_type: str,
+                     payload: dict) -> dict:
+        execution_id = self._required(execution_id, "execution_id")
+        node_id = self._required(node_id, "node_id")
+        event_type = self._required(event_type, "event_type", 100)
+        if not isinstance(sequence, int) or sequence < 0:
+            raise ValueError("sequence must be a non-negative integer")
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+        encoded = self._json(payload, "event payload", self.max_event_bytes)
+        event_id = uuid.uuid4().hex
+        with self.store._connect() as conn:
+            with conn.transaction():
+                task = conn.execute("""
+                    SELECT task_id FROM agent_tasks
+                    WHERE tenant_id=%s AND task_id=%s FOR KEY SHARE
+                """, (tenant_id, task_id)).fetchone()
+                if task is None:
+                    raise KeyError("task not found in tenant")
+                row = conn.execute("""
+                    INSERT INTO agent_execution_events
+                    (event_id,tenant_id,task_id,execution_id,node_id,sequence,event_type,payload)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
+                    ON CONFLICT(task_id,execution_id,sequence) DO NOTHING
+                    RETURNING *
+                """, (event_id, tenant_id, task_id, execution_id, node_id,
+                      sequence, event_type, encoded)).fetchone()
+                if row is None:
+                    row = conn.execute("""
+                        SELECT * FROM agent_execution_events
+                        WHERE task_id=%s AND execution_id=%s AND sequence=%s
+                    """, (task_id, execution_id, sequence)).fetchone()
+                    if (row["node_id"] != node_id or row["event_type"] != event_type
+                            or row["payload"] != json.loads(encoded)):
+                        raise ValueError("event sequence is already bound to different content")
+        return self._row(row)
+
+    def list_tasks(self, *, tenant_id: str, run_id: str | None = None,
+                   limit: int = 100) -> list[dict]:
+        if not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self.store._connect() as conn:
+            if run_id:
+                rows = conn.execute("""
+                    SELECT * FROM agent_tasks WHERE tenant_id=%s AND run_id=%s
+                    ORDER BY created_at LIMIT %s
+                """, (tenant_id, run_id, limit)).fetchall()
+            else:
+                rows = conn.execute("""
+                    SELECT * FROM agent_tasks WHERE tenant_id=%s
+                    ORDER BY created_at DESC LIMIT %s
+                """, (tenant_id, limit)).fetchall()
+        return [self._row(row) for row in rows]
