@@ -4,7 +4,8 @@ param(
  [Parameter(Mandatory=$true)][string]$Config,
  [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')][string]$Instance,
  [string]$Root='C:\MindOSAgent',
- [string]$WinSW=''
+ [string]$WinSW='',
+ [string]$ServiceAccount=''
 )
 $ErrorActionPreference='Stop'
 $who=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -22,6 +23,10 @@ $releases="$Root\releases";$cfgDir="$env:ProgramData\MindOSAgent";$dataDir="$cfg
 New-Item -ItemType Directory -Force -Path $releases,$cfgDir,$dataDir,$serviceDir | Out-Null
 $nodeConfig="$cfgDir\$Instance.json"
 if(!(Test-Path $nodeConfig)){Copy-Item $Config $nodeConfig}else{Write-Host "Preserving existing config: $nodeConfig"}
+if($ServiceAccount){
+  & icacls $cfgDir /grant "$ServiceAccount`:(OI)(CI)M" /T | Out-Null
+  if($LASTEXITCODE -ne 0){throw 'Could not grant service account access to Node config/data directory.'}
+} else { Write-Warning 'Pass -ServiceAccount DOMAIN\\user (or .\\user) and grant it access to the config/data directory before enrollment.' }
 $sha='';try{$sha=(git -C $Source rev-parse --short=12 HEAD).Trim()}catch{}
 if(!$sha){$sha=Get-Date -Format yyyyMMddHHmmss}
 $release="$releases\$sha";$marker="$release\.install-complete"
@@ -67,7 +72,7 @@ New-Item -ItemType Directory -Force "$dataDir\logs" | Out-Null
 Push-Location $serviceDir
 try{& $serviceExe install;if($LASTEXITCODE -ne 0){throw 'WinSW install failed.'}}finally{Pop-Location}
 if(!$d.node_id -or !$d.instance_id){
- Write-Host 'Installed but not started. Configure a dedicated service Log On identity first.'
+ Write-Host 'Installed but not started. Configure the Windows service Log On identity to match -ServiceAccount before enrollment/start.'
  Write-Host "Enroll using the same identity that will run the service: $current\venv\Scripts\python.exe -m lab_app.agent.node_cli enroll --config $nodeConfig"
  exit 0
 }
