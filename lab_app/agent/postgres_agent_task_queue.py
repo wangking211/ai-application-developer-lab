@@ -412,10 +412,11 @@ class PostgresAgentTaskQueue:
         return recovered
 
     def append_event(self, *, tenant_id: str, task_id: str, execution_id: str,
-                     node_id: str, sequence: int, event_type: str,
-                     payload: dict) -> dict:
+                     node_id: str, lease_owner_id: str, fencing_token: int,
+                     sequence: int, event_type: str, payload: dict) -> dict:
         execution_id = self._required(execution_id, "execution_id")
         node_id = self._required(node_id, "node_id")
+        lease_owner_id = self._required(lease_owner_id, "lease_owner_id")
         event_type = self._required(event_type, "event_type", 100)
         if not isinstance(sequence, int) or sequence < 0:
             raise ValueError("sequence must be a non-negative integer")
@@ -425,12 +426,21 @@ class PostgresAgentTaskQueue:
         event_id = uuid.uuid4().hex
         with self.store._connect() as conn:
             with conn.transaction():
-                task = conn.execute("""
-                    SELECT task_id FROM agent_tasks
-                    WHERE tenant_id=%s AND task_id=%s FOR KEY SHARE
-                """, (tenant_id, task_id)).fetchone()
-                if task is None:
-                    raise KeyError("task not found in tenant")
+                # Exact retransmissions remain idempotent even if the task has
+                # since completed. New events must prove the current live lease.
+                existing = conn.execute("""
+                    SELECT * FROM agent_execution_events
+                    WHERE task_id=%s AND execution_id=%s AND sequence=%s
+                """, (task_id, execution_id, sequence)).fetchone()
+                if existing is not None:
+                    if (existing["tenant_id"] != tenant_id or existing["node_id"] != node_id
+                            or existing["event_type"] != event_type
+                            or existing["payload"] != json.loads(encoded)):
+                        raise ValueError("event sequence is already bound to different content")
+                    return self._row(existing)
+                self._lock_owned(
+                    conn, tenant_id=tenant_id, task_id=task_id, node_id=node_id,
+                    lease_owner_id=lease_owner_id, fencing_token=fencing_token)
                 row = conn.execute("""
                     INSERT INTO agent_execution_events
                     (event_id,tenant_id,task_id,execution_id,node_id,sequence,event_type,payload)
@@ -444,7 +454,8 @@ class PostgresAgentTaskQueue:
                         SELECT * FROM agent_execution_events
                         WHERE task_id=%s AND execution_id=%s AND sequence=%s
                     """, (task_id, execution_id, sequence)).fetchone()
-                    if (row["node_id"] != node_id or row["event_type"] != event_type
+                    if (row["tenant_id"] != tenant_id or row["node_id"] != node_id
+                            or row["event_type"] != event_type
                             or row["payload"] != json.loads(encoded)):
                         raise ValueError("event sequence is already bound to different content")
         return self._row(row)
