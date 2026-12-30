@@ -49,6 +49,8 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn("Start-Service", script)
         self.assertIn("Stop-Service", script)
         self.assertIn("previous binding was restored", script)
+        self.assertIn("if(Test-Path $backup){", script)
+        self.assertIn("PowerShell 7 or later is required", script)
         self.assertIn('$serviceName="MindOSAgentNode-$Instance"', script)
         self.assertIn("Credential Manager is per-user", script)
         self.assertIn("Service liveness passed", script)
@@ -60,6 +62,8 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn('mv "$CURRENT" "$BACKUP_LINK"', script)
         self.assertIn('launchctl bootstrap system "$PLIST"', script)
         self.assertIn('restoring previous release binding', script)
+        self.assertIn('ROLLBACK_ARMED=1', script)
+        self.assertIn('trap cleanup EXIT', script)
         self.assertIn('sudo -u "$SERVICE_USER"', script)
 
     def test_macos_uninstaller_preserves_support_directory(self):
