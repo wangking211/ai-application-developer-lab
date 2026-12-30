@@ -34,7 +34,6 @@ class InstanceRequest(BaseModel):
 
 class HeartbeatRequest(BaseModel):
     instance_id: str = Field(min_length=1, max_length=256)
-    current_concurrency: int = Field(ge=0, le=32)
     agent_version: str | None = Field(default=None, max_length=100)
     metadata: dict = Field(default_factory=dict)
 
@@ -48,7 +47,7 @@ class RuntimeReportRequest(BaseModel):
 
 class ClaimRequest(BaseModel):
     instance_id: str = Field(min_length=1, max_length=256)
-    runtime_ids: list[str] = Field(min_length=1, max_length=10)
+    runtime_id: str = Field(min_length=1, max_length=120)
     wait_seconds: int = Field(default=0, ge=0, le=20)
 
 
@@ -173,7 +172,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
             return registry.heartbeat(
                 node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id,
-                current_concurrency=request.current_concurrency,
+                current_concurrency=None,
                 agent_version=request.agent_version, metadata=request.metadata)
         except Exception as exc:
             _http_error(exc)
@@ -198,10 +197,10 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         approved = registry.list_approved_runtimes(
             tenant_id=node["tenant_id"], node_id=node["node_id"])
         approved_by_id = {item["runtime_id"]: item for item in approved}
-        if any(runtime_id not in approved_by_id for runtime_id in request.runtime_ids):
+        if request.runtime_id not in approved_by_id:
             raise HTTPException(status_code=403, detail="requested Runtime is not approved")
         approved_caps = set()
-        for runtime_id in request.runtime_ids:
+        for runtime_id in [request.runtime_id]:
             item = approved_by_id[runtime_id]
             if item["approved_version"] != item["version"]:
                 raise HTTPException(status_code=403, detail="Runtime approval is stale")
@@ -217,7 +216,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 task = task_queue.claim_next(
                     tenant_id=node["tenant_id"], node_id=node["node_id"],
                     lease_owner_id=owner, capabilities=sorted(approved_caps),
-                    agent_runtime_ids=request.runtime_ids, lease_seconds=60)
+                    agent_runtime_ids=[request.runtime_id], lease_seconds=60)
                 if task is not None or time.monotonic() >= deadline:
                     break
                 time.sleep(0.5)
