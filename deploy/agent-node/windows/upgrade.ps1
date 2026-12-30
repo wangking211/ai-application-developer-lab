@@ -3,7 +3,7 @@ param(
   [Parameter(Mandatory=$true)][string]$Source,
   [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')][string]$Instance,
   [string]$Root='C:\MindOSAgent',
-  [int]$HealthTimeoutSeconds=30
+  [ValidateRange(5,300)][int]$HealthTimeoutSeconds=30
 )
 $ErrorActionPreference='Stop'
 if($PSVersionTable.PSVersion.Major -lt 7){throw 'PowerShell 7 or later is required for reliable Junction target inspection.'}
@@ -22,8 +22,12 @@ $lockPath="$Root\upgrade-$Instance.lock"
 $lock=$null
 try{$lock=[IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}catch{throw "Another upgrade is running for $Instance"}
 try {
+  if(!(Get-Command git -ErrorAction SilentlyContinue)){throw 'Git is required to create reproducible release identifiers.'}
+  $dirty=git -C $Source status --porcelain
+  if($LASTEXITCODE -ne 0){throw 'Could not inspect source repository status.'}
+  if($dirty){throw 'Source checkout has uncommitted changes; commit or clean it before upgrading.'}
   $sha=(git -C $Source rev-parse --short=12 HEAD 2>$null)
-  if(!$sha){$sha=Get-Date -Format yyyyMMddHHmmss}else{$sha=$sha.Trim()}
+  if($LASTEXITCODE -ne 0 -or !$sha){throw 'Could not resolve source commit SHA.'}else{$sha=$sha.Trim()}
   $release="$Root\releases\$sha"
   $marker="$release\.install-complete"
   $oldItem=Get-Item $current -Force
