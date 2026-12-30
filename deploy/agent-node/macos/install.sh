@@ -36,7 +36,7 @@ mkdir -p "$PREFIX/releases" "$INSTANCE_ROOT" "$APP_SUPPORT"
 PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist"
 CFG="$APP_SUPPORT/$INSTANCE.json"
 if [[ ! -f "$CFG" ]]; then install -o "$SERVICE_USER" -g staff -m 0600 "$CONFIG" "$CFG"; else echo "Preserving existing config: $CFG"; chown "$SERVICE_USER":staff "$CFG"; chmod 0600 "$CFG"; fi
-chown "$SERVICE_USER":staff "$APP_SUPPORT"; chmod 0750 "$APP_SUPPORT"
+chown root:wheel "$APP_SUPPORT"; chmod 0755 "$APP_SUPPORT"
 SHA="$(git -C "$SOURCE" rev-parse --short=12 HEAD 2>/dev/null || date -u +%Y%m%d%H%M%S)"
 REL="$PREFIX/releases/$SHA"
 if [[ ! -f "$REL/.install-complete" ]]; then
@@ -49,7 +49,8 @@ if [[ ! -f "$REL/.install-complete" ]]; then
 fi
 chown -R root:wheel "$REL"; chmod -R go-w "$REL"
 ln -sfn "../../releases/$SHA" "$INSTANCE_ROOT/current"
-mkdir -p "$APP_SUPPORT/logs"; chown -R "$SERVICE_USER":staff "$APP_SUPPORT/logs"; chmod 0750 "$APP_SUPPORT/logs"
+INSTANCE_LOG_DIR="$APP_SUPPORT/logs/$INSTANCE"
+mkdir -p "$INSTANCE_LOG_DIR"; chown "$SERVICE_USER":staff "$INSTANCE_LOG_DIR"; chmod 0750 "$INSTANCE_LOG_DIR"
 PYTHON="$INSTANCE_ROOT/current/venv/bin/python"
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -63,8 +64,8 @@ cat > "$PLIST" <<EOF
 </array>
 <key>WorkingDirectory</key><string>$INSTANCE_ROOT/current</string>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-<key>StandardOutPath</key><string>$APP_SUPPORT/logs/$INSTANCE.log</string>
-<key>StandardErrorPath</key><string>$APP_SUPPORT/logs/$INSTANCE.error.log</string>
+<key>StandardOutPath</key><string>$APP_SUPPORT/logs/$INSTANCE/$INSTANCE.log</string>
+<key>StandardErrorPath</key><string>$APP_SUPPORT/logs/$INSTANCE/$INSTANCE.error.log</string>
 </dict></plist>
 EOF
 chown root:wheel "$PLIST"; chmod 0644 "$PLIST"; plutil -lint "$PLIST"
