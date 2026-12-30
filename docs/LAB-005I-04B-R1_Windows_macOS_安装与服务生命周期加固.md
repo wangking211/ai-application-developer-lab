@@ -217,7 +217,7 @@ sudo ./deploy/agent-node/macos/upgrade.sh \
 - Windows 目前的运行状态检查是服务级 liveness，不是 MindOS API readiness；真实 Credential Manager 读取必须在服务账户上下文中验收。
 - macOS `sudo -u` 的 Keychain 预检不完全等价于 launchd 服务上下文；仍需在真实 LaunchDaemon 下验证非交互式 Keychain 访问。
 - 目前回滚覆盖服务停止、版本绑定切换、服务启动/短时稳定失败；macOS 增加 EXIT trap 尽力恢复脚本中断。仍不覆盖 SIGKILL、操作系统崩溃、磁盘损坏、依赖安装进程被强制终止等硬故障。
-- 候选 Release 保留用于诊断；旧 Release 不做自动垃圾回收。
+- 候选 Release 保留用于诊断；旧 Release 不做自动垃圾回收。升级源必须是无未提交改动的 Git checkout，以确保 Release ID 可复现。Windows 升级要求 PowerShell 7+，健康检查超时参数限定 5–300 秒。
 - 不会自动切换服务启动类型，不会自动 Enrollment，不会删除任何用户数据。
 - 真实双实例升级、失败注入、凭据访问及 CI 最新运行结果尚未全部验收。
 
@@ -228,8 +228,8 @@ sudo ./deploy/agent-node/macos/upgrade.sh \
 - `tests/test_cross_platform_installers.py`：新增升级回滚契约静态检查。
 - `.github/workflows/python-tests.yml`：Windows Runner 解析升级 PowerShell；macOS Runner 执行升级 Shell 语法检查。
 
-升级实现后续修复：`9006f87722799c64e1680753a34cff8c6bc2b57a`（Windows 停止/切换失败保护）、`e571d62562b6529e5b30451b269341d55b9a78d9`（macOS 中断恢复）。
-最新回归测试提交：`fd713cbf522f927c75be8f6c1d66bb2c7e866e4b`。
+升级实现后续修复：`a39efeaa7c44e1ea77fb90a484c7aeccc3f8173b`（Windows 可复现 Release 与参数校验）、`d52fa157707929ebe01e7386527f002fbda41518`（macOS 可复现 Release 与参数校验）。
+最新回归测试提交：`d9ac1de41a6dd5d39f2b11886ada052f84576742`。
 CI 配置提交：`764419afa1937d246490dc67cc4d111407e56b14`。
 
 ### R1-04 验收状态
