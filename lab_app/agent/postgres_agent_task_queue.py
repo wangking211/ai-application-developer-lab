@@ -449,6 +449,33 @@ class PostgresAgentTaskQueue:
                         raise ValueError("event sequence is already bound to different content")
         return self._row(row)
 
+    def get_task(self, *, tenant_id: str, task_id: str) -> dict:
+        """Read a task by tenant; Node APIs must authorize the caller before use."""
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                SELECT * FROM agent_tasks WHERE tenant_id=%s AND task_id=%s
+            """, (tenant_id, task_id)).fetchone()
+        if row is None:
+            raise KeyError("task not found")
+        return self._row(row)
+
+    def acknowledge_cancel(self, *, tenant_id: str, task_id: str, node_id: str,
+                           lease_owner_id: str, fencing_token: int) -> dict:
+        """Confirm that the current lease owner stopped the task process."""
+        with self.store._connect() as conn:
+            with conn.transaction():
+                current = self._lock_owned(
+                    conn, tenant_id=tenant_id, task_id=task_id, node_id=node_id,
+                    lease_owner_id=lease_owner_id, fencing_token=fencing_token)
+                if current["status"] != "cancel_requested":
+                    raise ValueError("task cancellation has not been requested")
+                row = conn.execute("""
+                    UPDATE agent_tasks SET status='cancelled',lease_until=NULL,
+                      lease_owner_id=NULL,finished_at=now(),updated_at=now()
+                    WHERE tenant_id=%s AND task_id=%s RETURNING *
+                """, (tenant_id, task_id)).fetchone()
+        return self._row(row)
+
     def list_tasks(self, *, tenant_id: str, run_id: str | None = None,
                    limit: int = 100) -> list[dict]:
         if not isinstance(limit, int) or not 1 <= limit <= 1000:
