@@ -314,6 +314,31 @@ class PostgresAgentTaskQueue:
         by_id = {row["task_id"]: self._row(row) for row in rows}
         return [{**by_id[ids[key]], "task_key": key} for key in prepared]
 
+    def assign_claimed_workspace(self, *, tenant_id: str, task_id: str,
+                                   node_id: str, lease_owner_id: str,
+                                   fencing_token: int, workspace_id: str) -> dict:
+        """Bind a Node-local Worktree to a task under the current lease."""
+        workspace_id = self._required(workspace_id, "workspace_id")
+        with self.store._connect() as conn:
+            with conn.transaction():
+                current = self._lock_owned(
+                    conn, tenant_id=tenant_id, task_id=task_id, node_id=node_id,
+                    lease_owner_id=lease_owner_id, fencing_token=fencing_token)
+                if current["status"] != "claimed":
+                    raise ValueError("workspace can only be assigned before task start")
+                if current["workspace_id"] is not None:
+                    if current["workspace_id"] == workspace_id:
+                        return self._row(current)
+                    raise ValueError("task already has a different workspace")
+                row = conn.execute("""
+                    UPDATE agent_tasks SET workspace_id=%s,updated_at=now()
+                    WHERE tenant_id=%s AND task_id=%s AND status='claimed'
+                      AND workspace_id IS NULL RETURNING *
+                """, (workspace_id, tenant_id, task_id)).fetchone()
+                if row is None:
+                    raise ValueError("task workspace assignment conflicted")
+        return self._row(row)
+
     def assign_workspace(self, *, tenant_id: str, task_id: str,
                          workspace_id: str) -> dict:
         workspace_id = self._required(workspace_id, "workspace_id")
@@ -400,9 +425,11 @@ class PostgresAgentTaskQueue:
               lease_owner_id: str, fencing_token: int) -> dict:
         with self.store._connect() as conn:
             with conn.transaction():
-                self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
-                                 node_id=node_id, lease_owner_id=lease_owner_id,
-                                 fencing_token=fencing_token)
+                current = self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
+                                           node_id=node_id, lease_owner_id=lease_owner_id,
+                                           fencing_token=fencing_token)
+                if current["task_type"] in ("coding", "test") and not current["workspace_id"]:
+                    raise ValueError("Agent Node must assign its local Worktree before task start")
                 row = conn.execute("""
                     UPDATE agent_tasks SET status='running',updated_at=now()
                     WHERE tenant_id=%s AND task_id=%s AND status='claimed'
