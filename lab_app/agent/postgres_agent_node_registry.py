@@ -35,7 +35,8 @@ class PostgresAgentNodeRegistry:
                     expires_at TIMESTAMPTZ NOT NULL,
                     consumed_at TIMESTAMPTZ,
                     revoked_at TIMESTAMPTZ,
-                    node_id TEXT
+                    node_id TEXT,
+                    max_concurrency INTEGER NOT NULL DEFAULT 1
                 )
             """)
             conn.execute("""
@@ -168,11 +169,6 @@ class PostgresAgentNodeRegistry:
                             actor_id=created_by, enrollment_id=enrollment_id,
                             details={"ttl_seconds": ttl_seconds,
                                      "max_concurrency": max_concurrency})
-                # Store concurrency cap in enrollment metadata for one-time consumption.
-                conn.execute("""
-                    ALTER TABLE agent_node_enrollments
-                    ADD COLUMN IF NOT EXISTS max_concurrency INTEGER NOT NULL DEFAULT 1
-                """)
                 conn.execute("""
                     UPDATE agent_node_enrollments SET max_concurrency=%s
                     WHERE enrollment_id=%s
