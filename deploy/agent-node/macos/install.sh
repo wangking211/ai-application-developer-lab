@@ -3,7 +3,7 @@ set -Eeuo pipefail
 SOURCE=""; CONFIG=""; INSTANCE=""; SERVICE_USER=""; START=0
 PREFIX="/opt/mindos-agent"
 APP_SUPPORT="/Library/Application Support/MindOSAgent"
-PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.plist"
+PLIST=""
 usage(){ echo "Usage: sudo $0 --source DIR --config FILE --instance NAME --service-user USER [--start]"; }
 while [[ $# -gt 0 ]]; do
  case "$1" in
@@ -32,6 +32,7 @@ if missing: raise SystemExit("Missing config fields: "+", ".join(missing))
 if "node_secret" in d or "password" in d: raise SystemExit("Do not store credentials in JSON")
 PY
 mkdir -p "$PREFIX/releases" "$APP_SUPPORT"
+PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist"
 CFG="$APP_SUPPORT/$INSTANCE.json"
 if [[ ! -f "$CFG" ]]; then install -o "$SERVICE_USER" -g staff -m 0600 "$CONFIG" "$CFG"; else echo "Preserving existing config: $CFG"; chown "$SERVICE_USER":staff "$CFG"; chmod 0600 "$CFG"; fi
 chown "$SERVICE_USER":staff "$APP_SUPPORT"; chmod 0750 "$APP_SUPPORT"
