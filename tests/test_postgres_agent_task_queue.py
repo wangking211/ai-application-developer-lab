@@ -110,6 +110,46 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
         self.assertEqual(test_task["workspace_id"], "local-ws-a")
         self.assertEqual(test_task["affinity_node_id"], "node-a")
 
+    def test_retry_keeps_node_affinity_for_existing_local_workspace(self):
+        task = self.enqueue()
+        claimed = self.claim(node="node-a", owner="owner-a")
+        self.queue.assign_claimed_workspace(
+            tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"], workspace_id="node-a-worktree")
+        self.queue.fail(
+            tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"],
+            error_code="TEMPORARY", error="retry same local workspace",
+            retry_delay_seconds=0)
+        self.assertIsNone(self.queue.claim_next(
+            tenant_id=self.tenant, node_id="node-b", lease_owner_id="owner-b",
+            capabilities=["coding"], agent_runtime_ids=["codex"]))
+        retry = self.claim(node="node-a", owner="owner-a-retry")
+        self.assertEqual(retry["workspace_id"], "node-a-worktree")
+        self.assertEqual(retry["affinity_node_id"], "node-a")
+
+    def test_expired_lease_preserves_local_workspace_node_affinity(self):
+        task = self.enqueue()
+        claimed = self.claim(node="node-a", owner="owner-a")
+        self.queue.assign_claimed_workspace(
+            tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"], workspace_id="node-a-worktree")
+        with self.store._connect() as conn:
+            conn.execute("""
+                UPDATE agent_tasks SET lease_until=now()-interval '1 second'
+                WHERE tenant_id=%s AND task_id=%s
+            """, (self.tenant, task["task_id"]))
+        self.queue.recover_expired_leases(tenant_id=self.tenant)
+        self.assertIsNone(self.queue.claim_next(
+            tenant_id=self.tenant, node_id="node-b", lease_owner_id="owner-b",
+            capabilities=["coding"], agent_runtime_ids=["codex"]))
+        retry = self.claim(node="node-a", owner="owner-a-restart")
+        self.assertEqual(retry["workspace_id"], "node-a-worktree")
+        self.assertEqual(retry["affinity_node_id"], "node-a")
+
     def test_two_nodes_cannot_claim_same_task(self):
         task = self.enqueue()
         def claim(node):
