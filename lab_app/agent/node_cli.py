@@ -216,6 +216,39 @@ def build_worker(config_path: str):
     return worker, manager, state
 
 
+def preflight_report(worker, manager) -> dict:
+    repositories = []
+    warnings = []
+    for repository_id in sorted(manager.repositories):
+        item = manager.inspect_repository(
+            repository_id, tenant_id=worker.tenant_id)
+        clean = bool(item["working_tree_clean"])
+        repositories.append({
+            "repository_id": repository_id,
+            "project_id": item["project_id"],
+            "default_branch": item["default_branch"],
+            "head_commit": item["head_commit"],
+            "working_tree_clean": clean,
+        })
+        if not clean:
+            warnings.append(
+                f"Repository {repository_id} has local changes; Worktrees start from committed HEAD.")
+    if not os.access(manager.root, os.W_OK):
+        raise PermissionError("workspace root is not writable by the Agent Node service account")
+    agents = worker.coding_runner.list_agents()
+    if not agents:
+        raise RuntimeError("no coding Runtime is configured")
+    return {
+        "node_id": worker.node_id,
+        "runtime_id": worker.runtime_id,
+        "repositories": repositories,
+        "coding_runtimes": agents,
+        "workspace_root_writable": True,
+        "sandbox_enabled": worker.sandbox_runner is not None,
+        "warnings": warnings,
+    }
+
+
 def run(config_path: str) -> None:
     worker, _, _ = build_worker(config_path)
     stop = threading.Event()
@@ -262,12 +295,11 @@ def main(argv=None) -> int:
             run(args.config)
         elif args.command == "check":
             worker, manager, _ = build_worker(args.config)
-            print(json.dumps({
-                "node_id": worker.node_id, "runtime_id": worker.runtime_id,
-                "repositories_registered": len(manager.repositories),
-                "workspace_root": str(manager.root),
-                "credential_store": "OS keyring",
-            }, ensure_ascii=False, indent=2))
+            report = preflight_report(worker, manager)
+            report["workspace_root"] = str(manager.root)
+            report["credential_store"] = "OS keyring"
+            report["ready"] = not report["warnings"]
+            print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     except KeyboardInterrupt:
         return 130
