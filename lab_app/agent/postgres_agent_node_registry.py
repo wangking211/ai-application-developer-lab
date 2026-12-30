@@ -40,6 +40,10 @@ class PostgresAgentNodeRegistry:
                 )
             """)
             conn.execute("""
+                ALTER TABLE agent_node_enrollments
+                ADD COLUMN IF NOT EXISTS max_concurrency INTEGER NOT NULL DEFAULT 1
+            """)
+            conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_agent_node_enrollments_tenant
                 ON agent_node_enrollments(tenant_id,created_at DESC)
             """)
