@@ -75,7 +75,7 @@
 - 升级前 bootout 指定 Label 并确认进程退出。
 - 构建并验证新 release、plist、配置和目录权限。
 - 切换实例绑定后 bootstrap，执行健康检查。
-- 失败时恢复旧实例绑定并重新 bootstrap。
+- 失败时恢复旧实例绑定并重新 bootstrap；Shell EXIT trap 尽力处理切换中断。
 - plist 路径必须根据 INSTANCE 确定，修复空变量删除错误。
 - 不得通过宽泛匹配卸载其他实例服务。
 
@@ -216,7 +216,7 @@ sudo ./deploy/agent-node/macos/upgrade.sh \
 - 这是 R1-04 的首版事务脚本，不是生产级完整升级控制面。
 - Windows 目前的运行状态检查是服务级 liveness，不是 MindOS API readiness；真实 Credential Manager 读取必须在服务账户上下文中验收。
 - macOS `sudo -u` 的 Keychain 预检不完全等价于 launchd 服务上下文；仍需在真实 LaunchDaemon 下验证非交互式 Keychain 访问。
-- 目前回滚覆盖服务停止、版本绑定切换、服务启动/短时稳定失败；不覆盖操作系统崩溃、磁盘损坏、依赖安装进程被强制终止等硬故障。
+- 目前回滚覆盖服务停止、版本绑定切换、服务启动/短时稳定失败；macOS 增加 EXIT trap 尽力恢复脚本中断。仍不覆盖 SIGKILL、操作系统崩溃、磁盘损坏、依赖安装进程被强制终止等硬故障。
 - 候选 Release 保留用于诊断；旧 Release 不做自动垃圾回收。
 - 不会自动切换服务启动类型，不会自动 Enrollment，不会删除任何用户数据。
 - 真实双实例升级、失败注入、凭据访问及 CI 最新运行结果尚未全部验收。
@@ -228,8 +228,8 @@ sudo ./deploy/agent-node/macos/upgrade.sh \
 - `tests/test_cross_platform_installers.py`：新增升级回滚契约静态检查。
 - `.github/workflows/python-tests.yml`：Windows Runner 解析升级 PowerShell；macOS Runner 执行升级 Shell 语法检查。
 
-升级实现提交：`554e363931af4eb80e3bf1f0ebbe4548c32f7689`（Windows PowerShell 7+ 前置检查）。
-最新回归测试提交：`73c6dc1a892d2c75ce8989c05b4a232078b0bd45`。
+升级实现后续修复：`9006f87722799c64e1680753a34cff8c6bc2b57a`（Windows 停止/切换失败保护）、`e571d62562b6529e5b30451b269341d55b9a78d9`（macOS 中断恢复）。
+最新回归测试提交：`fd713cbf522f927c75be8f6c1d66bb2c7e866e4b`。
 CI 配置提交：`764419afa1937d246490dc67cc4d111407e56b14`。
 
 ### R1-04 验收状态
