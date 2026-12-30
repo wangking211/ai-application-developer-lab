@@ -361,3 +361,6 @@ LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实�
 - 失败依赖递归传播，任务完成后进入独立代码变更审核门禁。
 
 文档：`docs/LAB-005I-01D_SoftwareRun_Planner与DAG调度.md`。本阶段不自动合并、发布或部署。
+
+
+**Distributed Worktree boundary:** Server only validates the trusted repository registration and schedules tasks. Each Agent Node creates its own local Worktree after claim, then binds the workspace_id through the fenced Node API before starting coding/test tasks. Dependent test tasks inherit the parent coding task's workspace and Node affinity; no shared filesystem is required.
