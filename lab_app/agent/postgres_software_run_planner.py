@@ -192,8 +192,11 @@ class PostgresSoftwareRunPlanner:
         specs = []
         for index, item in enumerate(work_items):
             work_id = item.get("work_item_id", f"DEV-{index+1:03d}")
-            deps = [keys_by_work_id[dep] for dep in item.get("depends_on", [])
-                    if dep in keys_by_work_id]
+            declared_dependencies = item.get("depends_on", [])
+            unknown_dependencies = set(declared_dependencies) - set(keys_by_work_id)
+            if unknown_dependencies:
+                raise ValueError("work item references unknown dependencies")
+            deps = [keys_by_work_id[dep] for dep in declared_dependencies]
             specs.append({
                 "task_key": keys_by_work_id[work_id], "task_type": "coding",
                 "payload": {
