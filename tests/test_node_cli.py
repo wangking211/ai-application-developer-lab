@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from lab_app.agent.node_cli import _load_config, _save_config, _resolve_runtime_env
+from lab_app.agent.node_cli import _load_config, _save_config, _resolve_runtime_env, preflight_report
 
 
 class AgentNodeCliConfigTests(unittest.TestCase):
@@ -59,6 +59,37 @@ class AgentNodeCliConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "OS Keyring"):
             _resolve_runtime_env({
                 "extra_env": {"OPENAI_API_KEY": "do-not-store-here"}})
+
+    def test_preflight_reports_repository_drift_and_runtime_readiness(self):
+        class FakeRunner:
+            def list_agents(self):
+                return [{"agent_id": "codex", "executable": "codex"}]
+
+        class FakeWorker:
+            node_id = "node-a"
+            tenant_id = "tenant-a"
+            runtime_id = "codex"
+            coding_runner = FakeRunner()
+            sandbox_runner = None
+
+        class FakeManager:
+            def __init__(self, root):
+                self.root = root
+                self.repositories = {"repo-a": {}}
+
+            def inspect_repository(self, repository_id, *, tenant_id):
+                return {
+                    "project_id": "project-a", "default_branch": "main",
+                    "head_commit": "abc123", "working_tree_clean": False,
+                }
+
+        with tempfile.TemporaryDirectory() as temp:
+            report = preflight_report(FakeWorker(), FakeManager(Path(temp)))
+        self.assertEqual(report["node_id"], "node-a")
+        self.assertEqual(report["repositories"][0]["repository_id"], "repo-a")
+        self.assertFalse(report["repositories"][0]["working_tree_clean"])
+        self.assertTrue(report["workspace_root_writable"])
+        self.assertTrue(report["warnings"])
 
     def test_save_config_does_not_add_credentials_and_restricts_posix_mode(self):
         with tempfile.TemporaryDirectory() as temp:
