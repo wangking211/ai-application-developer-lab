@@ -245,3 +245,45 @@ CI 配置提交：`764419afa1937d246490dc67cc4d111407e56b14`。
 - [ ] 双实例升级与失败回滚真实系统验收。
 
 因此，R1-04 当前为**代码初版已实现，自动化与真实系统验收待完成**，不能标记为生产验收通过。
+
+
+## 13. R1-04A：升级失败保护与验证加固（2026-12-30）
+
+本节替代第 12 节中有关共享 release 复用、macOS 预检以及升级锁的初版描述。
+
+### 本轮实现
+
+- 上一轮 CI run 52666367610 的 Linux、Windows、macOS 静态测试因跨行注释断言失败；MCP 集成通过。替换为针对可执行代码（排除注释）的断言，并增加事务级动态测试。
+- Windows 与 macOS 的 install/upgrade/uninstall 使用同一安装根的生命周期锁（Windows 文件锁，macOS /var/run 目录锁）。已安装服务不再通过重跑 install 重新注册，应使用 upgrade。
+- 升级从已确认的 Git commit 做 archive，不复制工作目录内未跟踪/被忽略的文件。每次创建独立、不可复用的候选 release（完整 commit SHA + 唯一后缀），避免覆盖已有版本；依赖仍需按照 requirements 安装，故不宣称完全可复现的二进制构建。
+- 旧版及候选 release 不自动删除；卸载不再自动清理共享 release。已有不完整安装目录不覆盖。磁盘回收单独实施引用检查。
+- macOS 在停止服务前准备旧绑定与候选 symlink，使用 os.replace 原子替换 symlink。启动失败、健康检查失败和停止后异常进入恢复路径；回滚不能确认停止时保留旧绑定和恢复证据。移除 root 向服务用户可写日志路径 tee 的行为。
+- macOS 核对现有 plist 的 Label、UserName、WorkingDirectory、Python executable，拒绝 root 用户；在候选目录、指定用户下只执行配置读取与模块导入，不再执行可能修改运行数据库的 node_cli check。此步骤不证明 Keychain 读取。
+- Windows 使用独立 Junction 事务函数，停止失败后尝试恢复服务，候选启动/稳定失败时停止候选后恢复旧 Junction。停止、恢复或启动失败明确报 ROLLBACK INCOMPLETE。保留 current.failed 供诊断。
+- 原先停止的实例仅切换绑定，不自动启动；服务 liveness 不代表实际任务 readiness。
+- 增加 7 个 POSIX symlink 动态用例及 7 个 Windows Junction 动态场景。服务停止/启动/健康检查使用替身回调，文件系统绑定、双实例和数据保留是真实操作；不是 Windows SCM、WinSW、macOS launchd 或 Keychain 真机验收。
+
+### 恢复与维护界限
+
+1. 遇到 current.rollback、current.next 或 current.failed 时，保护证据并停止后续安装、升级、卸载；不要盲删。
+2. 若脚本被 SIGKILL、机器掉电，或 macOS 有遗留的 lifecycle lock，先确认没有其他生命周期操作，再在维护窗口核对服务状态、实例 current 指向、旧 release 与日志。当前没有跨机器崩溃自恢复日志或 repair 命令。
+3. 如果回滚失败，保持已知状态，先停止目标服务并确认进程退出；管理员验证旧绑定与旧 release 完整性后人工恢复，按原运行状态重启。其他实例不得停止；不要删除配置、凭据或数据库。
+4. Windows 仅升级脚本要求 PowerShell 7+；使用同一最新版的三种生命周期脚本，旧脚本不遵守新锁。安装根必须由管理员控制且普通服务账户不可写程序目录。完整 ACL 审计、Windows 服务身份门禁及凭据策略仍待后续实现。
+5. macOS 锁覆盖本机默认安装路径；目前不自动清理旧版本或锁，避免有引用的 release 被删。
+6. 真实服务实例升级前暂停任务分发并确认没有执行中的任务；当前尚未实现服务端 drain/lease 协议。服务恢复后需在 MindOS 核对节点身份、心跳、任务领取与完成回执，不能仅依赖进程运行状态。
+
+### R1-04A 验收记录与后续
+
+本地可执行：`python -m unittest discover -s tests -p 'test_cross_platform_installers.py' -v`、`python -m unittest discover -s tests -p 'test_macos_upgrade_transaction.py' -v`、各 macOS 脚本 `bash -n`。Windows CI 运行 `tests/test_windows_upgrade_transaction.ps1`，macOS CI 运行 POSIX 动态测试，同时保留脚本解析。
+
+- [x] 本地 7 个静态契约测试通过。
+- [x] 本地 Linux/POSIX 7 个动态 symlink 测试通过（真实文件系统，模拟服务操作）。
+- [x] 本地 macOS Bash 文件语法检查通过。
+- [ ] 新提交 GitHub Actions 四个作业全部通过；以 CI 页面为准。
+- [ ] Windows Windows Credential Manager 在实际 WinSW Log On 身份中非交互读取（不得打印 secret）。
+- [ ] macOS Keychain 在实际 LaunchDaemon 上下文读取（不得打印 secret）。
+- [ ] 两台目标 OS 各安装 A/B 两实例，验证独立身份、数据库、日志、工作区；升级 A 后 B 保持原版本与任务能力；注入 A 启动失败后恢复旧版本，并验证原身份和任务回执；卸载 A 后 B 仍正常。
+- [ ] 记录实际 OS、Python、Git、WinSW、服务账户类别、旧/新 release、脱敏证据，及未通过的用例。
+- [ ] R1-05 status/diagnose 与服务身份/凭据验收。
+
+当前只达到代码和本地文件系统回归验证，不宣称完成生产验收。

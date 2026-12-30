@@ -16,32 +16,33 @@ LABEL="system/com.mizhike.mindos-agent-node.$INSTANCE"
 PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist"
 INSTANCE_ROOT="/opt/mindos-agent/instances/$INSTANCE"
 
-# Boot out by plist path so the exact instance is targeted, then remove its registration.
-if [[ -f "$PLIST" ]]; then
-  launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
-  rm -f "$PLIST"
-else
-  # Also attempt to unload a previously registered label if its plist was already removed.
-  launchctl bootout "$LABEL" >/dev/null 2>&1 || true
+LOCK="/var/run/mindos-agent-node-lifecycle.lock"
+mkdir "$LOCK" 2>/dev/null || { echo "Another lifecycle operation is running (or stale lock requires inspection)." >&2; exit 2; }
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+for suffix in rollback next failed; do
+  artifact="$INSTANCE_ROOT/current.$suffix"
+  [[ ! -e "$artifact" && ! -L "$artifact" ]] || { echo "Pending recovery artifact: $artifact" >&2; exit 2; }
+done
+# Confirm unload before removing the registration or binding.
+if launchctl print "$LABEL" >/dev/null 2>&1; then
+  if [[ -f "$PLIST" ]]; then
+    launchctl bootout system "$PLIST"
+  else
+    launchctl bootout "$LABEL"
+  fi
 fi
-
-# Inspect on-disk registrations, not only launchctl's currently loaded jobs:
-# an installed but stopped instance must still protect shared releases.
+if launchctl print "$LABEL" >/dev/null 2>&1; then
+  echo "Service remains loaded; refusing to remove its binding." >&2
+  exit 2
+fi
+rm -f "$PLIST"
+[[ ! -e "$INSTANCE_ROOT/current" || -L "$INSTANCE_ROOT/current" ]] || { echo "Current binding is not a symlink." >&2; exit 2; }
 rm -f "$INSTANCE_ROOT/current"
 rmdir "$INSTANCE_ROOT" 2>/dev/null || true
-OTHER_PLISTS="$(find /Library/LaunchDaemons -maxdepth 1 -type f \
-  -name 'com.mizhike.mindos-agent-node.*.plist' \
-  ! -name "com.mizhike.mindos-agent-node.$INSTANCE.plist" -print 2>/dev/null || true)"
-if [[ -n "$OTHER_PLISTS" ]]; then
-  echo "Other Agent Node launchd instances remain; shared application releases were preserved."
-else
-  rm -rf "/opt/mindos-agent/instances"
-  rm -rf "/opt/mindos-agent/releases"
-  rmdir /opt/mindos-agent 2>/dev/null || true
-  echo "Removed shared application releases."
-fi
+echo "Other Agent Node launchd instances remain unaffected; all application releases were preserved for explicit cleanup."
 
 echo "Removed selected launchd registration: $PLIST"
 echo "Preserved: /Library/Application Support/MindOSAgent/$INSTANCE.json, Keychain credentials,"
 echo "           Node state, Worktrees and registered Git checkouts."
 echo "Review and remove preserved data/credentials separately only after revoking the server-side Node."
+

@@ -21,6 +21,15 @@ done
 [[ -d "$SOURCE" && -f "$CONFIG" ]] || { echo "Source and config must exist." >&2; exit 2; }
 [[ "$INSTANCE" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || { echo "Invalid instance." >&2; exit 2; }
 id "$SERVICE_USER" >/dev/null 2>&1 || { echo "Pre-create dedicated service account: $SERVICE_USER" >&2; exit 2; }
+LOCK="/var/run/mindos-agent-node-lifecycle.lock"
+mkdir "$LOCK" 2>/dev/null || { echo "Another lifecycle operation is running (or stale lock requires inspection)." >&2; exit 2; }
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+[[ "$(id -u "$SERVICE_USER")" != 0 ]] || { echo "A non-root service user is required." >&2; exit 2; }
+[[ ! -e "/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist" ]] || { echo "Instance already installed; use upgrade.sh." >&2; exit 2; }
+for suffix in rollback next failed; do
+  artifact="$PREFIX/instances/$INSTANCE/current.$suffix"
+  [[ ! -e "$artifact" && ! -L "$artifact" ]] || { echo "Pending recovery artifact: $artifact" >&2; exit 2; }
+done
 command -v python3 >/dev/null && command -v git >/dev/null || { echo "Python 3.11+ and Git required." >&2; exit 2; }
 python3 -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ required"'
 python3 - "$CONFIG" <<'PY'
@@ -40,7 +49,7 @@ chown root:wheel "$APP_SUPPORT"; chmod 0755 "$APP_SUPPORT"
 SHA="$(git -C "$SOURCE" rev-parse --short=12 HEAD 2>/dev/null || date -u +%Y%m%d%H%M%S)"
 REL="$PREFIX/releases/$SHA"
 if [[ ! -f "$REL/.install-complete" ]]; then
- rm -rf "$REL"; mkdir -p "$REL"
+ [[ ! -e "$REL" && ! -L "$REL" ]] || { echo "Incomplete existing release; inspect before retrying." >&2; exit 2; }; mkdir -p "$REL"
  tar -C "$SOURCE" --exclude=.git --exclude=.venv --exclude=venv --exclude=__pycache__ -cf - . | tar -C "$REL" -xf -
  python3 -m venv "$REL/venv"
  "$REL/venv/bin/pip" install -r "$REL/requirements.txt"
@@ -78,3 +87,4 @@ else
  echo "Installed but not started. Validate Keychain access as $SERVICE_USER, enroll and run node_cli check first."
 fi
 echo "Release: $SHA"; echo "Config: $CFG"
+

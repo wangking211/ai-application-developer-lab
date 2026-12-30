@@ -6,22 +6,26 @@ param(
 $ErrorActionPreference='Stop'
 $who=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $who.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run elevated.'}
+New-Item -ItemType Directory -Force $Root | Out-Null
+$lock=[IO.File]::Open("$Root\lifecycle.lock",[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+try {
 $name="MindOSAgentNode-$Instance";$serviceDir="$Root\service";$exe="$serviceDir\$name.exe";$instanceRoot="$Root\instances\$Instance"
+foreach($suffix in @('rollback','next','failed')){
+ if(Get-Item -LiteralPath "$instanceRoot\current.$suffix" -Force -ErrorAction SilentlyContinue){throw 'Pending upgrade recovery artifact; inspect before uninstall.'}
+}
 $s=Get-Service $name -ErrorAction SilentlyContinue
-if($s -and $s.Status -ne 'Stopped'){Stop-Service $name -Force}
-if(Test-Path $exe){Push-Location $serviceDir;try{& $exe uninstall;if($LASTEXITCODE -ne 0){Write-Warning 'WinSW uninstall returned non-zero.'}}finally{Pop-Location}}
+if($s -and $s.Status -ne 'Stopped'){Stop-Service $name; (Get-Service $name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))}
+if(Test-Path $exe){Push-Location $serviceDir;try{& $exe uninstall;if($LASTEXITCODE -ne 0){throw 'WinSW uninstall returned non-zero.'}}finally{Pop-Location}}
+if(Get-Service $name -ErrorAction SilentlyContinue){throw 'Service remains registered; refusing to remove its files.'}
 if(Test-Path $exe){Remove-Item $exe -Force}
 if(Test-Path "$serviceDir\$name.xml"){Remove-Item "$serviceDir\$name.xml" -Force}
-if(Test-Path "$instanceRoot\current"){Remove-Item "$instanceRoot\current" -Force}
-if(Test-Path $instanceRoot){Remove-Item $instanceRoot -Recurse -Force}
-$otherInstances=@()
-if(Test-Path "$Root\instances"){$otherInstances=@(Get-ChildItem "$Root\instances" -Directory -ErrorAction SilentlyContinue)}
-if($otherInstances.Count -gt 0){
- Write-Host 'Other Agent Node services remain; shared application releases were preserved.'
-} else {
- if(Test-Path "$Root\releases"){Remove-Item "$Root\releases" -Recurse -Force}
- Write-Host 'Removed shared application releases.'
+if(Get-Item -LiteralPath "$instanceRoot\current" -Force -ErrorAction SilentlyContinue){
+ if((Get-Item -LiteralPath "$instanceRoot\current" -Force).LinkType -ne 'Junction'){throw 'Current binding is not a Junction.'}
+ Remove-Item -LiteralPath "$instanceRoot\current" -Force
 }
+if((Test-Path $instanceRoot) -and !(Get-ChildItem -LiteralPath $instanceRoot -Force)){Remove-Item -LiteralPath $instanceRoot}
+Write-Host 'Other Agent Node services remain unaffected; all application releases were preserved for explicit cleanup.'
 Write-Host 'Removed selected service registration.'
 Write-Host "Preserved: $env:ProgramData\MindOSAgent\$Instance.json, Windows Credential Manager entries,"
 Write-Host '           Node state/worktrees and registered Git checkouts. Review and remove separately if intended.'
+} finally { $lock.Dispose() }

@@ -43,32 +43,57 @@ class CrossPlatformInstallerTests(unittest.TestCase):
 
     def test_windows_upgrade_is_transactional_and_scoped_to_one_instance(self):
         script = self.read("deploy/agent-node/windows/upgrade.ps1")
+        helper = self.read("deploy/agent-node/windows/upgrade-transaction.ps1")
         self.assertIn("PowerShell 7 or later is required", script)
         self.assertIn("uncommitted changes", script)
         self.assertIn("ValidateRange(5,300)", script)
-        self.assertIn("current.rollback", script)
-        self.assertIn("current.failed", script)
+        self.assertIn("git -C $Source archive", script)
+        self.assertNotIn("Copy-Item", script)
+        self.assertIn("Invoke-NodeUpgradeSwitch", script)
         self.assertIn("Start-Service", script)
         self.assertIn("Stop-Service", script)
-        self.assertIn("previous binding was restored", script)
-        self.assertIn("if(Test-Path $backup){", script)
-        self.assertIn("PowerShell 7 or later is required", script)
+        self.assertIn("previous binding was restored", helper)
+        self.assertIn("ROLLBACK INCOMPLETE", helper)
+        self.assertIn("current.rollback", helper)
+        self.assertIn("current.failed", helper)
         self.assertIn('$serviceName="MindOSAgentNode-$Instance"', script)
-        self.assertIn("Credential Manager is per-user", script)
+        code = "\n".join(line for line in script.splitlines()
+                         if not line.lstrip().startswith("#"))
+        self.assertNotIn("node_cli check", code)
         self.assertIn("Service liveness passed", script)
+        self.assertIn("Instance was stopped", script)
 
     def test_macos_upgrade_uses_instance_symlink_and_rollback(self):
         script = self.read("deploy/agent-node/macos/upgrade.sh")
+        helper = self.read("deploy/agent-node/macos/upgrade-transaction.sh")
         self.assertIn('CURRENT="$INSTANCE_ROOT/current"', script)
-        self.assertIn('BACKUP_LINK="$INSTANCE_ROOT/current.rollback"', script)
-        self.assertIn('mv "$CURRENT" "$BACKUP_LINK"', script)
+        self.assertIn('switch_release "$CURRENT"', script)
         self.assertIn('launchctl bootstrap system "$PLIST"', script)
-        self.assertIn('restoring previous release binding', script)
-        self.assertIn('ROLLBACK_ARMED=1', script)
-        self.assertIn('trap cleanup EXIT', script)
+        self.assertIn('restoring previous release binding', helper)
+        self.assertIn('trap rollback EXIT', helper)
+        self.assertIn('os.replace(sys.argv[1],sys.argv[2])', helper)
         self.assertIn('sudo -u "$SERVICE_USER"', script)
         self.assertIn("uncommitted changes", script)
         self.assertIn("HEALTH_TIMEOUT >= 5", script)
+        self.assertIn('git -C "$SOURCE" archive "$SHA"', script)
+        self.assertNotIn('tee -a', script)
+        code = "\n".join(line for line in script.splitlines()
+                         if not line.lstrip().startswith("#"))
+        self.assertNotIn("node_cli check", code)
+
+    def test_lifecycle_operations_share_lock_and_do_not_delete_releases(self):
+        for name in ("install", "uninstall", "upgrade"):
+            windows = self.read(f"deploy/agent-node/windows/{name}.ps1")
+            macos = self.read(f"deploy/agent-node/macos/{name}.sh")
+            self.assertIn("lifecycle.lock", windows)
+            self.assertIn("FileShare]::None", windows)
+            self.assertIn("/var/run/mindos-agent-node-lifecycle.lock", macos)
+            self.assertNotIn('Remove-Item $release -Recurse', windows)
+            self.assertNotIn('rm -rf "$REL"', macos)
+        self.assertNotIn('Remove-Item "$Root\\releases" -Recurse',
+                         self.read("deploy/agent-node/windows/uninstall.ps1"))
+        self.assertNotIn('rm -rf "/opt/mindos-agent/releases"',
+                         self.read("deploy/agent-node/macos/uninstall.sh"))
 
     def test_macos_uninstaller_preserves_support_directory(self):
         script = self.read("deploy/agent-node/macos/uninstall.sh")
@@ -80,8 +105,8 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn('rm -f "$PLIST"', script)
         self.assertNotIn('PLIST=""', script)
         self.assertIn('INSTANCE_ROOT="/opt/mindos-agent/instances/$INSTANCE"', script)
-        self.assertIn("OTHER_PLISTS=", script)
 
 
 if __name__ == "__main__":
     unittest.main()
+

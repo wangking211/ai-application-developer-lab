@@ -28,124 +28,80 @@ PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist"
 INSTANCE_ROOT="$PREFIX/instances/$INSTANCE"
 CURRENT="$INSTANCE_ROOT/current"
 CFG="$APP_SUPPORT/$INSTANCE.json"
-LOG="$APP_SUPPORT/logs/$INSTANCE/upgrade.log"
-LOCK="/var/run/mindos-agent-node-upgrade-$INSTANCE.lock"
+LOCK="/var/run/mindos-agent-node-lifecycle.lock"
 [[ -f "$PLIST" && -L "$CURRENT" && -f "$CFG" ]] || { echo "Installed instance artifacts are incomplete; refusing upgrade." >&2; exit 2; }
-mkdir "$LOCK" 2>/dev/null || { echo "Another upgrade is running for $INSTANCE." >&2; exit 2; }
-mkdir -p "$(dirname "$LOG")"
-exec 8>>"$LOG"
-exec > >(tee -a "$LOG") 2>&1
-TMP_LINK="$INSTANCE_ROOT/current.next"
-BACKUP_LINK="$INSTANCE_ROOT/current.rollback"
-FAILED_LINK="$INSTANCE_ROOT/current.failed"
-OLD_TARGET="$(readlink "$CURRENT")"
-WAS_RUNNING=0
-if launchctl print "$LABEL" >/dev/null 2>&1; then WAS_RUNNING=1; fi
-ROLLBACK_ARMED=0
-cleanup(){
-  local rc=$?
-  if [[ "$ROLLBACK_ARMED" == "1" && -L "$BACKUP_LINK" ]]; then
-    echo "Interrupted upgrade detected; restoring previous release binding."
-    launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
-    rm -f "$CURRENT"
-    mv "$BACKUP_LINK" "$CURRENT"
-    ROLLBACK_ARMED=0
-    if [[ "$WAS_RUNNING" == "1" ]]; then
-      launchctl bootstrap system "$PLIST" || echo "WARNING: previous binding restored but LaunchDaemon bootstrap failed."
-    fi
-  fi
-  rm -f "$TMP_LINK"
-  rmdir "$LOCK" 2>/dev/null || true
-  return "$rc"
+mkdir "$LOCK" 2>/dev/null || { echo "Another lifecycle operation is running (or stale lock requires inspection)." >&2; exit 2; }
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+# Never tee root output into the service-user-owned logs directory.
+[[ "$(id -u "$SERVICE_USER")" != 0 ]] || { echo "A non-root service user is required." >&2; exit 2; }
+python3 - "$PLIST" "$SERVICE_USER" "$CURRENT" "$LABEL" <<'PY_CHECK'
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    d = plistlib.load(f)
+if (d.get("UserName") != sys.argv[2] or d.get("WorkingDirectory") != sys.argv[3]
+        or d.get("Label") != sys.argv[4].split("/", 1)[1]
+        or (d.get("ProgramArguments") or [None])[0] != sys.argv[3] + "/venv/bin/python"):
+    raise SystemExit("Installed LaunchDaemon identity or binding does not match.")
+PY_CHECK
+# Refuse stale recovery evidence before creating a release.
+for suffix in rollback next failed; do
+  [[ ! -e "$CURRENT.$suffix" && ! -L "$CURRENT.$suffix" ]] || {
+    echo "Pending recovery artifact: $CURRENT.$suffix; inspect before retrying." >&2; exit 2;
+  }
+done
+SOURCE="$(cd "$SOURCE" && pwd -P)"
+[[ "$(git -C "$SOURCE" rev-parse --show-toplevel)" == "$SOURCE" ]] || { echo "Source must be the Git checkout root." >&2; exit 2; }
+DIRTY="$(git -C "$SOURCE" status --porcelain)"
+[[ -z "$DIRTY" ]] || { echo "Source checkout has uncommitted changes; commit or clean it before upgrading." >&2; exit 2; }
+SHA="$(git -C "$SOURCE" rev-parse HEAD)"
+[[ "$SHA" =~ ^[a-f0-9]{40,64}$ ]] || { echo "Invalid source commit." >&2; exit 2; }
+# Each attempt builds a new directory in its final location (venvs are not relocatable).
+# Git archive excludes ignored files and pins the bytes to the resolved commit.
+REL="$(mktemp -d "$PREFIX/releases/$SHA-upgrade.XXXXXXXX")"
+chmod 0755 "$REL"
+git -C "$SOURCE" archive "$SHA" | tar -C "$REL" -xf -
+python3 -m venv "$REL/venv"
+"$REL/venv/bin/python" -m pip install -r "$REL/requirements.txt"
+"$REL/venv/bin/python" -m compileall -q "$REL/lab_app"
+chown -R root:wheel "$REL"
+chmod -R go-w "$REL"
+touch "$REL/.install-complete"
+
+# Read-only configuration/import preflight, from the candidate directory.
+# node_cli check also opens the live state DB; do not run it beside the old worker.
+# sudo -u is not proof of the LaunchDaemon's non-interactive Keychain context.
+sudo -u "$SERVICE_USER" /bin/sh -c 'cd "$1" && exec "$1/venv/bin/python" -E -s -c "from lab_app.agent.node_cli import _load_config; import sys; _load_config(sys.argv[1])" "$2"' sh "$REL" "$CFG"
+
+loaded(){ launchctl print "$LABEL" >/dev/null 2>&1; }
+stop_selected(){
+  if loaded; then launchctl bootout system "$PLIST" || return 1; fi
+  ! loaded
 }
-trap cleanup EXIT
-
-if [[ -e "$BACKUP_LINK" || -e "$FAILED_LINK" ]]; then
-  echo "A previous upgrade recovery artifact exists; inspect it before retrying." >&2
-  exit 2
-fi
-git -C "$SOURCE" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "Source must be a Git checkout." >&2; exit 2; }
-if [[ -n "$(git -C "$SOURCE" status --porcelain)" ]]; then
-  echo "Source checkout has uncommitted changes; commit or clean it before upgrading." >&2
-  exit 2
-fi
-SHA="$(git -C "$SOURCE" rev-parse --short=12 HEAD)"
-REL="$PREFIX/releases/$SHA"
-if [[ ! -f "$REL/.install-complete" ]]; then
-  rm -rf "$REL"
-  mkdir -p "$REL"
-  tar -C "$SOURCE" --exclude=.git --exclude=.venv --exclude=venv --exclude=__pycache__ -cf - . | tar -C "$REL" -xf -
-  python3 -m venv "$REL/venv"
-  "$REL/venv/bin/python" -m pip install -r "$REL/requirements.txt"
-  "$REL/venv/bin/python" -m compileall -q "$REL/lab_app"
-  touch "$REL/.install-complete"
-  chown -R root:wheel "$REL"
-  chmod -R go-w "$REL"
-fi
-
-# This preflight deliberately runs as the configured service identity. If its
-# OS Keychain is unavailable in this non-interactive context, fail closed.
-if ! sudo -u "$SERVICE_USER" "$REL/venv/bin/python" -m lab_app.agent.node_cli check --config "$CFG"; then
-  echo "Candidate preflight failed as $SERVICE_USER; current service was not changed." >&2
-  exit 2
-fi
-
-if [[ "$WAS_RUNNING" == "1" ]]; then
-  launchctl bootout system "$PLIST"
-fi
-if launchctl print "$LABEL" >/dev/null 2>&1; then
-  echo "LaunchDaemon did not stop cleanly." >&2
-  exit 2
-fi
-
-ln -s "../../releases/$SHA" "$TMP_LINK"
-mv "$CURRENT" "$BACKUP_LINK"
-ROLLBACK_ARMED=1
-mv "$TMP_LINK" "$CURRENT"
-recover(){
-  local reason="$1"
-  echo "Upgrade failed: $reason; restoring previous release binding."
-  launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
-  rm -f "$CURRENT"
-  if [[ -L "$BACKUP_LINK" ]]; then mv "$BACKUP_LINK" "$CURRENT"; fi
-  ROLLBACK_ARMED=0
-  if [[ "$WAS_RUNNING" == "1" ]]; then
-    launchctl bootstrap system "$PLIST"
-    local i
-    for ((i=0;i<HEALTH_TIMEOUT;i++)); do
-      if launchctl print "$LABEL" 2>/dev/null | grep -q 'state = running'; then
-        echo "Rollback service is running with previous target: $OLD_TARGET"
-        return 0
-      fi
-      sleep 1
-    done
-    echo "Rollback binding restored, but previous service did not become healthy." >&2
-    return 1
-  fi
+start_selected(){
+  if ! loaded; then launchctl bootstrap system "$PLIST" || return 1; fi
 }
-if [[ "$WAS_RUNNING" == "1" ]]; then
-  if ! launchctl bootstrap system "$PLIST"; then
-    recover "launchctl bootstrap failed" || true
-    exit 2
-  fi
-  HEALTHY=0
+wait_running(){
+  local i report
   for ((i=0;i<HEALTH_TIMEOUT;i++)); do
-    if launchctl print "$LABEL" 2>/dev/null | grep -q 'state = running'; then HEALTHY=1; break; fi
+    report="$(launchctl print "$LABEL" 2>/dev/null)" || report=""
+    if [[ "$report" == *"state = running"* ]]; then
+      sleep 3
+      report="$(launchctl print "$LABEL" 2>/dev/null)" || return 1
+      [[ "$report" == *"state = running"* ]]
+      return
+    fi
     sleep 1
   done
-  if [[ "$HEALTHY" != "1" ]]; then
-    recover "service failed to reach running state" || true
-    exit 2
-  fi
-  sleep 3
-  if ! launchctl print "$LABEL" 2>/dev/null | grep -q 'state = running'; then
-    recover "service exited during stability window" || true
-    exit 2
-  fi
+  return 1
+}
+WAS_LOADED=0
+if loaded; then WAS_LOADED=1; fi
+# shellcheck source=upgrade-transaction.sh
+source "$(dirname "${BASH_SOURCE[0]}")/upgrade-transaction.sh"
+switch_release "$CURRENT" "../../releases/$(basename "$REL")" "$WAS_LOADED" stop_selected start_selected wait_running
+if [[ "$WAS_LOADED" == 1 ]]; then
+  echo "Service liveness passed; verify MindOS heartbeat, task claim and Keychain in the real service context."
+else
+  echo "Instance was not loaded before upgrade; binding updated only. Start and verify readiness separately."
 fi
-rm -f "$BACKUP_LINK"
-ROLLBACK_ARMED=0
-if [[ "$WAS_RUNNING" != "1" ]]; then
-  echo "Instance was not loaded before upgrade; only the release binding was updated. Start it and verify Node heartbeat separately."
-fi
-echo "Upgrade succeeded: instance=$INSTANCE release=$SHA previous=$OLD_TARGET"
+echo "Upgrade binding committed: instance=$INSTANCE commit=$SHA release=$(basename "$REL")"

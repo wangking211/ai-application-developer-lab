@@ -37,6 +37,7 @@ jobs:
           bash -n deploy/agent-node/macos/install.sh
           bash -n deploy/agent-node/macos/uninstall.sh
           bash -n deploy/agent-node/macos/upgrade.sh
+          bash -n deploy/agent-node/macos/upgrade-transaction.sh
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Run demo
@@ -75,7 +76,12 @@ jobs:
         run: |
           bash -n deploy/agent-node/macos/install.sh
           bash -n deploy/agent-node/macos/uninstall.sh
+          bash -n deploy/agent-node/macos/upgrade.sh
+          bash -n deploy/agent-node/macos/upgrade-transaction.sh
           plutil -lint deploy/agent-node/macos/com.mizhike.mindos-agent-node.plist
+      - name: Exercise POSIX symlink transaction and simulated service failures
+        if: runner.os == 'macOS'
+        run: python -m unittest discover -s tests -p 'test_macos_upgrade_transaction.py' -v
       - name: Validate Windows PowerShell syntax
         if: runner.os == 'Windows'
         shell: pwsh
@@ -83,7 +89,9 @@ jobs:
           $files = @(
             'deploy/agent-node/windows/install.ps1',
             'deploy/agent-node/windows/uninstall.ps1',
-            'deploy/agent-node/windows/upgrade.ps1'
+            'deploy/agent-node/windows/upgrade.ps1',
+            'deploy/agent-node/windows/upgrade-transaction.ps1',
+            'tests/test_windows_upgrade_transaction.ps1'
           )
           foreach ($file in $files) {
             $tokens = $null
@@ -96,3 +104,7 @@ jobs:
               exit 1
             }
           }
+      - name: Exercise NTFS Junction transaction and simulated service failures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/test_windows_upgrade_transaction.ps1

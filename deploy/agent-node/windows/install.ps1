@@ -10,6 +10,15 @@ param(
 $ErrorActionPreference='Stop'
 $who=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $who.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run elevated.'}
+New-Item -ItemType Directory -Force $Root | Out-Null
+$lock=[IO.File]::Open("$Root\lifecycle.lock",[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+try {
+$instanceRoot="$Root\instances\$Instance"
+$serviceName="MindOSAgentNode-$Instance"
+if(Get-Service $serviceName -ErrorAction SilentlyContinue){throw 'Service is already registered; use upgrade.ps1 to preserve the service identity.'}
+foreach($suffix in @('rollback','next','failed')){
+ if(Get-Item -LiteralPath "$instanceRoot\current.$suffix" -Force -ErrorAction SilentlyContinue){throw 'Pending upgrade recovery artifact; inspect before install.'}
+}
 $Source=(Resolve-Path $Source).Path
 $Config=(Resolve-Path $Config).Path
 if(!(Test-Path "$Source\requirements.txt") -or !(Test-Path "$Source\lab_app\agent\node_cli.py")){throw 'Invalid Agent Node source directory.'}
@@ -33,10 +42,11 @@ $sha='';try{$sha=(git -C $Source rev-parse --short=12 HEAD).Trim()}catch{}
 if(!$sha){$sha=Get-Date -Format yyyyMMddHHmmss}
 $release="$releases\$sha";$marker="$release\.install-complete"
 if(!(Test-Path $marker)){
- if(Test-Path $release){Remove-Item $release -Recurse -Force}
+ if(Test-Path $release){throw 'Incomplete existing release; inspect before retrying. Do not overwrite a shared release.'}
  New-Item -ItemType Directory -Force $release | Out-Null
  Get-ChildItem -Force $Source | Where-Object {$_.Name -notin @('.git','.venv','venv','__pycache__')} | Copy-Item -Destination $release -Recurse -Force
  python -m venv "$release\venv"
+ if($LASTEXITCODE -ne 0){throw 'Venv creation failed.'}
  & "$release\venv\Scripts\python.exe" -m pip install -r "$release\requirements.txt"
  if($LASTEXITCODE -ne 0){throw 'Dependency installation failed.'}
  & "$release\venv\Scripts\python.exe" -m compileall -q "$release\lab_app"
@@ -46,11 +56,6 @@ if(!(Test-Path $marker)){
 $instanceRoot="$Root\instances\$Instance";$current="$instanceRoot\current";$serviceName="MindOSAgentNode-$Instance"
 New-Item -ItemType Directory -Force $instanceRoot | Out-Null
 $serviceExe="$serviceDir\$serviceName.exe";$serviceXml="$serviceDir\$serviceName.xml"
-$oldService=Get-Service $serviceName -ErrorAction SilentlyContinue
-if($oldService){
- if($oldService.Status -ne 'Stopped'){Stop-Service $serviceName -Force}
- if(Test-Path $serviceExe){Push-Location $serviceDir;try{& $serviceExe uninstall 2>$null | Out-Null}catch{}finally{Pop-Location}}
-}
 if(Test-Path $current){Remove-Item $current -Force}
 New-Item -ItemType Junction -Path $current -Target $release | Out-Null
 if(!$WinSW -or !(Test-Path $WinSW)){
@@ -84,3 +89,4 @@ if(!$d.node_id -or !$d.instance_id){
 }
 Write-Warning 'Service registered but not started. Verify service Log On identity matches Windows Credential Manager identity before starting.'
 Write-Host "Installed service: $serviceName"
+} finally { $lock.Dispose() }
