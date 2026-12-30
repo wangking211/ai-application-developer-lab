@@ -6,17 +6,18 @@ param(
 $ErrorActionPreference='Stop'
 $who=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $who.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run elevated.'}
-$name="MindOSAgentNode-$Instance";$serviceDir="$Root\service";$exe="$serviceDir\$name.exe"
+$name="MindOSAgentNode-$Instance";$serviceDir="$Root\service";$exe="$serviceDir\$name.exe";$instanceRoot="$Root\instances\$Instance"
 $s=Get-Service $name -ErrorAction SilentlyContinue
 if($s -and $s.Status -ne 'Stopped'){Stop-Service $name -Force}
 if(Test-Path $exe){Push-Location $serviceDir;try{& $exe uninstall;if($LASTEXITCODE -ne 0){Write-Warning 'WinSW uninstall returned non-zero.'}}finally{Pop-Location}}
 if(Test-Path $exe){Remove-Item $exe -Force}
 if(Test-Path "$serviceDir\$name.xml"){Remove-Item "$serviceDir\$name.xml" -Force}
+if(Test-Path "$instanceRoot\current"){Remove-Item "$instanceRoot\current" -Force}
+if(Test-Path $instanceRoot){Remove-Item $instanceRoot -Recurse -Force}
 $others=Get-Service -Name 'MindOSAgentNode-*' -ErrorAction SilentlyContinue
 if($others){
  Write-Host 'Other Agent Node services remain; shared application releases were preserved.'
 } else {
- if(Test-Path "$Root\current"){Remove-Item "$Root\current" -Force}
  if(Test-Path "$Root\releases"){Remove-Item "$Root\releases" -Recurse -Force}
  Write-Host 'Removed shared application releases.'
 }
