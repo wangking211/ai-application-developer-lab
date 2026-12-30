@@ -246,88 +246,49 @@ class PostgresSoftwareRunPlanner:
 
     def schedule_approved_run(self, *, tenant_id: str, run_id: str,
                               repository_id: str, workspace_manager=None) -> dict:
+        """Schedule a reviewed DAG; Worktrees are provisioned locally by each Node."""
         manager = workspace_manager or self.workspace_manager
         if manager is None:
-            raise ValueError("WorkspaceManager is required")
+            raise ValueError("trusted repository registry is required")
         run = self.get_run(tenant_id=tenant_id, run_id=run_id)
         if run["status"] != "approved_for_workspace":
             raise PermissionError("independent plan approval is required before scheduling")
+        # This manager is used only as the server-side trusted repository registry.
+        # It must not create Worktrees: each remote Agent Node creates its own local one.
         repo = manager.inspect_repository(repository_id, tenant_id=tenant_id)
         if repo["project_id"] != run["project_id"]:
             raise PermissionError("repository is not registered to this project")
         artifacts = run["artifacts"]
         specs, mapping = self._build_dag(run, artifacts)
-        # Keep tasks unclaimable while isolated worktrees are being provisioned.
-        staged_until = _now() + timedelta(days=30)
         for spec in specs:
-            spec["available_at"] = staged_until
+            spec["payload"]["repository_id"] = repository_id
+            spec["available_at"] = _now() + timedelta(days=30)
         batch = self.queue.enqueue_batch(
             tenant_id=tenant_id, project_id=run["project_id"],
             run_id=run_id, tasks=specs)
-        by_key = {item["task_key"]: item for item in batch}
-        created_workspaces = []
-        try:
-            for coding_key in mapping["coding_task_keys"]:
-                task = by_key[coding_key]
-                work_item_id = next(
-                    (work_id for work_id, key in mapping["work_item_to_task_key"].items()
-                     if key == coding_key), coding_key)
-                workspace = manager.create_worktree(
-                    repository_id=repository_id, tenant_id=tenant_id,
-                    project_id=run["project_id"], task_id=task["task_id"],
-                    base_ref=run["target_branch"])
-                created_workspaces.append(workspace)
-                self.queue.assign_workspace(
-                    tenant_id=tenant_id, task_id=task["task_id"],
-                    workspace_id=workspace["workspace_id"])
-                for test_key in mapping["test_task_keys"]:
-                    test_task = by_key[test_key]
-                    dependencies = [
-                        dep["depends_on_task_id"] for dep in self._task_dependencies(
-                            tenant_id=tenant_id, task_id=test_task["task_id"])
-                    ]
-                    if task["task_id"] in dependencies:
-                        self.queue.assign_workspace(
-                            tenant_id=tenant_id, task_id=test_task["task_id"],
-                            workspace_id=workspace["workspace_id"])
-            plan = {
-                **mapping,
-                "tasks": {item["task_key"]: item["task_id"] for item in batch},
-                "workspaces": {
-                    item["task_id"]: item["workspace_id"] for item in created_workspaces
-                },
-                "repository_id": repository_id,
-            }
-            with self.store._connect() as conn:
-                with conn.transaction():
-                    conn.execute("""
-                        UPDATE software_runs SET status='queued',plan_json=%s::jsonb,
-                          updated_at=now()
-                        WHERE tenant_id=%s AND run_id=%s AND status='approved_for_workspace'
-                    """, (self._json(plan), tenant_id, run_id))
-                    conn.execute("""
-                        UPDATE agent_tasks SET available_at=now(),updated_at=now()
-                        WHERE tenant_id=%s AND run_id=%s AND status='queued'
-                    """, (tenant_id, run_id))
-        except Exception as exc:
-            with self.store._connect() as conn:
-                conn.execute("""
-                    UPDATE agent_tasks SET status='cancelled',finished_at=now(),
-                      last_error_code='WORKSPACE_PROVISION_FAILED',
-                      last_error=%s,updated_at=now()
-                    WHERE tenant_id=%s AND run_id=%s AND status='queued'
-                """, (str(exc)[:1000], tenant_id, run_id))
-                conn.execute("""
-                    UPDATE software_runs SET status='failed',last_error=%s,updated_at=now()
+        plan = {
+            **mapping,
+            "tasks": {item["task_key"]: item["task_id"] for item in batch},
+            "repository_id": repository_id,
+            "workspace_provisioning": "agent_node_local",
+        }
+        # Activate only after the entire DAG has been persisted. The same
+        # transaction publishes the run and makes every task claimable.
+        with self.store._connect() as conn:
+            with conn.transaction():
+                updated = conn.execute("""
+                    UPDATE software_runs SET status='queued',plan_json=%s::jsonb,
+                      updated_at=now()
                     WHERE tenant_id=%s AND run_id=%s
-                """, (str(exc)[:1000], tenant_id, run_id))
-            for workspace in reversed(created_workspaces):
-                try:
-                    manager.remove_worktree(
-                        workspace_id=workspace["workspace_id"], tenant_id=tenant_id)
-                except Exception:
-                    pass
-            raise
+                      AND status='approved_for_workspace'
+                    RETURNING run_id
+                """, (self._json(plan), tenant_id, run_id)).fetchone()
+                if updated is None:
+                    raise ValueError("SoftwareRun changed before task activation")
+                conn.execute("""
+                    UPDATE agent_tasks SET available_at=now(),updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s AND status='queued'
+                """, (tenant_id, run_id))
         return self.get_run(tenant_id=tenant_id, run_id=run_id)
 
     def _task_dependencies(self, *, tenant_id: str, task_id: str) -> list[dict]:
