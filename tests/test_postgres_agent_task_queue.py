@@ -143,6 +143,11 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
                 WHERE tenant_id=%s AND task_id=%s
             """, (self.tenant, task["task_id"]))
         self.queue.recover_expired_leases(tenant_id=self.tenant)
+        with self.store._connect() as conn:
+            conn.execute("""
+                UPDATE agent_tasks SET available_at=now()
+                WHERE tenant_id=%s AND task_id=%s
+            """, (self.tenant, task["task_id"]))
         self.assertIsNone(self.queue.claim_next(
             tenant_id=self.tenant, node_id="node-b", lease_owner_id="owner-b",
             capabilities=["coding"], agent_runtime_ids=["codex"]))
