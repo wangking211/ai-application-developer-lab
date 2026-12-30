@@ -364,3 +364,12 @@ LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实�
 
 
 **Distributed Worktree boundary:** Server only validates the trusted repository registration and schedules tasks. Each Agent Node creates its own local Worktree after claim, then binds the workspace_id through the fenced Node API before starting coding/test tasks. Dependent test tasks inherit the parent coding task's workspace and Node affinity; no shared filesystem is required.
+
+
+### LAB-005I-01E：双 Agent Node E2E 协议验收
+
+新增 `tests/test_agent_node_two_node_e2e.py`，使用真实 PostgreSQL、Node Registry、Task Queue、Planner 和 FastAPI API 验证双 Node 的独立领取、租户/Node 隔离、本地 Worktree 绑定、测试任务 Node affinity 和 SoftwareRun 状态闭环。
+
+**重要边界：** 当前 E2E 使用 FakeWorkspaceManager，不代表已在两台真实机器部署，也没有实际运行 Codex/OpenCode CLI。下一阶段 LAB-005I-02 将实现 Node Runtime Agent、真实 CLI 适配、续租/取消、Sandbox 和两台设备部署验收。
+
+文档：`docs/LAB-005I-01E_双AgentNode端到端协议验收.md`。
