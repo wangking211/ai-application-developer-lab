@@ -113,8 +113,10 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         if credentials is None or credentials.scheme.lower() != "bearer":
             raise HTTPException(status_code=401, detail="Agent Node bearer credential required")
         try:
-            return registry.authenticate_node(
+            node = registry.authenticate_node(
                 node_id=node_id, node_secret=credentials.credentials)
+            node["_authenticated_secret"] = credentials.credentials
+            return node
         except Exception as exc:
             _http_error(exc)
 
@@ -159,11 +161,8 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
     def activate_instance(request: InstanceRequest, node=Depends(authenticated_node)):
         try:
             return registry.activate_instance(
-                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id)
-        except NameError:
-            # The route body never contains credentials; use the authenticated header token.
-            raise HTTPException(status_code=500, detail="Node credential dependency is not configured")
         except Exception as exc:
             _http_error(exc)
 
@@ -172,12 +171,10 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         check_instance(node, request.instance_id)
         try:
             return registry.heartbeat(
-                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id,
                 current_concurrency=request.current_concurrency,
                 agent_version=request.agent_version, metadata=request.metadata)
-        except NameError:
-            raise HTTPException(status_code=500, detail="Node credential dependency is not configured")
         except Exception as exc:
             _http_error(exc)
 
@@ -186,7 +183,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         check_instance(node, request.instance_id)
         try:
             return registry.report_runtime(
-                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id, runtime_id=request.runtime_id,
                 version=request.version, capabilities=request.capabilities)
         except NameError:
@@ -210,7 +207,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 raise HTTPException(status_code=403, detail="Runtime approval is stale")
             approved_caps.update(item["approved_capabilities"])
         if not registry.reserve_slot(
-                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id):
             raise HTTPException(status_code=429, detail="Agent Node concurrency limit reached")
         try:
@@ -226,12 +223,12 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 time.sleep(0.5)
             if task is None:
                 registry.release_slot(
-                    node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                    node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                     instance_id=request.instance_id)
             return {"task": task}
         except Exception:
             registry.release_slot(
-                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id)
             raise
 
@@ -296,7 +293,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 lease_owner_id=owner, fencing_token=request.fencing_token,
                 result=request.result)
             registry.release_slot(
-                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id)
             return result
         except Exception as exc:
@@ -313,7 +310,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 error_code=request.error_code, error=request.error,
                 retry_delay_seconds=request.retry_delay_seconds)
             registry.release_slot(
-                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id)
             return result
         except Exception as exc:
@@ -328,7 +325,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
                 lease_owner_id=owner, fencing_token=request.fencing_token)
             registry.release_slot(
-                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                 instance_id=request.instance_id)
             return result
         except Exception as exc:
