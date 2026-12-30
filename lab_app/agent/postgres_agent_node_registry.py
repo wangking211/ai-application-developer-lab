@@ -253,13 +253,14 @@ class PostgresAgentNodeRegistry:
         return self._public_node(row)
 
     def heartbeat(self, *, node_id: str, node_secret: str, instance_id: str,
-                  current_concurrency: int, agent_version: str | None = None,
+                  current_concurrency: int | None = None, agent_version: str | None = None,
                   metadata: dict | None = None) -> dict:
         node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
         instance_id = self._required(instance_id, "instance_id")
         if node["instance_id"] != instance_id:
             raise PermissionError("Node instance is stale; activate the current instance first")
-        if (not isinstance(current_concurrency, int)
+        if current_concurrency is not None and (
+                not isinstance(current_concurrency, int)
                 or not 0 <= current_concurrency <= node["max_concurrency"]):
             raise ValueError("current_concurrency exceeds the registered limit")
         if agent_version is not None:
@@ -270,7 +271,8 @@ class PostgresAgentNodeRegistry:
         encoded = self._json(metadata, "metadata", 8192)
         with self.store._connect() as conn:
             row = conn.execute("""
-                UPDATE agent_nodes SET status='online',current_concurrency=%s,
+                UPDATE agent_nodes SET status='online',
+                  current_concurrency=COALESCE(%s,current_concurrency),
                   agent_version=COALESCE(%s,agent_version),metadata=%s::jsonb,
                   last_heartbeat_at=now()
                 WHERE node_id=%s AND tenant_id=%s AND instance_id=%s
