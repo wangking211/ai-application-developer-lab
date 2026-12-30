@@ -2,6 +2,7 @@
 import os
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from lab_app.agent.postgres_state_store import PostgresStateStore
 from lab_app.agent.postgres_agent_node_registry import PostgresAgentNodeRegistry
@@ -87,6 +88,20 @@ class PostgresAgentNodeRegistryTests(unittest.TestCase):
             self.registry.heartbeat(
                 node_id=node["node_id"], node_secret=secret,
                 instance_id=node["instance_id"], current_concurrency=4)
+
+    def test_concurrency_slots_are_reserved_atomically(self):
+        registered = self.enroll()
+        node, secret = registered["node"], registered["node_secret"]
+        def reserve(_):
+            return self.registry.reserve_slot(
+                node_id=node["node_id"], node_secret=secret,
+                instance_id=node["instance_id"])
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outcomes = list(pool.map(reserve, range(8)))
+        self.assertEqual(sum(outcomes), node["max_concurrency"])
+        self.assertEqual(self.registry.release_slot(
+            node_id=node["node_id"], node_secret=secret,
+            instance_id=node["instance_id"]), node["max_concurrency"] - 1)
 
     def test_runtime_report_is_untrusted_until_admin_approval(self):
         registered = self.enroll()
