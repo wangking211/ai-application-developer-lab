@@ -1,6 +1,6 @@
 # LAB-005I-04B-R1：Windows / macOS 安装与服务生命周期加固
 
-状态：待实施。本文是 LAB-005I-04B 的整改任务，不代表代码或目标系统验收已经完成。
+状态：实施中。R1-01 实例隔离整改已提交；R1-04 升级事务初版已提交，CI 与真实系统验收待完成。
 
 ## 1. 背景与范围
 
@@ -157,13 +157,90 @@
 - 增加 Windows/macOS GitHub Actions runner 的静态安全测试与脚本语法检查。
 - 扩充跨平台静态回归测试，覆盖实例级路径、ACL、日志隔离和 macOS plist 删除。
 
-当前最新规范与实现记录提交：`86f7d27429946394e72ca5eda2251ff48521ee40`。
+前一阶段规范与实例隔离记录提交：`86f7d27429946394e72ca5eda2251ff48521ee40`。
 
 ### 尚未完成 / 不得提前宣称通过
 
 - GitHub Actions 最新提交的完整运行结果仍待回收；最近运行中有 queued / in_progress 状态。
 - 真实 Windows 服务账户 Log On 身份与 Credential Manager 非交互读取尚未验收。
 - macOS LaunchDaemon 服务用户 Keychain 非交互读取尚未验收。
-- Windows/macOS 升级事务化、健康检查失败自动回滚尚未实现。
+- Windows/macOS 升级事务初版已实现；完整健康检查、真实平台验证与硬故障恢复尚未验收。
 - 双实例真实安装、升级、卸载隔离尚未在目标系统执行。
 - 尚未达到生产可用验收标准。
+
+
+## 12. R1-04 升级事务实现记录（2026-12-30）
+
+新增升级入口：
+
+- Windows：`deploy/agent-node/windows/upgrade.ps1`
+- macOS：`deploy/agent-node/macos/upgrade.sh`
+
+### Windows 使用
+
+在管理员 PowerShell 中，从 Agent Node 源码仓库根目录执行：
+
+```powershell
+.\deploy\agent-node\windows\upgrade.ps1 -Source . -Instance <instance>
+```
+
+脚本行为：
+- 以实例级独占文件锁防止同一实例并发升级。
+- 将候选版本构建到独立 Release，执行依赖安装和 compileall。
+- 保留原 Junction 目标，准备候选 Junction。
+- 停止目标 WinSW 服务，切换目标实例 current。
+- 原服务此前运行时才重新启动；服务无法启动或在稳定窗口内退出时，恢复旧 Junction 并重新启动旧版本。
+- 不修改配置、Credential Manager、SQLite、Worktree 或 Git checkout。
+
+**Windows 健康检查边界：** 当前脚本验证 WinSW 服务的停止/启动状态和短时稳定性；没有在管理员身份下调用 `node_cli check`，因为 Credential Manager 是按 Windows 用户隔离的。服务 Running 不等同于服务端 Node 心跳/任务领取已经恢复，升级后仍需在 MindOS 检查 Node heartbeat 和 task claim。服务账户身份的真实凭据读取仍属于目标 Windows 机器验收项。
+
+### macOS 使用
+
+在管理员终端中执行：
+
+```bash
+sudo ./deploy/agent-node/macos/upgrade.sh \
+  --source . --instance <instance> --service-user <service-user>
+```
+
+脚本行为：
+- 以实例级 lock directory 防止并发升级。
+- 构建独立 Release，执行依赖安装、compileall。
+- 使用指定服务用户执行候选版本 `node_cli check`；Keychain 不可访问则在停止旧服务前 fail closed。
+- bootout 指定 LaunchDaemon，原子替换实例级 current symlink。
+- bootstrap 新版本并检查 LaunchDaemon running 状态。
+- 启动失败或稳定窗口内退出时恢复旧 symlink 并重新 bootstrap。
+
+### 当前限制
+
+- 这是 R1-04 的首版事务脚本，不是生产级完整升级控制面。
+- Windows 目前的运行状态检查是服务级 liveness，不是 MindOS API readiness；真实 Credential Manager 读取必须在服务账户上下文中验收。
+- macOS `sudo -u` 的 Keychain 预检不完全等价于 launchd 服务上下文；仍需在真实 LaunchDaemon 下验证非交互式 Keychain 访问。
+- 目前回滚覆盖服务停止、版本绑定切换、服务启动/短时稳定失败；不覆盖操作系统崩溃、磁盘损坏、依赖安装进程被强制终止等硬故障。
+- 候选 Release 保留用于诊断；旧 Release 不做自动垃圾回收。
+- 不会自动切换服务启动类型，不会自动 Enrollment，不会删除任何用户数据。
+- 真实双实例升级、失败注入、凭据访问及 CI 最新运行结果尚未全部验收。
+
+### 本轮代码与测试
+
+- `deploy/agent-node/windows/upgrade.ps1`
+- `deploy/agent-node/macos/upgrade.sh`
+- `tests/test_cross_platform_installers.py`：新增升级回滚契约静态检查。
+- `.github/workflows/python-tests.yml`：Windows Runner 解析升级 PowerShell；macOS Runner 执行升级 Shell 语法检查。
+
+最新升级实现提交：`cdd504c0c6b6bf32761b491717a3325a49c674a9`。
+最新 CI 配置提交：`764419afa1937d246490dc67cc4d111407e56b14`。
+
+### R1-04 验收状态
+
+- [x] Windows 升级事务脚本已提交。
+- [x] macOS 升级事务脚本已提交。
+- [x] 静态回归断言已增加。
+- [x] CI 已纳入两平台升级脚本语法检查。
+- [ ] Windows Runner 最新提交通过。
+- [ ] macOS Runner 最新提交通过。
+- [ ] Windows 真实服务账户、Credential Manager 读取验收。
+- [ ] macOS LaunchDaemon、Keychain 非交互读取验收。
+- [ ] 双实例升级与失败回滚真实系统验收。
+
+因此，R1-04 当前为**代码初版已实现，自动化与真实系统验收待完成**，不能标记为生产验收通过。
