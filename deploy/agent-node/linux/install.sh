@@ -61,7 +61,8 @@ if "node_secret" in data or "password" in data:
     raise SystemExit("Do not place Node credentials or passwords in config JSON")
 PY
 
-install -d -m 0755 "$PREFIX" "$RELEASES_DIR" "$ETC_DIR" "$DATA_DIR"
+install -d -m 0755 "$PREFIX" "$RELEASES_DIR" "$DATA_DIR"
+install -d -o root -g mindos-agent -m 0770 "$ETC_DIR"
 exec 9>/run/lock/mindos-agent-node-install.lock
 flock -n 9 || { echo "Another Agent Node install/upgrade is running." >&2; exit 2; }
 
@@ -120,7 +121,7 @@ systemctl daemon-reload
 
 # Ensure the service can read its config, but never copy credentials into it.
 chown root:mindos-agent "$ETC_DIR/$INSTANCE.json"
-chmod 0640 "$ETC_DIR/$INSTANCE.json"
+chmod 0660 "$ETC_DIR/$INSTANCE.json"
 
 ENROLLED="$("$RELEASE_DIR/venv/bin/python" - "$ETC_DIR/$INSTANCE.json" <<'PY'
 import json, sys
