@@ -223,22 +223,31 @@ class AgentNodeWorker:
         fencing = task["fencing_token"]
         task_type = task["task_type"]
         workspace_id = task.get("workspace_id")
-        if task_type in ("coding", "test"):
-            if workspace_id is None:
-                payload = task["payload"]
-                workspace = self.workspace_manager.create_worktree(
-                    repository_id=payload["repository_id"],
-                    tenant_id=self.tenant_id, project_id=task["project_id"],
-                    task_id=task_id, base_ref=payload["target_branch"])
-                workspace_id = workspace["workspace_id"]
-                self.api.assign_workspace(
+        try:
+            if task_type in ("coding", "test"):
+                if workspace_id is None:
+                    payload = task["payload"]
+                    workspace = self.workspace_manager.create_worktree(
+                        repository_id=payload["repository_id"],
+                        tenant_id=self.tenant_id, project_id=task["project_id"],
+                        task_id=task_id, base_ref=payload["target_branch"])
+                    workspace_id = workspace["workspace_id"]
+                    self.api.assign_workspace(
+                        task_id=task_id, instance_id=self.instance_id,
+                        fencing_token=fencing, workspace_id=workspace_id)
+                else:
+                    self.workspace_manager._workspace(workspace_id, self.tenant_id)
+            self.api.start(task_id=task_id, instance_id=self.instance_id,
+                           fencing_token=fencing)
+        except Exception as exc:
+            try:
+                failed = self.api.fail(
                     task_id=task_id, instance_id=self.instance_id,
-                    fencing_token=fencing, workspace_id=workspace_id)
-            else:
-                self.workspace_manager._workspace(workspace_id, self.tenant_id)
-
-        self.api.start(task_id=task_id, instance_id=self.instance_id,
-                       fencing_token=fencing)
+                    fencing_token=fencing, error_code=type(exc).__name__.upper()[:100],
+                    error="Agent Node workspace preparation failed")
+                return {"task_id": task_id, "status": failed["status"]}
+            except Exception:
+                return {"task_id": task_id, "status": "lease_lost"}
         stop_renewal = threading.Event()
         cancel_event = threading.Event()
         cancel_requested = threading.Event()
@@ -348,11 +357,17 @@ class AgentNodeWorker:
         if not isinstance(stop_event, threading.Event):
             raise ValueError("stop_event must be a threading.Event")
         self.initialize()
+        backoff = 1.0
         while not stop_event.is_set():
-            self.api.heartbeat(
-                instance_id=self.instance_id, agent_version=self.agent_version,
-                metadata={"runtime_id": self.runtime_id,
-                          "runtime_version": self.runtime_version})
-            result = self.run_once()
-            if result is None:
-                stop_event.wait(idle_seconds)
+            try:
+                self.api.heartbeat(
+                    instance_id=self.instance_id, agent_version=self.agent_version,
+                    metadata={"runtime_id": self.runtime_id,
+                              "runtime_version": self.runtime_version})
+                result = self.run_once()
+                backoff = 1.0
+                if result is None:
+                    stop_event.wait(idle_seconds)
+            except NodeApiError:
+                stop_event.wait(backoff)
+                backoff = min(backoff * 2, 30.0)
