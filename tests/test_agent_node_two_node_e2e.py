@@ -186,7 +186,19 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
 
         review = self.claim("node-a")
         self.assertEqual(review["task_type"], "review")
-        self.run_workspace_task("node-a", review)
+        review_started = self.api("node-a", "POST",
+            f"/agent-nodes/tasks/{review['task_id']}/start", {
+                "instance_id": self.nodes["node-a"]["node"]["instance_id"],
+                "fencing_token": review["fencing_token"],
+            })
+        self.assertEqual(review_started.status_code, 200, review_started.text)
+        review_done = self.api("node-a", "POST",
+            f"/agent-nodes/tasks/{review['task_id']}/complete", {
+                "instance_id": self.nodes["node-a"]["node"]["instance_id"],
+                "fencing_token": review["fencing_token"],
+                "result": {"quality": "passed"},
+            })
+        self.assertEqual(review_done.status_code, 200, review_done.text)
 
         final = self.planner.refresh_run_status(
             tenant_id=self.tenant, run_id=run["run_id"])
