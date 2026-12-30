@@ -255,7 +255,18 @@ class PostgresAgentTaskQueue:
                 workspace_id = self._required(workspace_id, "workspace_id")
             if runtime_id is not None:
                 runtime_id = self._required(runtime_id, "agent_runtime_id", 120)
+            available_at = item.get("available_at")
+            if available_at is None:
+                available_at = _now()
+            elif isinstance(available_at, str):
+                try:
+                    available_at = datetime.fromisoformat(available_at)
+                except ValueError as exc:
+                    raise ValueError("available_at must be an ISO timestamp") from exc
+            if not isinstance(available_at, datetime) or available_at.tzinfo is None:
+                raise ValueError("available_at must be timezone-aware")
             prepared[key] = {
+                "available_at": available_at,
                 "task_type": task_type, "payload_json": payload_json,
                 "caps_json": caps_json, "depends_on": deps,
                 "priority": priority, "max_attempts": max_attempts,
@@ -289,7 +300,7 @@ class PostgresAgentTaskQueue:
                     """, (ids[key], tenant_id, project_id, run_id,
                           item["workspace_id"], item["task_type"], item["runtime_id"],
                           item["caps_json"], item["payload_json"], item["priority"],
-                          item["max_attempts"], now, f"{run_id}:{key}"))
+                          item["max_attempts"], item["available_at"], f"{run_id}:{key}"))
                 for key, item in prepared.items():
                     for dependency_key in item["depends_on"]:
                         conn.execute("""
@@ -302,6 +313,28 @@ class PostgresAgentTaskQueue:
                 """, (tenant_id, run_id)).fetchall()
         by_id = {row["task_id"]: self._row(row) for row in rows}
         return [{**by_id[ids[key]], "task_key": key} for key in prepared]
+
+    def assign_workspace(self, *, tenant_id: str, task_id: str,
+                         workspace_id: str) -> dict:
+        workspace_id = self._required(workspace_id, "workspace_id")
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                UPDATE agent_tasks SET workspace_id=%s,updated_at=now()
+                WHERE tenant_id=%s AND task_id=%s AND status='queued'
+                  AND workspace_id IS NULL RETURNING *
+            """, (workspace_id, tenant_id, task_id)).fetchone()
+        if row is None:
+            raise ValueError("task is not queued or already has a workspace")
+        return self._row(row)
+
+    def activate_run_tasks(self, *, tenant_id: str, run_id: str) -> int:
+        """Make a previously staged batch claimable after workspace setup succeeds."""
+        with self.store._connect() as conn:
+            result = conn.execute("""
+                UPDATE agent_tasks SET available_at=now(),updated_at=now()
+                WHERE tenant_id=%s AND run_id=%s AND status='queued'
+            """, (tenant_id, run_id))
+        return result.rowcount
 
     def claim_next(self, *, tenant_id: str, node_id: str, lease_owner_id: str,
                    capabilities: list[str], agent_runtime_ids: list[str],
