@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import threading
 from pathlib import Path
 
 from lab_app.agent.sandbox import (
@@ -105,6 +106,16 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("--network=none", args)
         self.assertIn("--read-only", args)
         self.assertIn("--pull=never", args)
+
+    def test_cancel_event_terminates_container_engine(self):
+        runner = ContainerTestRunner(
+            self.manager, [self.profile(timeout=5)], engine=str(self.slow_engine))
+        cancel = threading.Event()
+        cancel.set()
+        result = runner.run(
+            profile_id="python-unit", workspace_id=self.workspace["workspace_id"],
+            tenant_id="tenant-a", cancel_event=cancel)
+        self.assertEqual(result["status"], "cancelled")
 
     def test_unregistered_profile_and_cross_tenant_workspace_are_rejected(self):
         runner = self.runner()
