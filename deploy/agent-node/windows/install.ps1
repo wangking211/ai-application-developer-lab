@@ -44,7 +44,10 @@ if(!(Test-Path $marker)){
 $current="$Root\current";$serviceName="MindOSAgentNode-$Instance"
 $serviceExe="$serviceDir\$serviceName.exe";$serviceXml="$serviceDir\$serviceName.xml"
 $oldService=Get-Service $serviceName -ErrorAction SilentlyContinue
-if($oldService -and $oldService.Status -ne 'Stopped'){Stop-Service $serviceName -Force}
+if($oldService){
+ if($oldService.Status -ne 'Stopped'){Stop-Service $serviceName -Force}
+ if(Test-Path $serviceExe){Push-Location $serviceDir;try{& $serviceExe uninstall 2>$null | Out-Null}catch{}finally{Pop-Location}}
+}
 if(Test-Path $current){Remove-Item $current -Force}
 New-Item -ItemType Junction -Path $current -Target $release | Out-Null
 if(!$WinSW -or !(Test-Path $WinSW)){
