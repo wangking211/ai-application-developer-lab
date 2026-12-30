@@ -88,6 +88,28 @@ class OSSecretStore:
             pass
 
 
+def _resolve_runtime_env(coding: dict, secret_store=None) -> dict[str, str]:
+    runtime_env = dict(coding.get("extra_env", {}))
+    if any(token in str(key).upper() for key in runtime_env
+           for token in ("API_KEY", "ACCESS_TOKEN", "REFRESH_TOKEN", "PASSWORD",
+                         "SECRET", "PRIVATE_KEY", "CREDENTIAL")):
+        raise ValueError("sensitive Runtime values must use coding_agent.secret_env and OS Keyring")
+    if any(not isinstance(key, str) or not isinstance(value, str)
+           for key, value in runtime_env.items()):
+        raise ValueError("coding_agent.extra_env must contain non-secret string values only")
+    secret_env = coding.get("secret_env", {})
+    if not isinstance(secret_env, dict):
+        raise ValueError("coding_agent.secret_env must map environment names to keyring accounts")
+    store = secret_store
+    for env_name, account_name in secret_env.items():
+        if not isinstance(env_name, str) or not isinstance(account_name, str):
+            raise ValueError("secret_env entries must be string mappings")
+        if store is None:
+            store = OSSecretStore()
+        runtime_env[env_name] = store.get(account_name)
+    return runtime_env
+
+
 def enroll(config_path: str) -> dict:
     path, config = _load_config(config_path)
     if config.get("node_id"):
@@ -144,21 +166,7 @@ def build_worker(config_path: str):
             default_branch=item.get("default_branch", "main"))
 
     coding = config["coding_agent"]
-    runtime_env = dict(coding.get("extra_env", {}))
-    if any(token in str(key).upper() for key in runtime_env
-           for token in ("API_KEY", "ACCESS_TOKEN", "REFRESH_TOKEN", "PASSWORD",
-                         "SECRET", "PRIVATE_KEY", "CREDENTIAL")):
-        raise ValueError("sensitive Runtime values must use coding_agent.secret_env and OS Keyring")
-    if any(not isinstance(key, str) or not isinstance(value, str)
-           for key, value in runtime_env.items()):
-        raise ValueError("coding_agent.extra_env must contain non-secret string values only")
-    secret_env = coding.get("secret_env", {})
-    if not isinstance(secret_env, dict):
-        raise ValueError("coding_agent.secret_env must map environment names to keyring accounts")
-    for env_name, account_name in secret_env.items():
-        if not isinstance(env_name, str) or not isinstance(account_name, str):
-            raise ValueError("secret_env entries must be string mappings")
-        runtime_env[env_name] = OSSecretStore().get(account_name)
+    runtime_env = _resolve_runtime_env(coding)
     command = AgentCommandConfig(
         agent_id=config["runtime_id"],
         executable=coding["executable"],
