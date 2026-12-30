@@ -36,6 +36,7 @@ jobs:
           bash -n deploy/agent-node/linux/uninstall.sh
           bash -n deploy/agent-node/macos/install.sh
           bash -n deploy/agent-node/macos/uninstall.sh
+          bash -n deploy/agent-node/macos/upgrade.sh
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Run demo
@@ -81,7 +82,8 @@ jobs:
         run: |
           $files = @(
             'deploy/agent-node/windows/install.ps1',
-            'deploy/agent-node/windows/uninstall.ps1'
+            'deploy/agent-node/windows/uninstall.ps1',
+            'deploy/agent-node/windows/upgrade.ps1'
           )
           foreach ($file in $files) {
             $tokens = $null
