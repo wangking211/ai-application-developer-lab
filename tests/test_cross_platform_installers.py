@@ -16,6 +16,8 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn('$instanceRoot="$Root\\instances\\$Instance"', script)
         self.assertIn('<startmode>Manual</startmode>', script)
         self.assertIn('$current="$instanceRoot\\current"', script)
+        self.assertIn('$dataDir="$cfgDir\\data\\$Instance"', script)
+        self.assertIn('icacls $nodeConfig', script)
         self.assertIn("WinSW", script)
         self.assertIn(".install-complete", script)
         self.assertNotIn("LocalSystem", script)
@@ -34,6 +36,8 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn("Keychain", script)
         self.assertIn("Preserving existing config", script)
         self.assertIn('INSTANCE_ROOT="$PREFIX/instances/$INSTANCE"', script)
+        self.assertIn('INSTANCE_LOG_DIR="$APP_SUPPORT/logs/$INSTANCE"', script)
+        self.assertIn('chown root:wheel "$APP_SUPPORT"', script)
         self.assertIn('ln -sfn "../../releases/$SHA" "$INSTANCE_ROOT/current"', script)
         self.assertIn('$INSTANCE_ROOT/current', script)
 
@@ -47,10 +51,6 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn('rm -f "$PLIST"', script)
         self.assertNotIn('PLIST=""', script)
         self.assertIn('INSTANCE_ROOT="/opt/mindos-agent/instances/$INSTANCE"', script)
-        self.assertIn('PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist"', script)
-        self.assertIn('launchctl bootout system "$PLIST"', script)
-        self.assertIn('rm -f "$PLIST"', script)
-        self.assertNotIn('PLIST=""', script)
         self.assertIn("OTHER_PLISTS=", script)
 
 
