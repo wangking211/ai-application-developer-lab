@@ -157,6 +157,7 @@ review_handler 必须由管理员配置为受控审核逻辑；没有审核处�
 - 每隔 lease_seconds/3 自动续租并刷新 Node heartbeat。
 - 轮询 cancel_requested；CodingAgentRunner 和 ContainerTestRunner 收到 cancel_event 后终止进程。
 - 续租或事件回传失败时，Worker 停止本地执行并不再写回旧租约；Server 通过 lease recovery 收敛任务。
+- 如果任务已有 Node-local workspace，失败重试和租约回收会保留 affinity_node_id，要求同一 node_id（可重启后的新 instance_id）继续使用该本地 Worktree；不能把本机 workspace_id 交给其他 Node。若 Node 永久下线，需执行受控的 Worktree/patch 迁移流程后再重新分配。
 - 失败结果只上传错误类型和有界错误说明，不上传完整环境变量、密钥或本机路径。
 
 ## 8. 运行与运维注意事项
