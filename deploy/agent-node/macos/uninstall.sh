@@ -12,7 +12,7 @@ done
 [[ "$(uname -s)" == Darwin ]] || { echo "macOS required." >&2; exit 2; }
 [[ "$INSTANCE" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || { echo "Valid --instance required." >&2; exit 2; }
 LABEL="system/com.mizhike.mindos-agent-node.$INSTANCE"
-PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.plist"
+PLIST=""
 launchctl bootout "$LABEL" >/dev/null 2>&1 || true
 rm -f "$PLIST"
 rm -f "/opt/mindos-agent/current"
