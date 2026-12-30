@@ -1,0 +1,32 @@
+[Unit]
+Description=MindOS Agent Node Worker (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mindos-agent
+Group=mindos-agent
+WorkingDirectory=/opt/mindos-agent/app
+ExecStart=/opt/mindos-agent/venv/bin/python -m lab_app.agent.node_cli run --config /etc/mindos-agent/%i.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/mindos-agent /srv/git
+
+[Install]
+WantedBy=multi-user.target
