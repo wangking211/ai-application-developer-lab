@@ -205,9 +205,13 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
             if item["approved_version"] != item["version"]:
                 raise HTTPException(status_code=403, detail="Runtime approval is stale")
             approved_caps.update(item["approved_capabilities"])
-        if not registry.reserve_slot(
+        try:
+            reserved = registry.reserve_slot(
                 node_id=node["node_id"], node_secret=node["_authenticated_secret"],
-                instance_id=request.instance_id):
+                instance_id=request.instance_id)
+        except Exception as exc:
+            _http_error(exc)
+        if not reserved:
             raise HTTPException(status_code=429, detail="Agent Node concurrency limit reached")
         try:
             deadline = time.monotonic() + request.wait_seconds
