@@ -460,3 +460,42 @@ repair 当前仅提供只读快照（不申请锁、不调用系统服务、不�
 - POSIX 真实 symlink 事务测试覆盖回滚及 **SIGKILL**：在 switched 已持久化且尚未启动时杀掉整个测试进程组，再以独立 CLI 得到恢复决策；验证 pending、rollback、其他实例及数据不变，重试被阻止。服务回调是模拟的，不是真实 launchd。
 - Windows NTFS fixture 使用实际 Junction 和相同 Python journal，验证成功/停止/失败回退与回滚失败记录；需 CI Windows Runner 确认。
 - 既有 CI run 52710061817：Linux、Windows、MCP 成功，macOS 作业 cancelled，无测试断言失败证据。本轮通过新提交重新执行；结果以新 run 为准。
+
+## 17. R1-04B-02B-02A：显式授权的离线 Repair Apply
+
+### 17.1 执行边界
+
+新增 `deploy/agent-node/repair_upgrade.py`（Python 3.11+，标准库）。只对指定 instance、精确 transaction_id 和原记录 maintenance_id 执行离线绑定修复，且必须显式带 `--confirm-quiesced`。该参数是管理员承担的操作确认，不是服务端自动凭证或进程树证明。
+
+1. 从可信管理员 checkout 运行原只读 `upgrade_journal.py ... repair`，核对事务与绑定；由管理员在可信管理 API 检查维护 generation 未被替换、任务与子进程静止。无历史 generation 时也必须确认服务端任务安全。不要清零 slot、撤销 gate 或强制回收未退出工作进程。
+2. 管理员在维护窗口独立停止、禁用**该实例**服务，并确认 WinSW/launchd 的 Worker、Agent 执行子进程与本地任务进程树均已退出。Repair 本身不会调用停止/禁用操作，也不会终止进程。
+3. Windows 需 elevated；检查 SCM 与 CIM 都显示 Stopped，CIM PID=0、Disabled，SCM StartType=Disabled，且注册 WinSW 路径与 XML 的 id/executable/workingdirectory 对应该实例。原生 Win32 CreateFileW share=0 使用同一个 lifecycle.lock，与 PowerShell FileShare.None 互斥。macOS 仅 root、默认安装根；要求目标 plist 真实且 root 所有、非组/其他可写，匹配 label/current；launchctl print-disabled 明确返回该服务 disabled/true、system 域查询成功，且 print 该服务返回预期的 113 和精确未找到消息。未知 launchctl 输出、系统域不可用、权限错误、无注册、仍 loaded 均拒绝，不把普通错误码视为已停机。此诊断格式受 OS 版本影响，真机未验收。
+4. macOS 沿用全局 mkdir 生命周期锁；若 SIGKILL 留下锁目录，必须先独立证明之前生命周期操作已结束，才由管理员按既有流程处理空锁；Repair 不自动删除既有锁。
+5. 执行前及每次绑定变更、日志提交、清理和归档前重复检查 service manager；查询失败即中止、保留恢复证据。管理员需要保持禁用/停止和 server gate，禁止外部并发 start/enable/改动绑定。注册状态不能证明脱离服务管理器的子进程完全退出，确认仍由管理员承担。
+
+Windows（按实际 journal 替换示例值）：
+
+```powershell
+python deploy/agent-node/repair_upgrade.py --root C:\MindOSAgent --instance node-a --transaction-id <transaction-id> --maintenance-id <maintenance-id> --confirm-quiesced
+```
+
+macOS：
+
+```bash
+sudo python3 deploy/agent-node/repair_upgrade.py --root /opt/mindos-agent --instance node-a --transaction-id <transaction-id> --maintenance-id <maintenance-id> --confirm-quiesced
+```
+
+如果 journal 内 maintenance_id 为 null，省略该参数。如果只读 planner 返回旧版本无 journal 的 recovery artifacts，则禁止凭猜测 apply；Windows 正常回滚的归档 `rolled_back` 记录是例外：在无 pending、无 rollback/next、current 对应旧 release、current.failed 精确匹配该历史 candidate 时，允许指定该归档 transaction 清理失败链接。历史记录保留；旧 release、失败 candidate release 和业务数据均不删除。
+
+### 17.2 状态决定与幂等恢复
+
+- 未提交的事务：先写 `repair_intent`，将已切换的候选 current 移到 current.failed，再用精确匹配 old_release 的 current.rollback 恢复 current；如果 current 已经是 old，则不再次改名。两次改名之间崩溃，下一次根据 missing current + old rollback 修复。旧绑定缺失、非预期链接、普通目录、早于 switch_intent 的不合规切换均拒绝。
+- 确认旧绑定后写 `repair_binding_restored`；与既有 rolled_back 区分，不宣称原运行状态已恢复。已 committed 的事务保留 candidate，不盲目回退。
+- 终态持久化后才删除经过 journal 绑定校验的临时 junction/symlink；只删除链接，不递归目录或删除 release。逐步检查停机状态。归档失败保留 pending，允许原 transaction 重试；已归档且绑定吻合的再次调用不重复切换。
+- exit 0 表示离线修复/既有终态校验完成；2 表示拒绝或未完成。返回 current_release/phase/transaction_id，明确脚本未启动/启用服务、未解除 server gate。修复完成后服务继续禁用、停止；后续由管理员按原服务启动设置恢复、核对真实 UID/SID、凭据、心跳和任务状态，再明确 resume。禁止把离线绑定修复结果作为运行健康或生产验收。
+
+### 17.3 测试与后续
+
+跨平台 fixture 验证真实 NTFS Junction/POSIX Symlink 绑定移动、Windows 两次改名间缺失 current、故障后恢复、终态归档、历史失败链接清理、错误 transaction/generation、未知/普通目录、服务 probe 失效、归档失败重试、双实例和 data/release 保留。Windows runner 增加 CreateFileW 与 PowerShell 原生锁冲突及未注册服务拒绝验证；macOS probe 输出分支使用模拟命令响应。真实已注册 WinSW/LaunchDaemon 的停机与 disabled 正向验证、进程树隔离、物理断电测试未完成。
+
+下一增量：残留 slot/lease 只读对账与进程/任务身份的 fencing 证据，再设计有明确前提的 reconciliation；不可用简单 set concurrency=0 替代安全对账。保留此前要求的 Windows 实际服务身份下 drain 证据与真实双实例试点。

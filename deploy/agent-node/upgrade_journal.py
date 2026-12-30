@@ -25,7 +25,7 @@ PENDING = "upgrade.pending.json"
 BINDINGS = ("current", "current.rollback", "current.next", "current.failed")
 FORWARD = ("prepared", "stop_intent", "stopped", "switch_intent", "switched",
            "start_intent", "verified", "committed")
-TERMINAL = {"committed", "rolled_back"}
+TERMINAL = {"committed", "rolled_back", "repair_binding_restored"}
 
 
 class JournalError(Exception):
@@ -97,6 +97,10 @@ def now():
 def allowed(previous, following):
     if previous in TERMINAL:
         return False
+    if following == "repair_intent":
+        return previous in FORWARD[:-1] or previous == "rollback_intent"
+    if previous == "repair_intent":
+        return following == "repair_binding_restored"
     if following == "rollback_intent":
         return previous in FORWARD[:-1]
     if previous == "rollback_intent":
@@ -141,9 +145,10 @@ class Journal:
     def bindings(self):
         return {name: self.binding(name) for name in BINDINGS}
 
-    def load(self):
-        require(regular(self.pending).st_size <= 16384, "journal exceeds size limit")
-        with self.pending.open(encoding="utf-8") as stream:
+    def load(self, path=None):
+        path = self.pending if path is None else path
+        require(regular(path).st_size <= 16384, "journal exceeds size limit")
+        with path.open(encoding="utf-8") as stream:
             d = json.load(stream)
         require(isinstance(d, dict) and set(d) == {
             "schema_version", "transaction_id", "instance", "old_release",
@@ -190,8 +195,8 @@ class Journal:
         d = self.load()
         require(d["transaction_id"] == transaction_id, "transaction mismatch")
         require(allowed(d["phase"], phase), "invalid phase transition")
-        if phase in ("switched", "verified", "committed", "rolled_back"):
-            expected = d["old_release"] if phase == "rolled_back" else d["candidate_release"]
+        if phase in ("switched", "verified", "committed", "rolled_back", "repair_binding_restored"):
+            expected = d["old_release"] if phase in ("rolled_back", "repair_binding_restored") else d["candidate_release"]
             require(self.binding("current") == expected, "current binding does not match journal")
         d["phase"] = phase
         d["events"].append({"phase": phase, "at": now()})
