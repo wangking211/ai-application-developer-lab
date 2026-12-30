@@ -114,7 +114,7 @@ sudo bash deploy/agent-node/linux/uninstall.sh --instance node-a
 
 ## 7. systemd 权限
 
-当前 unit 模板的 `ReadWritePaths` 默认包含 `/var/lib/mindos-agent` 与 `/srv/git`。若 Node JSON 中的 `workspace_root`、`state_db` 或 Git checkout 位于其他路径，管理员必须逐项评估并调整 ReadWritePaths。不要为了消除权限错误而将整个文件系统或用户 home 设为可写。
+当前 unit 模板的 `ReadWritePaths` 默认包含 `/etc/mindos-agent`、`/var/lib/mindos-agent` 与 `/srv/git`。配置目录由 root 管理、mindos-agent 组可写，以允许 Enrollment 保存非敏感 Node 元数据。若 Node JSON 中的 `workspace_root`、`state_db` 或 Git checkout 位于其他路径，管理员必须逐项评估并调整 ReadWritePaths。不要为了消除权限错误而将整个文件系统或用户 home 设为可写。
 
 服务账户应为低权限账户。不要将 Docker socket、SSH 私钥、个人 home、生产密钥目录加入可写路径。
 
