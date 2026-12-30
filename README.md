@@ -388,3 +388,17 @@ LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实�
 Sandbox runner 增加 cancel_event 和输出回调。文档：`docs/LAB-005I-02_Agent_Node_Runtime_Worker.md`。
 
 当前是可嵌入 Python 服务的 Worker 库，不是已打包的系统服务安装器；真实两台设备、真实 Codex/OpenCode CLI 与 rootless 容器部署仍需单独验收。
+
+
+### LAB-005I-03：跨平台 Agent Node 安装与运维
+
+新增：
+- `lab_app/agent/node_cli.py`：一次性 enrollment、OS Keyring 凭据管理、配置检查、Worker 前台启动。
+- `deploy/agent-node/node.example.json`：无密钥配置模板。
+- Linux systemd、Windows WinSW、macOS launchd 服务模板。
+- Runtime secret 从 OS Keyring 显式注入子进程环境，避免写入 JSON 配置。
+- `tests/test_node_cli.py`：CLI 配置测试。
+
+安装与运维说明：`docs/LAB-005I-03_Agent_Node_安装与运维.md`。
+
+**部署边界：** 当前已提交跨平台 CLI 和服务模板，尚未声称真实 Windows/macOS/Linux 设备部署完成。目标机器仍需验证 Keyring 后端、Runtime CLI 参数/认证、容器引擎与服务权限。
