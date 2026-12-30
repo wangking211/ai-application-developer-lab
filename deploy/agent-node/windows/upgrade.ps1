@@ -60,8 +60,8 @@ try {
   do { Start-Sleep -Milliseconds 250; $svc=Get-Service $serviceName } while($svc.Status -ne 'Stopped' -and (Get-Date) -lt $deadline)
   if($svc.Status -ne 'Stopped'){throw 'Service did not stop cleanly.'}
 
-  Rename-Item -Path $current -NewName 'current.rollback'
   try {
+    Rename-Item -Path $current -NewName 'current.rollback'
     Rename-Item -Path $candidate -NewName 'current'
     if($wasRunning){
       Start-Service $serviceName
