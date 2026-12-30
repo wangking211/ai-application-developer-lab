@@ -165,6 +165,13 @@ def build_worker(config_path: str):
     sandbox_config = config.get("sandbox")
     sandbox_runner = None
     test_profile_id = None
+    capabilities = config["capabilities"]
+    if not isinstance(capabilities, list) or any(not isinstance(x, str) for x in capabilities):
+        raise ValueError("capabilities must be a list of strings")
+    if "test" in capabilities and not sandbox_config:
+        raise ValueError("test capability requires an administrator-configured sandbox profile")
+    if "review" in capabilities:
+        raise ValueError("review capability requires an explicit review_handler integration; remove it until configured")
     if sandbox_config:
         profile = TestProfile(
             profile_id=sandbox_config["profile_id"],
@@ -184,7 +191,7 @@ def build_worker(config_path: str):
         api_client=api, node_id=node_id, instance_id=instance_id,
         tenant_id=config["tenant_id"], runtime_id=config["runtime_id"],
         runtime_version=config["runtime_version"],
-        capabilities=config["capabilities"], workspace_manager=manager,
+        capabilities=capabilities, workspace_manager=manager,
         coding_runner=coding_runner, sandbox_runner=sandbox_runner,
         test_profile_id=test_profile_id,
         lease_seconds=int(config.get("lease_seconds", 60)),
