@@ -566,6 +566,167 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             self.registry.end_maintenance(**scope, node_id=a["node_id"], maintenance_id=gen,
                                           resumed_by="test-admin")
 
+    def _resolution_body(self, task, *, key="node-a", expire=True, begin=True):
+        node = self.nodes[key]["node"]
+        path = f"/api/admin/agent-nodes/{node['node_id']}/maintenance"
+        scope = dict(tenant_id=self.tenant,instance_id=node["instance_id"])
+        if expire:
+            with self.store._connect() as conn:
+                conn.execute("UPDATE agent_tasks SET lease_until=now()-interval '5 seconds' WHERE task_id=%s",
+                             (task["task_id"],))
+        if begin:
+            response = self.client.post(path,json=scope)
+            self.assertEqual(response.status_code,200,response.text)
+            generation = response.json()["maintenance_id"]
+            report = self.client.get(path+"/reconciliation",params={**scope,"maintenance_id":generation})
+            self.assertEqual(report.status_code,200,report.text)
+            observed = next(t for t in report.json()["tasks"] if t["task_id"] == task["task_id"])
+        else:
+            generation = uuid.uuid4().hex
+            observed = self.queue.get_task(tenant_id=self.tenant,task_id=task["task_id"])
+            observed["lease_until"] = observed["lease_until"].isoformat()
+        return path+f"/reconciliation/tasks/{task['task_id']}/resolve", dict(
+            **scope, maintenance_id=generation, operation_id=uuid.uuid4().hex,
+            reservation_id=task["reservation_id"], fencing_token=task["fencing_token"],
+            expected_status=observed["status"],expected_lease_until=observed["lease_until"],
+            evidence_ref="INC-RECOVERY-001",confirm_service_disabled_and_stopped=True,
+            confirm_all_execution_processes_quiesced=True,confirm_side_effects_reviewed=True)
+
+    def _recovery_audits(self, task):
+        with self.store._connect() as conn:
+            return conn.execute("SELECT * FROM agent_task_recovery_decisions WHERE task_id=%s",
+                                (task["task_id"],)).fetchall()
+
+    def test_operator_resolution_terminal_only_exact_reservation_and_audit_replay(self):
+        self._enqueue_review()
+        self._enqueue_review()
+        task, other = self.claim("node-a"), self.claim("node-a")
+        path, body = self._resolution_body(task)
+        response = self.client.post(path,json=body)
+        self.assertEqual(response.status_code,200,response.text)
+        receipt = response.json()
+        self.assertEqual(receipt["outcome"],"dead_letter")
+        self.assertTrue(receipt["operator_attested"])
+        for key in ("replayed","requeued","process_exit_verified","maintenance_resumed"):
+            self.assertFalse(receipt[key],key)
+        current = self.queue.get_task(tenant_id=self.tenant,task_id=task["task_id"])
+        self.assertEqual(current["status"],"dead_letter")
+        self.assertEqual(current["fencing_token"],task["fencing_token"])
+        self.assertEqual(current["assigned_node_id"],task["assigned_node_id"])
+        self.assertIsNone(current["lease_owner_id"])
+        self.assertEqual(self._ledger(task)["release_reason"],"operator_resolved_expired_lease")
+        self.assertIsNone(self._ledger(other)["released_at"])
+        self.assertEqual(self._reservation_count(),1)
+        audits = self._recovery_audits(task)
+        self.assertEqual(len(audits),1)
+        self.assertEqual(audits[0]["actor"],"test-admin")
+        self.assertEqual(audits[0]["evidence_ref"],body["evidence_ref"])
+        self.assertTrue(audits[0]["processes_quiesced_attested"])
+        self.assertEqual(self.client.post(path,json=body).json(),{**receipt,"replayed":True})
+        for patch in ({"operation_id":uuid.uuid4().hex},{"evidence_ref":"INC-CHANGED"}):
+            self.assertEqual(self.client.post(path,json={**body,**patch}).status_code,409)
+        self.assertEqual(self._reservation_count(),1)
+        self.assertIsNone(self.claim("node-a"))
+        self.assertEqual(self.queue.recover_expired_leases(tenant_id=self.tenant),[])
+        self.assertEqual(self.api("node-a","POST",f"/agent-nodes/tasks/{task['task_id']}/complete",
+            {"instance_id":body["instance_id"],"fencing_token":body["fencing_token"],"result":{}}).status_code,403)
+        # A distinct administrator cannot replay another actor's receipt.
+        other_app = FastAPI()
+        install_agent_node_api(other_app, registry=self.registry, task_queue=self.queue,
+            admin_authorizer=lambda: {"sub":"different-admin","tenant_ids":[self.tenant]})
+        self.assertEqual(TestClient(other_app).post(path,json=body).status_code,409)
+        # The second attempt remains independently quarantined and needs its
+        # own observed snapshot and attestation. Neither operation resumes.
+        other_path,other_body = self._resolution_body(other)
+        self.assertEqual(self.client.post(other_path,json=other_body).status_code,200)
+        gate_path = path.split("/reconciliation/")[0]
+        scope = {k:body[k] for k in ("tenant_id","instance_id","maintenance_id")}
+        self.assertTrue(self.client.get(gate_path,params=scope).json()["drained"])
+        self.assertEqual(self.client.post(gate_path+"/resume",json=scope).status_code,200)
+        self.assertTrue(self.client.post(path,json=body).json()["replayed"])
+        self.assertEqual(self._reservation_count(),0)
+        self.assertEqual(len(self._recovery_audits(task)),1)
+
+    def test_operator_resolution_rejects_stale_identity_live_lease_and_unattested_requests(self):
+        self._enqueue_review()
+        task = self.claim("node-a")
+        path, body = self._resolution_body(task,expire=False,begin=False)
+        self.assertEqual(self.client.post(path,json=body).status_code,409)
+        path, body = self._resolution_body(task,expire=False)
+        self.assertEqual(self.client.post(path,json=body).status_code,409)
+        path, body = self._resolution_body(task)
+        wrong = (
+            {"tenant_id":"other"}, {"instance_id":"stale"}, {"maintenance_id":uuid.uuid4().hex},
+            {"reservation_id":uuid.uuid4().hex}, {"fencing_token":task["fencing_token"]+1},
+            {"expected_status":"running"}, {"expected_lease_until":"2001-01-01T00:00:00Z"},
+            {"confirm_service_disabled_and_stopped":False}, {"confirm_all_execution_processes_quiesced":False},
+            {"confirm_side_effects_reviewed":False})
+        for patch in wrong:
+            response = self.client.post(path,json={**body,**patch})
+            self.assertIn(response.status_code,(403,409,422),response.text)
+        self.assertEqual(self._reservation_count(),1)
+        self.assertIsNone(self._ledger(task)["released_at"])
+        self.assertEqual(self._recovery_audits(task),[])
+        # Cancellation changes the observed status; a stale decision cannot win.
+        self.queue.request_cancel(tenant_id=self.tenant,task_id=task["task_id"])
+        self.assertEqual(self.client.post(path,json=body).status_code,409)
+        fresh_path,fresh_body = self._resolution_body(task,expire=False)
+        response = self.client.post(fresh_path,json=fresh_body)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()["outcome"],"cancelled")
+
+    def test_operator_resolution_failure_rolls_back_terminal_release_and_audit(self):
+        from unittest.mock import patch
+        self._enqueue_review()
+        task = self.claim("node-a")
+        path,body = self._resolution_body(task)
+        original = self.queue._recovery_receipt
+        def injected(decision,*,replayed):
+            self.assertFalse(replayed)
+            self.assertEqual(decision["outcome"],"dead_letter")
+            raise RuntimeError("injected after audit insert")
+        with patch.object(self.queue,"_recovery_receipt",side_effect=injected):
+            with self.assertRaisesRegex(RuntimeError,"after audit insert"):
+                self.client.post(path,json=body)
+        self.assertEqual(self.queue.get_task(tenant_id=self.tenant,task_id=task["task_id"])["status"],"claimed")
+        self.assertEqual(self._reservation_count(),1)
+        self.assertIsNone(self._ledger(task)["released_at"])
+        self.assertEqual(self._recovery_audits(task),[])
+        self.assertEqual(self.client.post(path,json=body).status_code,200)
+        self.assertEqual(len(self._recovery_audits(task)),1)
+
+    def test_concurrent_operator_resolution_replays_once_and_conflicting_id_rejected(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self._enqueue_review()
+        task = self.claim("node-a")
+        path,body = self._resolution_body(task)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(lambda _:self.client.post(path,json=body),range(4)))
+        self.assertTrue(all(r.status_code==200 for r in responses),[r.text for r in responses])
+        self.assertEqual(sum(not r.json()["replayed"] for r in responses),1)
+        self.assertEqual(len(self._recovery_audits(task)),1)
+        self.assertEqual(self._reservation_count(),0)
+        self.assertEqual(self.client.post(path,json={**body,"operation_id":uuid.uuid4().hex}).status_code,409)
+
+    def test_operator_resolution_preserves_drift_and_untracked_legacy_assignments(self):
+        self._enqueue_review()
+        task = self.claim("node-a")
+        path,body = self._resolution_body(task)
+        a = self.nodes["node-a"]["node"]
+        with self.store._connect() as conn:
+            conn.execute("UPDATE agent_nodes SET current_concurrency=2 WHERE node_id=%s",(a["node_id"],))
+        self.assertEqual(self.client.post(path,json=body).status_code,409)
+        self.assertEqual(self._reservation_count(),2)
+        self.assertIsNone(self._ledger(task)["released_at"])
+        with self.store._connect() as conn:
+            conn.execute("UPDATE agent_nodes SET current_concurrency=1 WHERE node_id=%s",(a["node_id"],))
+            conn.execute("UPDATE agent_tasks SET reservation_id=NULL,lease_instance_id=NULL WHERE task_id=%s",
+                         (task["task_id"],))
+            conn.execute("DELETE FROM agent_task_reservations WHERE task_id=%s",(task["task_id"],))
+        self.assertEqual(self.client.post(path,json=body).status_code,409)
+        self.assertEqual(self._reservation_count(),1)
+        self.assertEqual(self._recovery_audits(task),[])
+
     def run_workspace_task_on_review(self, key, task):
         node = self.nodes[key]["node"]
         body = {"instance_id": node["instance_id"], "fencing_token": task["fencing_token"]}

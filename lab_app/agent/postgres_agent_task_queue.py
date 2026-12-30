@@ -7,6 +7,7 @@ bounded retries, cancellation, and idempotent execution events.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -88,6 +89,29 @@ class PostgresAgentTaskQueue:
                     release_reason TEXT,
                     UNIQUE(task_id,fencing_token),
                     CHECK ((released_at IS NULL) = (release_reason IS NULL))
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_task_recovery_decisions (
+                    tenant_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    maintenance_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL REFERENCES agent_tasks(task_id),
+                    reservation_id TEXT NOT NULL REFERENCES agent_task_reservations(reservation_id),
+                    fencing_token BIGINT NOT NULL,
+                    expected_status TEXT NOT NULL,
+                    expected_lease_until TIMESTAMPTZ NOT NULL,
+                    actor TEXT NOT NULL,
+                    evidence_ref TEXT NOT NULL,
+                    service_stopped_attested BOOLEAN NOT NULL CHECK (service_stopped_attested),
+                    processes_quiesced_attested BOOLEAN NOT NULL CHECK (processes_quiesced_attested),
+                    side_effects_reviewed_attested BOOLEAN NOT NULL CHECK (side_effects_reviewed_attested),
+                    outcome TEXT NOT NULL CHECK (outcome IN ('dead_letter','cancelled')),
+                    decided_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                    PRIMARY KEY (tenant_id,operation_id),
+                    UNIQUE(task_id,fencing_token)
                 )
             """)
             conn.execute("""
@@ -731,6 +755,121 @@ class PostgresAgentTaskQueue:
                     WHERE tenant_id=%s AND task_id=%s RETURNING *
                 """, (status, finished, tenant_id, task_id)).fetchone()
         return self._row(updated)
+
+    @staticmethod
+    def _recovery_receipt(decision, *, replayed):
+        # A historical receipt, not a fresh drain or OS process check.
+        return {**{key: decision[key] for key in (
+            "tenant_id", "operation_id", "node_id", "instance_id", "maintenance_id", "task_id",
+            "reservation_id", "fencing_token", "expected_status", "expected_lease_until",
+            "actor", "evidence_ref", "outcome", "decided_at")},
+            "operator_attested": True, "process_exit_verified": False,
+            "reservation_released": True, "requeued": False,
+            "maintenance_resumed": False, "replayed": replayed}
+
+    def resolve_expired_remote_task(
+            self, *, tenant_id: str, node_id: str, instance_id: str,
+            maintenance_id: str, task_id: str, reservation_id: str,
+            fencing_token: int, expected_status: str, expected_lease_until: datetime,
+            operation_id: str, actor: str, evidence_ref: str,
+            confirm_service_disabled_and_stopped: bool,
+            confirm_all_execution_processes_quiesced: bool,
+            confirm_side_effects_reviewed: bool) -> dict:
+        """Terminal-only, explicit operator attestation; never an automatic retry.
+
+        Caller must be a trusted authorized admin. This method does not inspect
+        the host, kill processes, or infer exit from the expired lease.
+        """
+        for value, name in ((tenant_id,"tenant_id"), (node_id,"node_id"),
+                            (instance_id,"instance_id"), (task_id,"task_id"), (actor,"actor")):
+            self._required(value, name)
+        for value, name in ((maintenance_id,"maintenance_id"),
+                            (reservation_id,"reservation_id"), (operation_id,"operation_id")):
+            if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value):
+                raise ValueError(f"invalid {name}")
+        if type(fencing_token) is not int or not 1 <= fencing_token < 2**63:
+            raise ValueError("invalid fencing_token")
+        if expected_status not in ("claimed", "running", "cancel_requested"):
+            raise ValueError("expected_status must be an active task status")
+        if (not isinstance(expected_lease_until, datetime)
+                or expected_lease_until.utcoffset() is None):
+            raise ValueError("expected_lease_until must be timezone-aware")
+        if not isinstance(evidence_ref, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", evidence_ref):
+            raise ValueError("evidence_ref must be an opaque incident reference")
+        if (confirm_service_disabled_and_stopped is not True
+                or confirm_all_execution_processes_quiesced is not True
+                or confirm_side_effects_reviewed is not True):
+            raise ValueError("all three operator attestations are required")
+        identity = dict(node_id=node_id, instance_id=instance_id,
+                        maintenance_id=maintenance_id, task_id=task_id,
+                        reservation_id=reservation_id, fencing_token=fencing_token,
+                        expected_status=expected_status, expected_lease_until=expected_lease_until,
+                        actor=actor, evidence_ref=evidence_ref)
+        with self.store._connect() as conn:
+            with conn.transaction():
+                # Match admission and normal terminal lock order. Historical
+                # receipt replay is read-only even if the gate later changes.
+                node = conn.execute("""
+                    SELECT * FROM agent_nodes WHERE tenant_id=%s AND node_id=%s FOR UPDATE
+                """, (tenant_id,node_id)).fetchone()
+                if node is None:
+                    raise KeyError("Node not found")
+                prior = conn.execute("""
+                    SELECT * FROM agent_task_recovery_decisions
+                    WHERE tenant_id=%s AND operation_id=%s
+                """, (tenant_id,operation_id)).fetchone()
+                if prior is not None:
+                    if any(prior[key] != value for key,value in identity.items()):
+                        raise ReservationConflictError("recovery operation identity changed")
+                    return self._recovery_receipt(prior, replayed=True)
+                if (node["instance_id"] != instance_id or node["maintenance_id"] != maintenance_id
+                        or node["revoked_at"] is not None or node["status"] == "disabled"):
+                    raise ReservationConflictError("current Node instance and maintenance generation required")
+                task = conn.execute("""
+                    SELECT * FROM agent_tasks WHERE tenant_id=%s AND task_id=%s FOR UPDATE
+                """, (tenant_id,task_id)).fetchone()
+                if task is None:
+                    raise KeyError("task not found")
+                if (task["assigned_node_id"] != node_id or task["lease_instance_id"] != instance_id
+                        or task["lease_owner_id"] != f"{node_id}:{instance_id}"
+                        or task["reservation_id"] != reservation_id
+                        or task["fencing_token"] != fencing_token
+                        or task["status"] != expected_status
+                        or task["lease_until"] != expected_lease_until):
+                    raise ReservationConflictError("task attempt or observed lease changed")
+                db_now = conn.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+                if task["lease_until"] > db_now or task["lease_until"] > _now():
+                    raise ReservationConflictError("task lease has not expired")
+                counts = self._validate_reservation_floor(conn,node)
+                if node["current_concurrency"] != counts["active_tasks"]:
+                    raise ReservationConflictError("Node counter drift requires separate reconciliation")
+                outcome = "cancelled" if expected_status == "cancel_requested" else "dead_letter"
+                # Preserve assignment/worktree/attempt identity and do not
+                # activate dependent tasks or issue a replacement attempt.
+                conn.execute("""
+                    UPDATE agent_tasks SET status=%s,lease_until=NULL,lease_owner_id=NULL,
+                      last_error_code='OPERATOR_RESOLVED_EXPIRED_LEASE',
+                      last_error='Operator attested quiescence and reviewed side effects; no automatic retry',
+                      finished_at=clock_timestamp(),updated_at=clock_timestamp()
+                    WHERE tenant_id=%s AND task_id=%s
+                """, (outcome,tenant_id,task_id))
+                self._release_terminal_reservation(conn,task,node,'operator_resolved_expired_lease')
+                # Concurrent operation ID reuse on another Node cannot commit
+                # either a second decision or its task/slot changes.
+                decision = conn.execute("""
+                    INSERT INTO agent_task_recovery_decisions
+                    (tenant_id,operation_id,node_id,instance_id,maintenance_id,task_id,
+                     reservation_id,fencing_token,expected_status,expected_lease_until,
+                     actor,evidence_ref,service_stopped_attested,processes_quiesced_attested,
+                     side_effects_reviewed_attested,outcome)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,true,true,true,%s)
+                    ON CONFLICT DO NOTHING RETURNING *
+                """, (tenant_id,operation_id,node_id,instance_id,maintenance_id,task_id,
+                      reservation_id,fencing_token,expected_status,expected_lease_until,
+                      actor,evidence_ref,outcome)).fetchone()
+                if decision is None:
+                    raise ReservationConflictError("recovery operation or attempt already decided")
+                return self._recovery_receipt(decision, replayed=False)
 
     def recover_expired_leases(self, *, tenant_id: str, limit: int = 100) -> list[dict]:
         """Recover legacy queue-only leases, not admitted remote Node work.

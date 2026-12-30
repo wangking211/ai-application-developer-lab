@@ -556,3 +556,49 @@ unaccounted_reservations 是数量差值（可能包含在途 poll 或残余预�
 ### 19.3 测试
 
 新增真实 PostgreSQL 两节点 E2E：注入 claim 与 ledger/counter 写入后的异常、终态/ledger/counter 写入后的异常，验证各自整体回滚；六并发竞争两个槽位、空 poll 不占用槽位；retry 与 cancel 分别释放精确 ID、旧 token 不能释放新 ID；legacy 正常终态不影响 tracked slot；孤立 held 即使 task 状态和计数漂移也不能 resume。API 合约验收取消分段式 reserve/release、429/409、维护竞争；CLI 校验 held 非零阻止 drained。实际远程执行进程树证据及隔离任务的授权处置仍为下一阶段。
+
+## 20. R1-04B-02B-02B-03A：过期远程任务管理员授权终态处置
+
+### 20.1 原则及操作责任
+
+远程任务超时依旧隔离。新增人工事件处置接口，**不提供 force、自动重跑、批量清零或自动解除维护**。这是由可信管理员提交的停机证据声明，并非服务端通过 OS 验证的进程终止证明。
+
+1. 先将受影响 Node 置于 maintenance 并保留 generation。确认没有旧版 API/后台回收程序连接此库。
+2. 在真实主机上禁用且停止服务/自动重启机制；核对实例、所有执行进程及其后代、脱离服务管理器的进程、在途请求均已退出或完全静止。仅有服务管理器 stopped、heartbeat 超时、PID 不存在、租约过期均不足。如无法确认则不要处置。
+3. 检查并保全工作树、外部写入/副作用、凭据及事件证据；将实际取证记录存放于受控事件系统，使用不含敏感内容的事件编号引用。禁止通过接口上传日志、命令、路径、令牌或 URL。管理员对三项声明负责。
+4. 获取当前 reconciliation 快照，逐条核对 task_id、reservation_id、fencing_token、status、lease_until。未管理的历史预约、孤立 ledger、计数漂移等另行调查；不得伪造记录或删除账本。
+
+### 20.2 API 与数据契约
+
+`POST /api/admin/agent-nodes/{node_id}/maintenance/reconciliation/tasks/{task_id}/resolve`
+
+只在可信 admin_authorizer 配置时开放；租户管理员或平台管理员按现有权限授权，actor 从认证 principal 提取。Node bearer 不授权。请求示例（所有标识与时间均须替换为实际值；operation_id 由操作者生成新的随机 UUID hex）：
+
+```json
+{
+  "tenant_id": "tenant-a",
+  "instance_id": "instance-a",
+  "maintenance_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "reservation_id": "cccccccccccccccccccccccccccccccc",
+  "fencing_token": 7,
+  "expected_status": "running",
+  "expected_lease_until": "2026-12-30T12:00:00.000000+00:00",
+  "evidence_ref": "INC-20261230-001",
+  "confirm_service_disabled_and_stopped": true,
+  "confirm_all_execution_processes_quiesced": true,
+  "confirm_side_effects_reviewed": true
+}
+```
+
+- 精确要求当前 tenant/node/instance/maintenance、active task、owner、fence、持久 reservation、观测状态和带时区的租约时刻一致；在 node -> task 行锁内用数据库实际时钟及服务端时钟确认已过期，校验账本及预约计数与活跃任务的匹配。旧快照、正常活跃租约、错误代次/身份、未跟踪历史分配或计数漂移拒绝（409）；跨租户权限 403；缺失资源 404；无效格式/不完整或未确认的声明 422。
+- claimed/running -> dead_letter；cancel_requested -> cancelled。保留任务的原 assigned_node_id、workspace、attempt/fence 和 reservation 身份；清除有效 lease owner/until，不触发依赖任务，也不重排队。仅释放该次 attempt 的 reservation（release_reason=operator_resolved_expired_lease）和一个计数。
+- 在同一事务内提交任务终态、ledger release、counter 递减及 agent_task_recovery_decisions 审计记录；审计保存 actor、三项声明、事件编号、原快照、结果和决策时间。tenant_id + operation_id 唯一，task_id + fencing_token 唯一。同一 actor、相同请求再次提交返回原始历史回执（replayed=true），不会二次释放；改变参数/actor、已处置 attempt 换操作 ID 均拒绝。无部分提交。
+- 回执明确 operator_attested=true、process_exit_verified=false、reservation_released=true、requeued=false、maintenance_resumed=false；历史回执不是实时 drain 状态。只读 reconciliation 仍为 read_only=true / release_authorized=false。
+- 全部任务处置后，重新核对 reserved_slots、active_tasks、held_reservations 均为零，再由管理员按本手册确认服务身份、健康状态及副作用处理结果、明确独立 resume。没有自动重启、自动恢复领取或自动重试。
+
+### 20.3 验收与剩余边界
+
+真实 PostgreSQL 两节点 E2E：精确 terminal disposition/账本/审计，其他预约保持原值，旧 lease 无法提交，重复操作及不同 actor 拒绝，过期及状态快照核对，取消请求独立处置，审计 insert 后故障整体回滚，并发同操作仅执行一次，历史残余和无追踪分配仍拒绝。HTTP 合约检查无 admin 路由、跨租户、额外属性（包括 requeue 和伪造 actor）、严格声明格式。
+
+暂不提供 OS 自动证明、进程级 execution_id 与 reservation 绑定、受控进程树容器、强制停止、legacy 残余释放、实际 WinSW/LaunchDaemon 断电验证。下一增量 03B 补充 worker 执行身份绑定及独立进程退出证据，之后再设计严格 fencing 的历史残余处理。禁止新旧版本并行运行；本接口依赖 02B-02 账本。

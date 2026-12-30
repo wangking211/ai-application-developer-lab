@@ -7,11 +7,11 @@ a tenant or node identity.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool
 
 from .postgres_agent_task_queue import NodeCapacityError, ReservationConflictError
 
@@ -41,6 +41,19 @@ class AdminMaintenanceRequest(BaseModel):
 
 class AdminResumeRequest(AdminMaintenanceRequest):
     maintenance_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class AdminExpiredTaskResolutionRequest(AdminResumeRequest):
+    model_config = ConfigDict(extra="forbid")
+    operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    reservation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    fencing_token: int = Field(strict=True, ge=1, lt=2**63)
+    expected_status: Literal["claimed", "running", "cancel_requested"]
+    expected_lease_until: AwareDatetime
+    evidence_ref: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+    confirm_service_disabled_and_stopped: StrictBool
+    confirm_all_execution_processes_quiesced: StrictBool
+    confirm_side_effects_reviewed: StrictBool
 
 
 class HeartbeatRequest(BaseModel):
@@ -236,6 +249,17 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 return report
             except HTTPException:
                 raise
+            except Exception as exc:
+                _http_error(exc)
+
+        @router.post("/admin/agent-nodes/{node_id}/maintenance/reconciliation/tasks/{task_id}/resolve")
+        def resolve_expired_task(node_id: str, task_id: str,
+                                 request: AdminExpiredTaskResolutionRequest,
+                                 principal=Depends(admin_authorizer)):
+            actor = require_admin_scope(principal, request.tenant_id)
+            try:
+                return task_queue.resolve_expired_remote_task(
+                    node_id=node_id, task_id=task_id, actor=actor, **request.model_dump())
             except Exception as exc:
                 _http_error(exc)
 

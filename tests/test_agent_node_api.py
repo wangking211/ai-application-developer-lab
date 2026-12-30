@@ -306,6 +306,32 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertEqual(self.queue.inspect_args, {"tenant_id": "tenant-a",
             "node_id": "node-1", "instance_id": "instance-1", "limit": 1})
 
+    def test_expired_resolution_route_requires_trusted_admin_and_strict_request(self):
+        from unittest.mock import Mock
+        self.queue.resolve_expired_remote_task = Mock(return_value={"outcome": "dead_letter"})
+        app = FastAPI()
+        install_agent_node_api(app, registry=self.registry, task_queue=self.queue,
+            admin_authorizer=lambda: {"sub": "trusted-admin", "tenant_ids": ["tenant-a"]})
+        client = TestClient(app)
+        path = "/api/admin/agent-nodes/node-1/maintenance/reconciliation/tasks/task-1/resolve"
+        body = dict(tenant_id="tenant-a", instance_id="instance-1", maintenance_id="a"*32,
+                    operation_id="b"*32, reservation_id="c"*32, fencing_token=4,
+                    expected_status="claimed", expected_lease_until="2026-01-01T00:00:00Z",
+                    evidence_ref="INC-001", confirm_service_disabled_and_stopped=True,
+                    confirm_all_execution_processes_quiesced=True, confirm_side_effects_reviewed=True)
+        self.assertEqual(self.client.post(path, headers=self.headers, json=body).status_code,404)
+        self.assertEqual(client.post(path,json={**body,"tenant_id":"other"}).status_code,403)
+        for patch in ({"actor":"forged"}, {"requeue":True}, {"fencing_token":True},
+                      {"expected_lease_until":"2026-01-01T00:00:00"},
+                      {"confirm_all_execution_processes_quiesced":"true"},
+                      {"evidence_ref":"https://example.com/secret"}):
+            self.assertEqual(client.post(path,json={**body,**patch}).status_code,422,patch)
+        self.queue.resolve_expired_remote_task.assert_not_called()
+        response = client.post(path,json=body)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(self.queue.resolve_expired_remote_task.call_args.kwargs["actor"],"trusted-admin")
+        self.assertEqual(self.queue.resolve_expired_remote_task.call_args.kwargs["task_id"],"task-1")
+
     def test_admin_maintenance_is_tenant_scoped_and_resume_requires_drained_generation(self):
         app = FastAPI()
         install_agent_node_api(app, registry=self.registry, task_queue=self.queue,
