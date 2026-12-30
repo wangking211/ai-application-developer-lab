@@ -281,6 +281,38 @@ class PostgresAgentNodeRegistry:
             raise PermissionError("Node instance changed or node was revoked")
         return self._public_node(row)
 
+    def reserve_slot(self, *, node_id: str, node_secret: str,
+                     instance_id: str) -> bool:
+        """Atomically reserve one execution slot for the current Node process."""
+        node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
+        if node["instance_id"] != instance_id:
+            raise PermissionError("Node instance is stale")
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                UPDATE agent_nodes SET current_concurrency=current_concurrency+1
+                WHERE node_id=%s AND tenant_id=%s AND instance_id=%s
+                  AND status='online' AND revoked_at IS NULL
+                  AND current_concurrency < max_concurrency
+                RETURNING current_concurrency,max_concurrency
+            """, (node_id, node["tenant_id"], instance_id)).fetchone()
+        return row is not None
+
+    def release_slot(self, *, node_id: str, node_secret: str,
+                     instance_id: str) -> int:
+        """Release one slot without allowing the count to become negative."""
+        node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
+        if node["instance_id"] != instance_id:
+            raise PermissionError("Node instance is stale")
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                UPDATE agent_nodes SET current_concurrency=GREATEST(current_concurrency-1,0)
+                WHERE node_id=%s AND tenant_id=%s AND instance_id=%s
+                RETURNING current_concurrency
+            """, (node_id, node["tenant_id"], instance_id)).fetchone()
+        if row is None:
+            raise PermissionError("Node instance changed")
+        return row["current_concurrency"]
+
     def report_runtime(self, *, node_id: str, node_secret: str, instance_id: str,
                        runtime_id: str, version: str,
                        capabilities: list[str]) -> dict:
