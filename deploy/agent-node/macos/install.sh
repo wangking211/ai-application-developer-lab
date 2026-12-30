@@ -31,7 +31,8 @@ missing=[k for k in required if k not in d]
 if missing: raise SystemExit("Missing config fields: "+", ".join(missing))
 if "node_secret" in d or "password" in d: raise SystemExit("Do not store credentials in JSON")
 PY
-mkdir -p "$PREFIX/releases" "$APP_SUPPORT"
+INSTANCE_ROOT="$PREFIX/instances/$INSTANCE"
+mkdir -p "$PREFIX/releases" "$INSTANCE_ROOT" "$APP_SUPPORT"
 PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist"
 CFG="$APP_SUPPORT/$INSTANCE.json"
 if [[ ! -f "$CFG" ]]; then install -o "$SERVICE_USER" -g staff -m 0600 "$CONFIG" "$CFG"; else echo "Preserving existing config: $CFG"; chown "$SERVICE_USER":staff "$CFG"; chmod 0600 "$CFG"; fi
@@ -47,9 +48,9 @@ if [[ ! -f "$REL/.install-complete" ]]; then
  touch "$REL/.install-complete"
 fi
 chown -R root:wheel "$REL"; chmod -R go-w "$REL"
-ln -sfn "releases/$SHA" "$PREFIX/current"
+ln -sfn "../../releases/$SHA" "$INSTANCE_ROOT/current"
 mkdir -p "$APP_SUPPORT/logs"; chown -R "$SERVICE_USER":staff "$APP_SUPPORT/logs"; chmod 0750 "$APP_SUPPORT/logs"
-PYTHON="$PREFIX/current/venv/bin/python"
+PYTHON="$INSTANCE_ROOT/current/venv/bin/python"
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -60,7 +61,7 @@ cat > "$PLIST" <<EOF
 <string>$PYTHON</string><string>-m</string><string>lab_app.agent.node_cli</string>
 <string>run</string><string>--config</string><string>$CFG</string>
 </array>
-<key>WorkingDirectory</key><string>$PREFIX/current</string>
+<key>WorkingDirectory</key><string>$INSTANCE_ROOT/current</string>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 <key>StandardOutPath</key><string>$APP_SUPPORT/logs/$INSTANCE.log</string>
 <key>StandardErrorPath</key><string>$APP_SUPPORT/logs/$INSTANCE.error.log</string>
