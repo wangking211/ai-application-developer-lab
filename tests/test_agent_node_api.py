@@ -109,17 +109,17 @@ class AgentNodeApiTests(unittest.TestCase):
 
     def test_node_identity_is_derived_from_bearer_and_header(self):
         ok = self.client.post("/api/agent-nodes/heartbeat", headers=self.headers, json={
-            "instance_id": "instance-1", "current_concurrency": 1})
+            "instance_id": "instance-1"})
         denied = self.client.post("/api/agent-nodes/heartbeat", headers={
             "X-Agent-Node-ID": "node-1", "Authorization": "Bearer wrong"}, json={
-            "instance_id": "instance-1", "current_concurrency": 1})
+            "instance_id": "instance-1"})
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(denied.status_code, 403)
 
     def test_claim_uses_registry_tenant_and_approved_capabilities(self):
         response = self.client.post("/api/agent-nodes/tasks/claim",
             headers=self.headers, json={
-                "instance_id": "instance-1", "runtime_ids": ["codex"], "wait_seconds": 0})
+                "instance_id": "instance-1", "runtime_id": "codex", "wait_seconds": 0})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.queue.claim_args["tenant_id"], "tenant-a")
         self.assertEqual(self.queue.claim_args["node_id"], "node-1")
@@ -131,7 +131,7 @@ class AgentNodeApiTests(unittest.TestCase):
         self.registry.approved = []
         response = self.client.post("/api/agent-nodes/tasks/claim",
             headers=self.headers, json={
-                "instance_id": "instance-1", "runtime_ids": ["codex"]})
+                "instance_id": "instance-1", "runtime_id": "codex"})
         self.assertEqual(response.status_code, 403)
         self.assertIsNone(self.queue.claim_args)
 
@@ -139,7 +139,7 @@ class AgentNodeApiTests(unittest.TestCase):
         self.queue.claim_next = lambda **kwargs: None
         response = self.client.post("/api/agent-nodes/tasks/claim",
             headers=self.headers, json={
-                "instance_id": "instance-1", "runtime_ids": ["codex"]})
+                "instance_id": "instance-1", "runtime_id": "codex"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.registry.reserved, 0)
         self.assertEqual(self.registry.released, 1)
