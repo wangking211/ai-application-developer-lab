@@ -527,7 +527,11 @@ class PostgresAgentTaskQueue:
                     finished = target == "dead_letter"
                 row = conn.execute("""
                     UPDATE agent_tasks SET status=%s,available_at=COALESCE(%s,available_at),
-                      lease_until=NULL,lease_owner_id=NULL,last_error_code=%s,last_error=%s,
+                      affinity_node_id=CASE WHEN workspace_id IS NOT NULL
+                        THEN COALESCE(affinity_node_id,assigned_node_id)
+                        ELSE affinity_node_id END,
+                      assigned_node_id=NULL,lease_until=NULL,lease_owner_id=NULL,
+                      last_error_code=%s,last_error=%s,
                       finished_at=CASE WHEN %s THEN now() ELSE NULL END,updated_at=now()
                     WHERE tenant_id=%s AND task_id=%s RETURNING *
                 """, (target, available, error_code, error[:2000], finished,
@@ -582,6 +586,9 @@ class PostgresAgentTaskQueue:
                     updated = conn.execute("""
                         UPDATE agent_tasks SET status=%s,
                           available_at=CASE WHEN %s='retry_wait' THEN %s ELSE available_at END,
+                          affinity_node_id=CASE WHEN workspace_id IS NOT NULL
+                            THEN COALESCE(affinity_node_id,assigned_node_id)
+                            ELSE affinity_node_id END,
                           assigned_node_id=NULL,lease_owner_id=NULL,lease_until=NULL,
                           finished_at=CASE WHEN %s IN ('cancelled','dead_letter') THEN now() ELSE NULL END,
                           last_error_code='LEASE_EXPIRED',last_error='Agent node lease expired',
