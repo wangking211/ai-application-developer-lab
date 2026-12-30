@@ -44,6 +44,8 @@ class CrossPlatformInstallerTests(unittest.TestCase):
     def test_windows_upgrade_is_transactional_and_scoped_to_one_instance(self):
         script = self.read("deploy/agent-node/windows/upgrade.ps1")
         self.assertIn("PowerShell 7 or later is required", script)
+        self.assertIn("uncommitted changes", script)
+        self.assertIn("ValidateRange(5,300)", script)
         self.assertIn("current.rollback", script)
         self.assertIn("current.failed", script)
         self.assertIn("Start-Service", script)
@@ -65,6 +67,8 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn('ROLLBACK_ARMED=1', script)
         self.assertIn('trap cleanup EXIT', script)
         self.assertIn('sudo -u "$SERVICE_USER"', script)
+        self.assertIn("uncommitted changes", script)
+        self.assertIn("HEALTH_TIMEOUT >= 5", script)
 
     def test_macos_uninstaller_preserves_support_directory(self):
         script = self.read("deploy/agent-node/macos/uninstall.sh")
