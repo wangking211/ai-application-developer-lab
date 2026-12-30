@@ -153,9 +153,12 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
 
     def test_execution_events_are_idempotent_and_conflicts_rejected(self):
         task = self.enqueue()
+        claimed = self.claim(node="node-a", owner="event-owner")
         event = dict(
             tenant_id=self.tenant, task_id=task["task_id"],
-            execution_id="exec-1", node_id="node-a", sequence=1,
+            execution_id="exec-1", node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"], sequence=1,
             event_type="stdout", payload={"text": "hello"})
         first = self.queue.append_event(**event)
         duplicate = self.queue.append_event(**event)
