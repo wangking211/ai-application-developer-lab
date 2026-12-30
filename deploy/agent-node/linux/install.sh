@@ -61,8 +61,6 @@ if "node_secret" in data or "password" in data:
     raise SystemExit("Do not place Node credentials or passwords in config JSON")
 PY
 
-install -d -m 0755 "$PREFIX" "$RELEASES_DIR" "$DATA_DIR"
-install -d -o root -g mindos-agent -m 0770 "$ETC_DIR"
 exec 9>/run/lock/mindos-agent-node-install.lock
 flock -n 9 || { echo "Another Agent Node install/upgrade is running." >&2; exit 2; }
 
@@ -73,6 +71,9 @@ if ! id mindos-agent >/dev/null 2>&1; then
   useradd --system --gid mindos-agent --home-dir "$DATA_DIR" --create-home \
     --shell /usr/sbin/nologin mindos-agent
 fi
+
+install -d -m 0755 "$PREFIX" "$RELEASES_DIR" "$DATA_DIR"
+install -d -o root -g mindos-agent -m 0770 "$ETC_DIR"
 
 if [[ -e "$ETC_DIR/$INSTANCE.json" ]]; then
   echo "Existing config found: $ETC_DIR/$INSTANCE.json"
