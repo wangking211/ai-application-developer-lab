@@ -415,3 +415,14 @@ Sandbox runner 增加 cancel_event 和输出回调。文档：`docs/LAB-005I-02_
 - `docs/LAB-005I-04_Linux_Node_安装升级与卸载.md`：安装、Enrollment、升级、回滚与卸载步骤。
 
 Linux headless systemd 的 OS Keyring/Secret Service 必须先在目标发行版验证；安装器不会降级到明文凭据存储。Windows/macOS 自动安装脚本仍在后续跨平台阶段。
+
+
+### LAB-005I-04B：Windows / macOS 安装适配
+
+- Windows：`deploy/agent-node/windows/install.ps1`、`uninstall.ps1`，支持版本目录、Junction、WinSW 服务注册和保留 ProgramData/凭据。
+- macOS：`deploy/agent-node/macos/install.sh`、`uninstall.sh`，支持版本目录、launchd plist、服务账户和保留 Keychain/工作数据。
+- 文档：`docs/LAB-005I-04B_Windows_macOS_Node_安装与卸载.md`。
+- 静态安全测试：`tests/test_cross_platform_installers.py`。
+- CI 增加 macOS shell 脚本语法检查。
+
+Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员从官方渠道获取并校验。macOS LaunchDaemon Keychain 非交互访问须先验证。
