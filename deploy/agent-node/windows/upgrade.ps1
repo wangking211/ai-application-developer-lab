@@ -49,8 +49,9 @@ try {
   }
   $cfg="$env:ProgramData\MindOSAgent\$Instance.json"
   if(!(Test-Path $cfg)){throw "Instance config missing: $cfg"}
-  & "$release\venv\Scripts\python.exe" -m lab_app.agent.node_cli check --config $cfg
-  if($LASTEXITCODE -ne 0){throw 'Candidate preflight failed under the invoking identity; no service switch performed.'}
+  # Do not run node_cli check as the elevated installer identity: Windows Credential
+  # Manager is per-user. The real service process must prove it can read its own
+  # credential after start; this script verifies service liveness, not API readiness.
   New-Item -ItemType Junction -Path $candidate -Target $release | Out-Null
 
   if($wasRunning){Stop-Service $serviceName -Force}
@@ -66,11 +67,12 @@ try {
       $deadline=(Get-Date).AddSeconds($HealthTimeoutSeconds)
       do { Start-Sleep -Seconds 1; $svc=Get-Service $serviceName } while($svc.Status -ne 'Running' -and (Get-Date) -lt $deadline)
       if($svc.Status -ne 'Running'){throw 'Service failed to reach Running state after upgrade.'}
-      Start-Sleep -Seconds 3
+      Start-Sleep -Seconds 10
       $svc=Get-Service $serviceName
       if($svc.Status -ne 'Running'){throw 'Service exited during post-start stability window.'}
     }
     Remove-Item $backup -Force
+    Write-Warning 'Service liveness passed. Confirm Node heartbeat and task-claim readiness from MindOS before closing the maintenance window.'
     Write-Output "Upgrade succeeded: instance=$Instance release=$sha previous=$oldTarget"
   } catch {
     $upgradeError=$_.Exception.Message
