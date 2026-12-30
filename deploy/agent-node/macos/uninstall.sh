@@ -15,10 +15,16 @@ LABEL="system/com.mizhike.mindos-agent-node.$INSTANCE"
 PLIST=""
 launchctl bootout "$LABEL" >/dev/null 2>&1 || true
 rm -f "$PLIST"
-rm -f "/opt/mindos-agent/current"
-rm -rf "/opt/mindos-agent/releases"
-rmdir /opt/mindos-agent 2>/dev/null || true
-echo "Removed launchd registration and application releases."
+OTHER="$(launchctl list 2>/dev/null | awk '{print $3}' | grep '^com.mizhike.mindos-agent-node\\.' | grep -v "^com.mizhike.mindos-agent-node\\.$INSTANCE$" || true)"
+if [[ -n "$OTHER" ]]; then
+  echo "Other Agent Node launchd instances remain; shared application releases were preserved."
+else
+  rm -f "/opt/mindos-agent/current"
+  rm -rf "/opt/mindos-agent/releases"
+  rmdir /opt/mindos-agent 2>/dev/null || true
+  echo "Removed shared application releases."
+fi
+echo "Removed selected launchd registration."
 echo "Preserved: /Library/Application Support/MindOSAgent/$INSTANCE.json, Keychain credentials,"
 echo "           Node state, Worktrees and registered Git checkouts."
 echo "Review and remove preserved data/credentials separately only after revoking the server-side Node."
