@@ -120,7 +120,8 @@ class ContainerTestRunner:
             *profile.argv,
         ]
 
-    def run(self, *, profile_id: str, workspace_id: str, tenant_id: str) -> dict:
+    def run(self, *, profile_id: str, workspace_id: str, tenant_id: str,
+            cancel_event=None, on_output=None) -> dict:
         profile = self.profiles.get(profile_id)
         if profile is None:
             raise PermissionError("test profile is not registered")
@@ -162,6 +163,10 @@ class ContainerTestRunner:
             deadline = time.monotonic() + profile.timeout_seconds
             stream_closed = False
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    self._terminate(process)
+                    record.status = "cancelled"
+                    break
                 if time.monotonic() >= deadline:
                     self._terminate(process)
                     record.status = "timed_out"
@@ -178,7 +183,10 @@ class ContainerTestRunner:
                         self._terminate(process)
                         record.status = "output_limited"
                         break
-                    output_parts.append(chunk.decode("utf-8", errors="replace"))
+                    decoded = chunk.decode("utf-8", errors="replace")
+                    output_parts.append(decoded)
+                    if on_output is not None:
+                        on_output(decoded)
                 if process.poll() is not None and stream_closed:
                     break
             if record.status == "running":
