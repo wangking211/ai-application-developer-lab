@@ -146,6 +146,26 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
                 lease_owner_id=first["lease_owner_id"],
                 fencing_token=first["fencing_token"], lease_seconds=30)
 
+    def test_coding_task_requires_node_local_workspace_before_start(self):
+        task = self.enqueue()
+        claimed = self.claim(node="node-a", owner="workspace-owner")
+        with self.assertRaises(ValueError):
+            self.queue.start(
+                tenant_id=self.tenant, task_id=task["task_id"],
+                node_id="node-a", lease_owner_id=claimed["lease_owner_id"],
+                fencing_token=claimed["fencing_token"])
+        assigned = self.queue.assign_claimed_workspace(
+            tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"],
+            workspace_id="node-a-local-worktree")
+        self.assertEqual(assigned["workspace_id"], "node-a-local-worktree")
+        started = self.queue.start(
+            tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"])
+        self.assertEqual(started["status"], "running")
+
     def test_start_complete_and_result_persistence(self):
         task = self.enqueue(workspace_id="node-local-workspace-1")
         claimed = self.claim()
