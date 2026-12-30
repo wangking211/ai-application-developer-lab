@@ -1,0 +1,167 @@
+"""Unit tests for LAB-005I-02 Agent Node worker."""
+import threading
+import unittest
+
+from lab_app.agent.agent_node_worker import AgentNodeApiClient, AgentNodeWorker
+
+
+class FakeApi:
+    def __init__(self, task):
+        self.task = task
+        self.calls = []
+        self.events = []
+
+    def claim(self, **kwargs):
+        self.calls.append(("claim", kwargs))
+        task, self.task = self.task, None
+        return task
+
+    def assign_workspace(self, **kwargs):
+        self.calls.append(("assign_workspace", kwargs))
+
+    def start(self, **kwargs):
+        self.calls.append(("start", kwargs))
+
+    def renew(self, **kwargs):
+        self.calls.append(("renew", kwargs))
+
+    def get_task(self, **kwargs):
+        return {"status": "running"}
+
+    def event(self, **kwargs):
+        self.events.append(kwargs)
+
+    def complete(self, **kwargs):
+        self.calls.append(("complete", kwargs))
+        return {"status": "succeeded"}
+
+    def fail(self, **kwargs):
+        self.calls.append(("fail", kwargs))
+        return {"status": "retry_wait"}
+
+    def acknowledge_cancel(self, **kwargs):
+        self.calls.append(("cancelled", kwargs))
+        return {"status": "cancelled"}
+
+    def heartbeat(self, **kwargs):
+        self.calls.append(("heartbeat", kwargs))
+
+    def activate(self, instance_id):
+        self.calls.append(("activate", instance_id))
+
+    def report_runtime(self, **kwargs):
+        self.calls.append(("report_runtime", kwargs))
+
+
+class FakeWorkspaceManager:
+    def __init__(self):
+        self.created = []
+        self.known = set()
+
+    def create_worktree(self, **kwargs):
+        workspace_id = "local-" + kwargs["task_id"]
+        self.created.append(kwargs)
+        self.known.add(workspace_id)
+        return {"workspace_id": workspace_id}
+
+    def _workspace(self, workspace_id, tenant_id):
+        if workspace_id not in self.known:
+            raise PermissionError("workspace is not local to this Node")
+        return {"workspace_id": workspace_id, "tenant_id": tenant_id, "status": "active"}
+
+
+class FakeCodingRunner:
+    def __init__(self, status="succeeded"):
+        self.status = status
+        self.calls = []
+
+    def run(self, **kwargs):
+        self.calls.append(kwargs)
+        if kwargs.get("on_output"):
+            kwargs["on_output"]("generated code output")
+        return {"status": self.status, "exit_code": 0 if self.status == "succeeded" else 1}
+
+
+class FakeSandboxRunner:
+    def __init__(self):
+        self.calls = []
+
+    def run(self, **kwargs):
+        self.calls.append(kwargs)
+        if kwargs.get("on_output"):
+            kwargs["on_output"]("test output")
+        return {"status": "passed", "exit_code": 0}
+
+
+class AgentNodeWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.workspace_manager = FakeWorkspaceManager()
+        self.coding_runner = FakeCodingRunner()
+        self.api = FakeApi({
+            "task_id": "task-1", "task_type": "coding", "project_id": "project-a",
+            "fencing_token": 3, "workspace_id": None,
+            "payload": {
+                "repository_id": "repo-a", "target_branch": "main",
+                "work_item": {"title": "Implement endpoint",
+                              "description": "Return JSON", "completion_evidence": ["unit test"]},
+            },
+        })
+        self.worker = AgentNodeWorker(
+            api_client=self.api, node_id="node-a", instance_id="instance-a",
+            tenant_id="tenant-a", runtime_id="codex", runtime_version="1.0",
+            capabilities=["coding", "test"], workspace_manager=self.workspace_manager,
+            coding_runner=self.coding_runner, sandbox_runner=FakeSandboxRunner(),
+            test_profile_id="python-unit", lease_seconds=30, poll_wait_seconds=0)
+
+    def test_coding_task_creates_local_worktree_streams_and_completes(self):
+        result = self.worker.run_once()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(len(self.workspace_manager.created), 1)
+        self.assertEqual(self.api.calls[1][0], "assign_workspace")
+        self.assertEqual(self.api.calls[2][0], "start")
+        self.assertEqual(self.api.calls[-1][0], "complete")
+        self.assertTrue(self.api.events)
+        call = self.coding_runner.calls[0]
+        self.assertEqual(call["workspace_id"], "local-task-1")
+        self.assertIn("Implement endpoint", call["prompt"])
+        self.assertIsNotNone(call["cancel_event"])
+
+    def test_dependent_test_task_reuses_existing_local_workspace(self):
+        self.workspace_manager.known.add("local-parent-workspace")
+        self.api.task = {
+            "task_id": "test-1", "task_type": "test", "project_id": "project-a",
+            "fencing_token": 8, "workspace_id": "local-parent-workspace",
+            "payload": {"repository_id": "repo-a"},
+        }
+        result = self.worker.run_once()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.workspace_manager.created, [])
+        self.assertEqual(len(self.worker.sandbox_runner.calls), 1)
+        self.assertEqual(self.worker.sandbox_runner.calls[0]["workspace_id"],
+                         "local-parent-workspace")
+        self.assertEqual(self.api.calls[-1][0], "complete")
+
+    def test_failed_coding_agent_reports_failure(self):
+        self.worker.coding_runner = FakeCodingRunner(status="failed")
+        result = self.worker.run_once()
+        self.assertEqual(result["status"], "retry_wait")
+        self.assertEqual(self.api.calls[-1][0], "fail")
+
+    def test_review_task_uses_injected_review_handler(self):
+        self.api.task = {
+            "task_id": "review-1", "task_type": "review", "project_id": "project-a",
+            "fencing_token": 2, "workspace_id": None, "payload": {"artifact_refs": ["a1"]},
+        }
+        self.worker.review_handler = lambda task: {"status": "approved", "checked": 1}
+        result = self.worker.run_once()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.api.calls[-1][0], "complete")
+
+    def test_api_client_rejects_non_tls_remote_endpoint(self):
+        with self.assertRaises(ValueError):
+            AgentNodeApiClient(
+                base_url="http://example.com", node_id="node-a", node_secret="secret")
+
+
+if __name__ == "__main__":
+    unittest.main()
