@@ -141,3 +141,29 @@
 - 多实例隔离、升级回滚、凭据访问测试。
 - Windows / macOS CI workflow。
 - 真实设备验收记录与故障诊断说明。
+
+
+## 11. 当前代码实施记录（2026-12-30）
+
+已提交到 main 的代码整改：
+
+- 修复 macOS 卸载脚本：按实例构造 LaunchDaemon plist 路径，按 plist 路径 bootout 并删除指定 plist。
+- macOS 卸载时检查磁盘上仍存在的其他实例 plist，避免仅因其他实例未加载就误删共享 release。
+- Windows/macOS 改为实例级 current 绑定路径，避免单实例升级直接改写另一实例的 current 指针。
+- Windows 服务默认 Manual，完成 Enrollment 和服务账户核验后再由管理员启动。
+- Windows 配置 ACL 缩小到当前 Node 配置文件与当前实例数据目录；实例日志目录独立。
+- Windows 卸载按剩余实例目录判断共享 release 是否可清理。
+- macOS 配置支持目录恢复为 root:wheel 管理，实例日志目录单独授权给对应服务用户。
+- 增加 Windows/macOS GitHub Actions runner 的静态安全测试与脚本语法检查。
+- 扩充跨平台静态回归测试，覆盖实例级路径、ACL、日志隔离和 macOS plist 删除。
+
+当前最新代码提交：`06c59bece4794b8a1857927eb21a1a48481938fc`。
+
+### 尚未完成 / 不得提前宣称通过
+
+- GitHub Actions 最新提交的完整运行结果仍待回收；最近运行中有 queued / in_progress 状态。
+- 真实 Windows 服务账户 Log On 身份与 Credential Manager 非交互读取尚未验收。
+- macOS LaunchDaemon 服务用户 Keychain 非交互读取尚未验收。
+- Windows/macOS 升级事务化、健康检查失败自动回滚尚未实现。
+- 双实例真实安装、升级、卸载隔离尚未在目标系统执行。
+- 尚未达到生产可用验收标准。
