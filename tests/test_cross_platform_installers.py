@@ -21,7 +21,7 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         script = self.read("deploy/agent-node/windows/uninstall.ps1")
         self.assertNotIn("Remove-Item $env:ProgramData", script)
         self.assertIn("Credential Manager entries", script)
-        self.assertIn("other Agent Node services remain", script)
+        self.assertIn("Other Agent Node services remain", script)
 
     def test_macos_installer_uses_per_instance_launchd_and_keychain_warning(self):
         script = self.read("deploy/agent-node/macos/install.sh")
