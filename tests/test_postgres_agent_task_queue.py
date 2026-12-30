@@ -147,7 +147,7 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
                 fencing_token=first["fencing_token"], lease_seconds=30)
 
     def test_start_complete_and_result_persistence(self):
-        task = self.enqueue()
+        task = self.enqueue(workspace_id="node-local-workspace-1")
         claimed = self.claim()
         running = self.queue.start(
             tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
