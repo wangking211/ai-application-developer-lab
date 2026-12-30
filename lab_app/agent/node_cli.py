@@ -144,13 +144,21 @@ def build_worker(config_path: str):
             default_branch=item.get("default_branch", "main"))
 
     coding = config["coding_agent"]
+    runtime_env = dict(coding.get("extra_env", {}))
+    secret_env = coding.get("secret_env", {})
+    if not isinstance(secret_env, dict):
+        raise ValueError("coding_agent.secret_env must map environment names to keyring accounts")
+    for env_name, account_name in secret_env.items():
+        if not isinstance(env_name, str) or not isinstance(account_name, str):
+            raise ValueError("secret_env entries must be string mappings")
+        runtime_env[env_name] = OSSecretStore().get(account_name)
     command = AgentCommandConfig(
         agent_id=config["runtime_id"],
         executable=coding["executable"],
         argv_template=tuple(coding["argv_template"]),
         timeout_seconds=int(coding.get("timeout_seconds", 1800)),
         max_output_bytes=int(coding.get("max_output_bytes", 512 * 1024)),
-        extra_env=coding.get("extra_env", {}),
+        extra_env=runtime_env,
     )
     coding_runner = CodingAgentRunner(manager, [command])
 
@@ -205,6 +213,10 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     enroll_parser = sub.add_parser("enroll", help="enroll this machine using a one-time code")
     enroll_parser.add_argument("--config", required=True)
+    secret_set_parser = sub.add_parser("secret-set", help="store a Runtime secret in the OS credential store")
+    secret_set_parser.add_argument("--account", required=True)
+    secret_delete_parser = sub.add_parser("secret-delete", help="delete a Runtime secret from the OS credential store")
+    secret_delete_parser.add_argument("--account", required=True)
     run_parser = sub.add_parser("run", help="run the Node worker in the foreground")
     run_parser.add_argument("--config", required=True)
     check_parser = sub.add_parser("check", help="validate local configuration and credentials")
@@ -213,6 +225,17 @@ def main(argv=None) -> int:
     try:
         if args.command == "enroll":
             print(json.dumps(enroll(args.config), ensure_ascii=False, indent=2))
+        elif args.command == "secret-set":
+            secret = getpass.getpass("Runtime secret (input hidden): ")
+            if not secret:
+                raise ValueError("secret cannot be empty")
+            OSSecretStore().set(args.account, secret)
+            print(json.dumps({"account": args.account, "stored": True,
+                              "store": "OS keyring", "secret_echoed": False}))
+        elif args.command == "secret-delete":
+            OSSecretStore().delete(args.account)
+            print(json.dumps({"account": args.account, "deleted": True,
+                              "store": "OS keyring"}))
         elif args.command == "run":
             run(args.config)
         elif args.command == "check":
