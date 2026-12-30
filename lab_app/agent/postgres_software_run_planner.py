@@ -345,20 +345,23 @@ class PostgresSoftwareRunPlanner:
                 if run is None:
                     raise KeyError("SoftwareRun not found")
                 # Fail downstream tasks whose prerequisites can never succeed.
-                conn.execute("""
-                    UPDATE agent_tasks t SET status='failed',
-                      last_error_code='DEPENDENCY_FAILED',
-                      last_error='A prerequisite task did not succeed',
-                      finished_at=now(),updated_at=now()
-                    WHERE t.tenant_id=%s AND t.run_id=%s
-                      AND t.status IN ('queued','retry_wait')
-                      AND EXISTS (
-                        SELECT 1 FROM agent_task_dependencies d
-                        JOIN agent_tasks p ON p.task_id=d.depends_on_task_id
-                        WHERE d.tenant_id=t.tenant_id AND d.task_id=t.task_id
-                          AND p.status IN ('failed','dead_letter','cancelled')
-                      )
-                """, (tenant_id, run_id))
+                while True:
+                    blocked = conn.execute("""
+                        UPDATE agent_tasks t SET status='failed',
+                          last_error_code='DEPENDENCY_FAILED',
+                          last_error='A prerequisite task did not succeed',
+                          finished_at=now(),updated_at=now()
+                        WHERE t.tenant_id=%s AND t.run_id=%s
+                          AND t.status IN ('queued','retry_wait')
+                          AND EXISTS (
+                            SELECT 1 FROM agent_task_dependencies d
+                            JOIN agent_tasks p ON p.task_id=d.depends_on_task_id
+                            WHERE d.tenant_id=t.tenant_id AND d.task_id=t.task_id
+                              AND p.status IN ('failed','dead_letter','cancelled')
+                          )
+                    """, (tenant_id, run_id))
+                    if blocked.rowcount == 0:
+                        break
                 rows = conn.execute("""
                     SELECT status,count(*) AS n FROM agent_tasks
                     WHERE tenant_id=%s AND run_id=%s GROUP BY status
