@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lab_app.agent.agent_node_api import install_agent_node_api
+from lab_app.agent.postgres_agent_task_queue import NodeCapacityError, ReservationConflictError
 
 
 class FakeRegistry:
@@ -83,7 +84,9 @@ class FakeRegistry:
 
 
 class FakeQueue:
-    def __init__(self):
+    def __init__(self, registry):
+        self.registry = registry
+        self.terminal_calls = 0
         self.claim_args = None
         self.active_count = 0
         self.task = {
@@ -97,12 +100,21 @@ class FakeQueue:
 
     def inspect_node_reconciliation(self, **kwargs):
         self.inspect_args = kwargs
-        return {"maintenance_id": "a" * 32, "read_only": True,
-                "release_authorized": False, "active_tasks": self.active_count}
+        raw = self.registry.maintenance_status(tenant_id=kwargs["tenant_id"],
+            node_id=kwargs["node_id"], instance_id=kwargs["instance_id"])
+        return {**raw, "read_only": True, "release_authorized": False,
+                "active_tasks": self.active_count, "held_reservations": self.active_count,
+                "drained": raw["maintenance_active"] and raw["reserved_slots"] == 0 and self.active_count == 0}
 
     def claim_next(self, **kwargs):
         self.claim_args = kwargs
-        return dict(self.task)
+        if self.registry.node["maintenance_id"]:
+            return None
+        if self.registry.reserved >= 2:
+            raise NodeCapacityError("Agent Node concurrency limit reached")
+        self.registry.reserved += 1
+        self.active_count += 1
+        return {**self.task, "reservation_id": "reservation-1"}
 
     def assign_claimed_workspace(self, **kwargs):
         return {"workspace_id": kwargs["workspace_id"], "status": "claimed"}
@@ -119,21 +131,27 @@ class FakeQueue:
     def append_event(self, **kwargs):
         return {"event_id": "event-1", **kwargs}
 
+    def _terminal(self, status):
+        self.terminal_calls += 1
+        self.active_count = max(0, self.active_count - 1)
+        self.registry.reserved = max(0, self.registry.reserved - 1)
+        return {"status": status}
+
     def complete(self, **kwargs):
-        return {"status": "succeeded"}
+        return self._terminal("succeeded")
 
     def fail(self, **kwargs):
-        return {"status": "retry_wait"}
+        return self._terminal("retry_wait")
 
     def acknowledge_cancel(self, **kwargs):
-        return {"status": "cancelled"}
+        return self._terminal("cancelled")
 
 
 class AgentNodeApiTests(unittest.TestCase):
     def setUp(self):
         self.app = FastAPI()
         self.registry = FakeRegistry()
-        self.queue = FakeQueue()
+        self.queue = FakeQueue(self.registry)
         install_agent_node_api(self.app, registry=self.registry, task_queue=self.queue)
         self.client = TestClient(self.app)
         self.headers = {
@@ -176,14 +194,14 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertIsNone(self.queue.claim_args)
 
-    def test_empty_poll_releases_reserved_slot(self):
+    def test_empty_poll_never_reserves_slot(self):
         self.queue.claim_next = lambda **kwargs: None
         response = self.client.post("/api/agent-nodes/tasks/claim",
             headers=self.headers, json={
                 "instance_id": "instance-1", "runtime_id": "codex"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.registry.reserved, 0)
-        self.assertEqual(self.registry.released, 1)
+        self.assertEqual(self.registry.released, 0)
 
     def test_node_assigns_local_workspace_before_start(self):
         response = self.client.post("/api/agent-nodes/tasks/task-1/workspace",
@@ -193,12 +211,16 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["workspace_id"], "node-local-ws-1")
 
-    def test_complete_releases_concurrency_slot(self):
+    def test_complete_delegates_atomic_slot_release_to_queue(self):
+        self.registry.reserved = 1
+        self.queue.active_count = 1
         response = self.client.post("/api/agent-nodes/tasks/task-1/complete",
             headers=self.headers, json={
                 "instance_id": "instance-1", "fencing_token": 4, "result": {"ok": True}})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.registry.released, 1)
+        self.assertEqual(self.registry.released, 0)
+        self.assertEqual(self.queue.terminal_calls, 1)
+        self.assertEqual(self.registry.reserved, 0)
 
     def test_admin_enrollment_requires_tenant_scope(self):
         app = FastAPI()
@@ -240,20 +262,32 @@ class AgentNodeApiTests(unittest.TestCase):
             params={"instance_id": "previous"})
         self.assertEqual(r.status_code, 403)
 
-    def test_existing_poll_relinquishes_slot_when_gate_closes(self):
-        def reserve_then_gate(**kwargs):
-            self.registry.reserved += 1
+    def test_existing_poll_does_not_reserve_when_gate_closes(self):
+        def gate_during_claim(**kwargs):
             self.registry.node["maintenance_id"] = "a" * 32
-            return True
-        self.registry.reserve_slot = reserve_then_gate
+            return None
+        self.queue.claim_next = gate_during_claim
         r = self.client.post("/api/agent-nodes/tasks/claim", headers=self.headers,
             json={"instance_id": "instance-1", "runtime_id": "codex", "wait_seconds": 10})
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json()["maintenance"])
         self.assertEqual(self.registry.reserved, 0)
-        self.assertIsNone(self.queue.claim_args)
+        self.assertEqual(self.registry.released, 0)
+
+    def test_capacity_and_reservation_conflict_return_explicit_http_errors(self):
+        self.registry.reserved = 2
+        path = "/api/agent-nodes/tasks/claim"
+        body = {"instance_id": "instance-1", "runtime_id": "codex"}
+        self.assertEqual(self.client.post(path, headers=self.headers, json=body).status_code, 429)
+        def conflict(**kwargs):
+            raise ReservationConflictError("ledger mismatch")
+        self.queue.claim_next = conflict
+        self.assertEqual(self.client.post(path, headers=self.headers, json=body).status_code, 409)
+        self.assertEqual(self.registry.reserved, 2)
+        self.assertEqual(self.registry.released, 0)
 
     def test_reconciliation_admin_scope_and_generation(self):
+        self.registry.node["maintenance_id"] = "a"*32
         app = FastAPI()
         install_agent_node_api(app, registry=self.registry, task_queue=self.queue,
             admin_authorizer=lambda: {"sub": "tenant-admin", "tenant_ids": ["tenant-a"]})

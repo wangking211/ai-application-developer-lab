@@ -147,6 +147,13 @@ class AgentNodeCliConfigTests(unittest.TestCase):
             raw["active_tasks"] = 1
             with self.assertRaisesRegex(ValueError, "inconsistent maintenance status"):
                 maintenance_status("unused.json")
+            raw.update(active_tasks=0, held_reservations=1)
+            with self.assertRaisesRegex(ValueError, "inconsistent maintenance status"):
+                maintenance_status("unused.json")
+            raw["drained"] = False
+            held = maintenance_status("unused.json")
+            self.assertEqual(held["held_reservations"], 1)
+            self.assertFalse(held["drained"])
 
     def test_maintenance_cli_requires_exact_drained_generation(self):
         with patch("lab_app.agent.node_cli.maintenance_status",

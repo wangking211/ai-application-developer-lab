@@ -204,18 +204,21 @@ def maintenance_status(config_path: str) -> dict:
     gate = raw.get("maintenance_active")
     generation = raw.get("maintenance_id")
     slots, tasks = raw.get("reserved_slots"), raw.get("active_tasks")
+    # Older servers omitted this field; modern servers include held ledger rows.
+    held = raw.get("held_reservations", 0)
     if (type(gate) is not bool or
             (gate and (not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{32}", generation))) or
             (not gate and generation is not None) or
-            type(slots) is not int or slots < 0 or type(tasks) is not int or tasks < 0):
+            type(slots) is not int or slots < 0 or type(tasks) is not int or tasks < 0
+            or type(held) is not int or held < 0):
         raise ValueError("invalid maintenance status contract")
-    drained = gate and slots == 0 and tasks == 0
+    drained = gate and slots == 0 and tasks == 0 and held == 0
     if raw.get("drained") is not drained:
         raise ValueError("inconsistent maintenance status")
     # Return a closed schema, never raw server content or credentials.
     return {"schema_version": 1, "kind": "agent_node_maintenance_status",
             "maintenance_active": gate, "maintenance_id": generation,
-            "reserved_slots": slots, "active_tasks": tasks, "drained": drained}
+            "reserved_slots": slots, "active_tasks": tasks, "held_reservations": held, "drained": drained}
 
 
 def preflight_report(worker, manager) -> dict:

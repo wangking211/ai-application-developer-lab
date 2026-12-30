@@ -344,7 +344,9 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             conn.execute("UPDATE agent_tasks SET lease_until=now()-interval '10 seconds' WHERE task_id=%s",
                          (first["task_id"],))
             # Protect old assignments created before the new provenance column.
-            conn.execute("UPDATE agent_tasks SET lease_instance_id=NULL WHERE task_id=%s",
+            conn.execute("DELETE FROM agent_task_reservations WHERE reservation_id=%s",
+                         (first["reservation_id"],))
+            conn.execute("UPDATE agent_tasks SET lease_instance_id=NULL,reservation_id=NULL WHERE task_id=%s",
                          (first["task_id"],))
             conn.execute("UPDATE agent_tasks SET lease_until=now()-interval '1 second' WHERE task_id=%s",
                          (legacy["task_id"],))
@@ -398,6 +400,171 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             self.assertFalse(report["release_authorized"])
         self.assertEqual(self.client.post(path + "/resume",
             json={**scope, "maintenance_id": gen}).status_code, 409)
+
+    def _enqueue_review(self):
+        return self.queue.enqueue(tenant_id=self.tenant, project_id=self.project,
+            run_id="atomic-reservation-" + uuid.uuid4().hex, task_type="review",
+            payload={}, agent_runtime_id="codex", required_capabilities=["review"])
+
+    def _ledger(self, task):
+        with self.store._connect() as conn:
+            return conn.execute("SELECT * FROM agent_task_reservations WHERE reservation_id=%s",
+                                (task["reservation_id"],)).fetchone()
+
+    def _reservation_count(self, key="node-a"):
+        node = self.nodes[key]["node"]
+        return next(x["current_concurrency"] for x in self.registry.list_nodes(tenant_id=self.tenant)
+                    if x["node_id"] == node["node_id"])
+
+    def _direct_claim_a(self):
+        a = self.nodes["node-a"]["node"]
+        return self.queue.claim_next(tenant_id=self.tenant, node_id=a["node_id"],
+            lease_owner_id=f"{a['node_id']}:{a['instance_id']}", admitted_instance_id=a["instance_id"],
+            capabilities=["review"], agent_runtime_ids=["codex"])
+
+    def test_atomic_claim_failure_rolls_back_lease_counter_and_ledger(self):
+        from unittest.mock import patch
+        task = self._enqueue_review()
+        original = self.queue._persist_reservation
+        def injected(conn, claimed, reservation_id):
+            original(conn, claimed, reservation_id)
+            raise RuntimeError("injected after ledger and counter write")
+        with patch.object(self.queue, "_persist_reservation", side_effect=injected):
+            with self.assertRaises(RuntimeError):
+                self._direct_claim_a()
+        row = self.queue.get_task(tenant_id=self.tenant, task_id=task["task_id"])
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(row["attempts"], 0)
+        self.assertIsNone(row["reservation_id"])
+        self.assertEqual(self._reservation_count(), 0)
+        with self.store._connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) AS n FROM agent_task_reservations WHERE task_id=%s",
+                                         (task["task_id"],)).fetchone()["n"], 0)
+        claimed = self.claim("node-a")
+        self.assertIsNotNone(claimed["reservation_id"])
+        self.assertEqual(self._reservation_count(), 1)
+        self.assertIsNone(self._ledger(claimed)["released_at"])
+
+    def test_atomic_completion_failure_retry_and_stale_duplicate(self):
+        from unittest.mock import patch
+        self._enqueue_review()
+        self._enqueue_review()
+        task = self.claim("node-a")
+        a = self.nodes["node-a"]["node"]
+        args = dict(tenant_id=self.tenant, task_id=task["task_id"], node_id=a["node_id"],
+                    lease_owner_id=task["lease_owner_id"], fencing_token=task["fencing_token"], result={})
+        original = self.queue._release_terminal_reservation
+        def injected(conn, current, node, reason):
+            original(conn, current, node, reason)
+            raise RuntimeError("injected after release write")
+        with patch.object(self.queue, "_release_terminal_reservation", side_effect=injected):
+            with self.assertRaises(RuntimeError):
+                self.queue.complete(**args)
+        self.assertEqual(self.queue.get_task(tenant_id=self.tenant, task_id=task["task_id"])["status"], "claimed")
+        self.assertIsNone(self._ledger(task)["released_at"])
+        self.assertEqual(self._reservation_count(), 1)
+        self.assertEqual(self.queue.complete(**args)["status"], "succeeded")
+        self.assertEqual(self._ledger(task)["release_reason"], "succeeded")
+        self.assertEqual(self._reservation_count(), 0)
+        other = self.claim("node-a")
+        self.assertNotEqual(other["reservation_id"], task["reservation_id"])
+        with self.assertRaises(PermissionError):
+            self.queue.complete(**args)
+        self.assertEqual(self._reservation_count(), 1)
+        # Legacy direct release and heartbeat cannot consume the new held slot.
+        self.assertEqual(self.registry.release_slot(node_id=a["node_id"],
+            node_secret=self.nodes["node-a"]["secret"], instance_id=a["instance_id"]), 1)
+        self.registry.heartbeat(node_id=a["node_id"], node_secret=self.nodes["node-a"]["secret"],
+            instance_id=a["instance_id"], current_concurrency=0)
+        self.assertEqual(self._reservation_count(), 1)
+
+    def test_concurrent_atomic_claims_never_overbook_and_empty_poll_is_free(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from lab_app.agent.postgres_agent_task_queue import NodeCapacityError
+        self.assertIsNone(self.claim("node-a"))
+        self.assertEqual(self._reservation_count(), 0)
+        for _ in range(4):
+            self._enqueue_review()
+        def claim(_):
+            try:
+                return self._direct_claim_a()
+            except NodeCapacityError:
+                return None
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            claimed = [t for t in pool.map(claim, range(6)) if t is not None]
+        self.assertEqual(len(claimed), 2)
+        self.assertEqual(len({t["reservation_id"] for t in claimed}), 2)
+        self.assertEqual(len({t["task_id"] for t in claimed}), 2)
+        self.assertEqual(self._reservation_count(), 2)
+        a = self.nodes["node-a"]["node"]
+        path = f"/api/admin/agent-nodes/{a['node_id']}/maintenance"
+        scope = {"tenant_id": self.tenant, "instance_id": a["instance_id"]}
+        gen = self.client.post(path, json=scope).json()["maintenance_id"]
+        report = self.client.get(path+"/reconciliation", params={**scope, "maintenance_id":gen}).json()
+        self.assertEqual(report["held_reservations"], 2)
+        self.assertEqual(report["matched_reservations"], 2)
+        self.assertFalse(report["ledger_mismatch"])
+        for t in claimed:
+            self.run_workspace_task_on_review("node-a", t)
+        self.assertEqual(self._reservation_count(), 0)
+
+    def test_retry_and_cancel_each_release_only_their_own_reservation(self):
+        self._enqueue_review()
+        task = self.claim("node-a")
+        a = self.nodes["node-a"]["node"]
+        body = {"instance_id": a["instance_id"], "fencing_token": task["fencing_token"]}
+        path = f"/agent-nodes/tasks/{task['task_id']}"
+        failed = self.api("node-a", "POST", path+"/fail",
+            {**body, "error_code":"TEST", "error":"fixture", "retry_delay_seconds":0})
+        self.assertEqual(failed.status_code, 200, failed.text)
+        self.assertEqual(self._ledger(task)["release_reason"], "retry_wait")
+        self.assertEqual(self._reservation_count(), 0)
+        retry = self.claim("node-a")
+        self.assertEqual(retry["task_id"], task["task_id"])
+        self.assertNotEqual(retry["reservation_id"], task["reservation_id"])
+        self.assertGreater(retry["fencing_token"], task["fencing_token"])
+        self.assertEqual(self.api("node-a", "POST", path+"/complete", body).status_code, 403)
+        self.assertEqual(self._reservation_count(), 1)
+        self.queue.request_cancel(tenant_id=self.tenant, task_id=retry["task_id"])
+        cancelled = self.api("node-a", "POST", path+"/cancelled",
+            {**body, "fencing_token":retry["fencing_token"]})
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        self.assertEqual(self._ledger(retry)["release_reason"], "cancelled")
+        self.assertEqual(self._reservation_count(), 0)
+
+    def test_legacy_live_assignment_finishes_without_consuming_managed_slot(self):
+        self._enqueue_review()
+        self._enqueue_review()
+        legacy, tracked = self.claim("node-a"), self.claim("node-a")
+        with self.store._connect() as conn:
+            conn.execute("DELETE FROM agent_task_reservations WHERE reservation_id=%s", (legacy["reservation_id"],))
+            conn.execute("UPDATE agent_tasks SET reservation_id=NULL WHERE task_id=%s", (legacy["task_id"],))
+        self.run_workspace_task_on_review("node-a", legacy)
+        self.assertEqual(self._reservation_count(), 1)
+        self.assertIsNone(self._ledger(tracked)["released_at"])
+        self.run_workspace_task_on_review("node-a", tracked)
+        self.assertEqual(self._reservation_count(), 0)
+
+    def test_orphan_held_record_blocks_resume_even_if_counter_and_task_drift(self):
+        self._enqueue_review()
+        task = self.claim("node-a")
+        a = self.nodes["node-a"]["node"]
+        with self.store._connect() as conn:
+            conn.execute("UPDATE agent_tasks SET status='succeeded' WHERE task_id=%s", (task["task_id"],))
+            conn.execute("UPDATE agent_nodes SET current_concurrency=0 WHERE node_id=%s", (a["node_id"],))
+        path = f"/api/admin/agent-nodes/{a['node_id']}/maintenance"
+        scope = {"tenant_id": self.tenant, "instance_id": a["instance_id"]}
+        gate = self.client.post(path, json=scope).json()
+        self.assertFalse(gate["drained"])
+        self.assertEqual(gate["held_reservations"], 1)
+        gen = gate["maintenance_id"]
+        report = self.client.get(path+"/reconciliation", params={**scope, "maintenance_id":gen}).json()
+        self.assertTrue(report["ledger_mismatch"])
+        self.assertEqual(report["decision"], "assignment_inconsistency_manual_review")
+        self.assertEqual(self.client.post(path+"/resume",json={**scope,"maintenance_id":gen}).status_code,409)
+        with self.assertRaises(ValueError):
+            self.registry.end_maintenance(**scope, node_id=a["node_id"], maintenance_id=gen,
+                                          resumed_by="test-admin")
 
     def run_workspace_task_on_review(self, key, task):
         node = self.nodes[key]["node"]

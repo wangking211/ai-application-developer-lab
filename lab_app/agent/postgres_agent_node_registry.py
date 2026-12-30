@@ -255,6 +255,25 @@ class PostgresAgentNodeRegistry:
                   AND status IN ('claimed','running','cancel_requested')) AS active
         """, (tenant_id, node_id)).fetchone()["active"]
 
+    @staticmethod
+    def _held_reservations(conn, *, tenant_id, node_id):
+        if conn.execute("SELECT to_regclass('agent_task_reservations') AS ledger").fetchone()["ledger"] is None:
+            return 0
+        return conn.execute("""
+            SELECT count(*) AS held FROM agent_task_reservations
+            WHERE tenant_id=%s AND node_id=%s AND released_at IS NULL
+        """, (tenant_id, node_id)).fetchone()["held"]
+
+    @staticmethod
+    def _active_task_count(conn, *, tenant_id, node_id):
+        if conn.execute("SELECT to_regclass('agent_tasks') AS tasks").fetchone()["tasks"] is None:
+            return 0
+        return conn.execute("""
+            SELECT count(*) AS active FROM agent_tasks
+            WHERE tenant_id=%s AND assigned_node_id=%s
+              AND status IN ('claimed','running','cancel_requested')
+        """, (tenant_id, node_id)).fetchone()["active"]
+
     def activate_instance(self, *, node_id: str, node_secret: str,
                           instance_id: str) -> dict:
         node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
@@ -273,6 +292,7 @@ class PostgresAgentNodeRegistry:
                 if rotating or current["maintenance_id"] is not None:
                     if (current["current_concurrency"] != 0
                             or self._has_active_tasks(conn, tenant_id=node["tenant_id"], node_id=node_id)
+                            or self._held_reservations(conn, tenant_id=node["tenant_id"], node_id=node_id)
                             or (rotating and current["maintenance_id"] is not None)):
                         raise PermissionError("Node activation refused while assignments, reservations or maintenance remain")
                 row = conn.execute("""
@@ -287,6 +307,7 @@ class PostgresAgentNodeRegistry:
     def heartbeat(self, *, node_id: str, node_secret: str, instance_id: str,
                   current_concurrency: int | None = None, agent_version: str | None = None,
                   metadata: dict | None = None) -> dict:
+        """Heartbeat may report load but cannot overwrite server-owned reservations."""
         node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
         instance_id = self._required(instance_id, "instance_id")
         if node["instance_id"] != instance_id:
@@ -304,13 +325,11 @@ class PostgresAgentNodeRegistry:
         with self.store._connect() as conn:
             row = conn.execute("""
                 UPDATE agent_nodes SET status='online',
-                  current_concurrency=CASE WHEN maintenance_id IS NULL THEN COALESCE(%s,current_concurrency)
-                                           ELSE current_concurrency END,
                   agent_version=COALESCE(%s,agent_version),metadata=%s::jsonb,
                   last_heartbeat_at=now()
                 WHERE node_id=%s AND tenant_id=%s AND instance_id=%s
                   AND revoked_at IS NULL RETURNING *
-            """, (current_concurrency, agent_version, encoded, node_id,
+            """, (agent_version, encoded, node_id,
                   node["tenant_id"], instance_id)).fetchone()
         if row is None:
             raise PermissionError("Node instance changed or node was revoked")
@@ -318,7 +337,7 @@ class PostgresAgentNodeRegistry:
 
     def reserve_slot(self, *, node_id: str, node_secret: str,
                      instance_id: str) -> bool:
-        """Atomically reserve one execution slot for the current Node process."""
+        """Legacy unbound reservation; new Agent Node API must use atomic claim."""
         node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
         if node["instance_id"] != instance_id:
             raise PermissionError("Node instance is stale")
@@ -334,19 +353,35 @@ class PostgresAgentNodeRegistry:
 
     def release_slot(self, *, node_id: str, node_secret: str,
                      instance_id: str) -> int:
-        """Release one slot without allowing the count to become negative."""
+        """Legacy unbound release; cannot consume any active-task/ledger slot.
+
+        New API never calls this counter-only compatibility method. It cannot
+        identify which historic unbound poll created a residual slot.
+        """
         node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
         if node["instance_id"] != instance_id:
             raise PermissionError("Node instance is stale")
         with self.store._connect() as conn:
-            row = conn.execute("""
-                UPDATE agent_nodes SET current_concurrency=GREATEST(current_concurrency-1,0)
-                WHERE node_id=%s AND tenant_id=%s AND instance_id=%s AND revoked_at IS NULL
-                RETURNING current_concurrency
-            """, (node_id, node["tenant_id"], instance_id)).fetchone()
-        if row is None:
-            raise PermissionError("Node instance changed")
-        return row["current_concurrency"]
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT * FROM agent_nodes WHERE node_id=%s AND tenant_id=%s
+                      AND instance_id=%s AND revoked_at IS NULL FOR UPDATE
+                """, (node_id, node["tenant_id"], instance_id)).fetchone()
+                if row is None:
+                    raise PermissionError("Node instance changed")
+                # Counter-only callers do not know which reservation they
+                # release. During managed execution refuse any such decrement,
+                # even if there is a historic surplus.
+                if self._held_reservations(conn, tenant_id=node["tenant_id"], node_id=node_id):
+                    return row["current_concurrency"]
+                floor = self._active_task_count(conn, tenant_id=node["tenant_id"], node_id=node_id)
+                if row["current_concurrency"] <= floor:
+                    return row["current_concurrency"]
+                changed = conn.execute("""
+                    UPDATE agent_nodes SET current_concurrency=current_concurrency-1
+                    WHERE tenant_id=%s AND node_id=%s RETURNING current_concurrency
+                """, (node["tenant_id"], node_id)).fetchone()
+                return changed["current_concurrency"]
 
     @staticmethod
     def _maintenance_view(row) -> dict:
@@ -421,7 +456,8 @@ class PostgresAgentNodeRegistry:
                     FOR UPDATE
                 """, (tenant_id, node_id, instance_id, maintenance_id)).fetchone()
                 if (current is None or current["current_concurrency"] != 0
-                        or self._has_active_tasks(conn, tenant_id=tenant_id, node_id=node_id)):
+                        or self._has_active_tasks(conn, tenant_id=tenant_id, node_id=node_id)
+                        or self._held_reservations(conn, tenant_id=tenant_id, node_id=node_id)):
                     raise ValueError("maintenance generation changed or unresolved assignments/reservations remain")
                 row = conn.execute("""
                     UPDATE agent_nodes SET maintenance_id=NULL,
@@ -551,8 +587,7 @@ class PostgresAgentNodeRegistry:
         with self.store._connect() as conn:
             with conn.transaction():
                 row = conn.execute("""
-                    UPDATE agent_nodes SET status='disabled',revoked_at=now(),
-                      current_concurrency=0
+                    UPDATE agent_nodes SET status='disabled',revoked_at=now()
                     WHERE tenant_id=%s AND node_id=%s AND revoked_at IS NULL
                     RETURNING *
                 """, (tenant_id, node_id)).fetchone()

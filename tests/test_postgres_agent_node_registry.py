@@ -64,9 +64,12 @@ class PostgresAgentNodeRegistryTests(unittest.TestCase):
             self.registry.authenticate_node(node_id=node["node_id"], node_secret="wrong")
         active = self.registry.authenticate_node(node_id=node["node_id"], node_secret=secret)
         self.assertEqual(active["tenant_id"], node["tenant_id"])
+        for _ in range(2):
+            self.assertTrue(self.registry.reserve_slot(node_id=node["node_id"],
+                node_secret=secret, instance_id=node["instance_id"]))
         beat = self.registry.heartbeat(
             node_id=node["node_id"], node_secret=secret,
-            instance_id=node["instance_id"], current_concurrency=2,
+            instance_id=node["instance_id"], current_concurrency=0,
             agent_version="node-agent/1.0", metadata={"load": "normal"})
         self.assertEqual(beat["current_concurrency"], 2)
         rotated = "instance-restart-" + uuid.uuid4().hex

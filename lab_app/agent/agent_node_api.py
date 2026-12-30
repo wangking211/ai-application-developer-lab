@@ -13,6 +13,8 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from .postgres_agent_task_queue import NodeCapacityError, ReservationConflictError
+
 
 class EnrollmentRequest(BaseModel):
     enrollment_code: str = Field(min_length=20, max_length=256)
@@ -96,6 +98,10 @@ class TaskFailRequest(BaseModel):
 
 
 def _http_error(exc: Exception):
+    if isinstance(exc, NodeCapacityError):
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    if isinstance(exc, ReservationConflictError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if isinstance(exc, PermissionError):
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if isinstance(exc, KeyError):
@@ -152,9 +158,13 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         return actor
 
     def drain_status(raw: dict, tenant_id: str) -> dict:
-        active = task_queue.count_active_node_tasks(tenant_id=tenant_id, node_id=raw["node_id"])
-        return {**raw, "active_tasks": active,
-                "drained": raw["maintenance_active"] and raw["reserved_slots"] == 0 and active == 0}
+        # Use a single MVCC snapshot, including ledger state, rather than
+        # combining a potentially stale registry read with a later task count.
+        snapshot = task_queue.inspect_node_reconciliation(
+            tenant_id=tenant_id, node_id=raw["node_id"], instance_id=raw["instance_id"], limit=1)
+        return {key: snapshot[key] for key in (
+            "node_id", "instance_id", "maintenance_id", "maintenance_active",
+            "reserved_slots", "active_tasks", "held_reservations", "drained")}
 
     @router.post("/agent-nodes/enroll")
     def enroll(request: EnrollmentRequest):
@@ -314,49 +324,32 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
             if item["approved_version"] != item["version"]:
                 raise HTTPException(status_code=403, detail="Runtime approval is stale")
             approved_caps.update(item["approved_capabilities"])
-        try:
-            reserved = registry.reserve_slot(
-                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
-                instance_id=request.instance_id)
-        except Exception as exc:
-            _http_error(exc)
         def gate_active():
             return registry.maintenance_status(
                 tenant_id=node["tenant_id"], node_id=node["node_id"],
                 instance_id=request.instance_id)["maintenance_active"]
 
-        if not reserved:
-            try:
-                if gate_active():
-                    return {"task": None, "maintenance": True}
-            except Exception as exc:
-                _http_error(exc)
-            raise HTTPException(status_code=429, detail="Agent Node concurrency limit reached")
-        task = None
         try:
             deadline = time.monotonic() + request.wait_seconds
-            maintenance = False
             while True:
-                # A poll reserved just before maintenance relinquishes its slot
-                # promptly. The PostgreSQL queue rechecks admission under a registry row
-                # lock in the claim transaction; existing work remains counted.
                 if gate_active():
-                    maintenance = True
-                    break
+                    return {"task": None, "maintenance": True}
+                # No reservation exists for empty/in-flight polls. The queue
+                # obtains capacity, lease and ledger row in one transaction.
                 task = task_queue.claim_next(
                     tenant_id=node["tenant_id"], node_id=node["node_id"],
                     lease_owner_id=owner, capabilities=sorted(approved_caps),
                     agent_runtime_ids=[request.runtime_id], lease_seconds=60,
                     admitted_instance_id=request.instance_id)
-                if task is not None or time.monotonic() >= deadline:
-                    break
+                if task is not None:
+                    return {"task": task, "maintenance": False}
+                if gate_active():
+                    return {"task": None, "maintenance": True}
+                if time.monotonic() >= deadline:
+                    return {"task": None, "maintenance": False}
                 time.sleep(0.5)
-            return {"task": task, "maintenance": maintenance}
-        finally:
-            if task is None:
-                registry.release_slot(
-                    node_id=node["node_id"], node_secret=node["_authenticated_secret"],
-                    instance_id=request.instance_id)
+        except Exception as exc:
+            _http_error(exc)
 
     @router.post("/agent-nodes/tasks/{task_id}/workspace")
     def assign_task_workspace(task_id: str, request: WorkspaceAssignRequest,
@@ -431,9 +424,6 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
                 lease_owner_id=owner, fencing_token=request.fencing_token,
                 result=request.result)
-            registry.release_slot(
-                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
-                instance_id=request.instance_id)
             return result
         except Exception as exc:
             _http_error(exc)
@@ -448,9 +438,6 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 lease_owner_id=owner, fencing_token=request.fencing_token,
                 error_code=request.error_code, error=request.error,
                 retry_delay_seconds=request.retry_delay_seconds)
-            registry.release_slot(
-                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
-                instance_id=request.instance_id)
             return result
         except Exception as exc:
             _http_error(exc)
@@ -463,9 +450,6 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
             result = task_queue.acknowledge_cancel(
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
                 lease_owner_id=owner, fencing_token=request.fencing_token)
-            registry.release_slot(
-                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
-                instance_id=request.instance_id)
             return result
         except Exception as exc:
             _http_error(exc)

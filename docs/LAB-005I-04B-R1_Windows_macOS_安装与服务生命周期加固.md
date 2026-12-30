@@ -534,3 +534,25 @@ unaccounted_reservations 是数量差值（可能包含在途 poll 或残余预�
 ### 18.3 验收与下一增量
 
 真实 PostgreSQL 两节点 E2E 检查过期远程任务隔离（含旧记录）、其他 legacy 任务仍可恢复、limit 截断不影响统计、错误代次/实例拒绝、跨 Node 独立运行、剩余预约只读识别、历史计数漂移下不可 resume/activate；HTTP 合约测试验证管理员授权及界限。当前未实现异常任务安全释放或新的预约唯一 token。下一阶段需改造预约为可追踪的持久事务（claim 与 slot 同事务，任务终态与 slot release 同事务），并为隔离任务设计管理员授权、实际执行进程终止证据、精确 task/fencing token 及代次核对的处置协议。禁止仅根据 lease timeout、报告差值或人工清零重派。
+
+## 19. R1-04B-02B-02B-02：持久化预约与原子领取/终态释放
+
+### 19.1 数据与事务
+
+新增 agent_task_reservations 表：reservation_id、tenant_id、node_id、instance_id、task_id、fencing_token、created_at、released_at、release_reason；task_id + fencing_token 唯一，同一 task 仅允许一条 held 记录。agent_tasks 新增可空 reservation_id，关联本次 attempt；retry 时使用新 ID、新 fencing token，历史账本保留。数据库通过 IF NOT EXISTS 增量初始化，不凭空填充历史预约记录。
+
+- 新 Agent Node HTTP claim 不再在查询前调用 registry.reserve_slot，不再在空轮询 finally 释放计数。队列事务以 registry 行 FOR UPDATE -> task 行 FOR UPDATE SKIP LOCKED 的顺序，核验当前 instance、gate、容量及持久预约一致性；有任务时同事务写 task lease / reservation / counter +1。空轮询不创建槽位；满载 429，账本不一致 409。
+- complete/fail/cancelled 三种任务终态（包括 retry_wait/dead_letter）在同一个 node -> task 锁序内核对登记 identity、任务 owner、fencing token、租约期限与预约记录，更新任务、精确释放本次预约、counter -1；任意步骤失败完整回滚。API 不再额外调用 registry.release_slot。相同或旧 token 的终态重试不会多释放，也不消耗其他新任务的预约；仍以既有 lease 所有权拒绝重复终态请求，而不是伪造成功回执。
+- 当前 legacy 活跃任务无 reservation_id 时，只有其有效 lease owner 精确匹配登记当前 instance、计数覆盖所有活跃任务且存在未跟踪预约时，允许在正常终态事务消耗一个 legacy 计数，不构造虚假历史 reservation。已过期、缺少匹配或计数漂移的 legacy 任务仍隔离。
+- 纯 queue-only worker 保留原队列语义。远程过期任务、已登记 Node 以及持有未释放 ledger 的任务不会被背景自动重排队；即使异常将 task 标为 queued，也不会再次领取有 held ledger 的同一 task。
+- heartbeat 不再覆盖服务器管理计数（兼容接收并验证旧 current_concurrency 参数，但只更新 heartbeat/metadata/version）；撤销节点禁止凭证却保留计数与任务/账本证据。registry.reserve_slot/release_slot 仅保留内部旧兼容方法，不用于新 HTTP；有 managed held ledger 时拒绝任何无标识计数递减，没有 held 时也不能低于活跃任务数。
+
+### 19.2 对账与部署约束
+
+对账报告在同一 MVCC 快照中新增 held_reservations、matched_reservations、ledger_mismatch、untracked_assignments、untracked_reserved_slots；每条 sample 可查看 reservation_id 及 reservation_matches，不泄露任务 payload/凭据/原 owner。未匹配/孤立的 held ledger 或计数不足时拒绝新领取并保持人工核查；maintenance status 同一快照返回 held_reservations，drained 必须同时满足 active_tasks=reserved_slots=held_reservations=0。resume 与 activate 在 registry 锁内再次检查，不因计数被错误清零而绕过 held ledger。CLI 验证新增字段；兼容旧服务缺省字段为 0，但旧服务不能代表本阶段验收。
+
+迁移前必须协调暂停节点 admission、停旧版 API/后台 lease recovery 实例，再启动统一版本及 schema；禁止新旧 API 混合运行（旧版二段式 release 无 ledger 防护，不能让其连接新版生产库）。本次没有自动释放历史残余或过期远程预约、没有实际进程退出证明；若存在隔离任务，继续保持维护 gate。不要手工清零或删除 ledger。
+
+### 19.3 测试
+
+新增真实 PostgreSQL 两节点 E2E：注入 claim 与 ledger/counter 写入后的异常、终态/ledger/counter 写入后的异常，验证各自整体回滚；六并发竞争两个槽位、空 poll 不占用槽位；retry 与 cancel 分别释放精确 ID、旧 token 不能释放新 ID；legacy 正常终态不影响 tracked slot；孤立 held 即使 task 状态和计数漂移也不能 resume。API 合约验收取消分段式 reserve/release、429/409、维护竞争；CLI 校验 held 非零阻止 drained。实际远程执行进程树证据及隔离任务的授权处置仍为下一阶段。
