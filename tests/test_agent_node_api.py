@@ -21,6 +21,10 @@ class FakeRegistry:
             "approved_capabilities": ["coding", "python"],
         }]
 
+    def create_enrollment(self, **kwargs):
+        return {"enrollment_id": "enroll-1", "enrollment_code": "one-time-code",
+                "tenant_id": kwargs["tenant_id"]}
+
     def consume_enrollment(self, **kwargs):
         return {"node": dict(self.node), "node_secret": "new-secret"}
 
