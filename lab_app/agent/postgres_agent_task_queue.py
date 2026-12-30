@@ -80,6 +80,11 @@ class PostgresAgentTaskQueue:
                 WHERE status IN ('claimed','running','cancel_requested')
             """)
             conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_tasks_active_node
+                ON agent_tasks(tenant_id,assigned_node_id)
+                WHERE status IN ('claimed','running','cancel_requested')
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_task_dependencies (
                     tenant_id TEXT NOT NULL,
                     task_id TEXT NOT NULL REFERENCES agent_tasks(task_id) ON DELETE CASCADE,
@@ -370,7 +375,7 @@ class PostgresAgentTaskQueue:
 
     def claim_next(self, *, tenant_id: str, node_id: str, lease_owner_id: str,
                    capabilities: list[str], agent_runtime_ids: list[str],
-                   lease_seconds: int = 60) -> dict | None:
+                   lease_seconds: int = 60, admitted_instance_id: str | None = None) -> dict | None:
         tenant_id = self._required(tenant_id, "tenant_id")
         node_id = self._required(node_id, "node_id")
         lease_owner_id = self._required(lease_owner_id, "lease_owner_id")
@@ -383,6 +388,19 @@ class PostgresAgentTaskQueue:
         now = _now()
         with self.store._connect() as conn:
             with conn.transaction():
+                if admitted_instance_id is not None:
+                    # Agent Node API admission path: hold the registry row lock
+                    # until task claim commits. This serializes claim vs the
+                    # admin's maintenance UPDATE, not just a stale polling read.
+                    admitted = conn.execute("""
+                        SELECT node_id FROM agent_nodes
+                        WHERE tenant_id=%s AND node_id=%s AND instance_id=%s
+                          AND status='online' AND revoked_at IS NULL
+                          AND maintenance_id IS NULL AND current_concurrency>0
+                        FOR SHARE
+                    """, (tenant_id, node_id, admitted_instance_id)).fetchone()
+                    if admitted is None:
+                        return None
                 row = conn.execute("""
                     SELECT t.* FROM agent_tasks t
                     WHERE t.tenant_id=%s
@@ -647,6 +665,20 @@ class PostgresAgentTaskQueue:
                         raise ValueError("event sequence is already bound to different content")
         return self._row(row)
 
+    def count_active_node_tasks(self, *, tenant_id: str, node_id: str) -> int:
+        """Conservative drain check, including expired but unreconciled leases.
+
+        Count all active assignments to this enrolled Node, including a stale
+        instance. Never treat lease expiry as proof a local process stopped.
+        """
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                SELECT count(*) AS active_count FROM agent_tasks
+                WHERE tenant_id=%s AND assigned_node_id=%s
+                  AND status IN ('claimed','running','cancel_requested')
+            """, (tenant_id, node_id)).fetchone()
+        return row["active_count"]
+
     def get_task(self, *, tenant_id: str, task_id: str) -> dict:
         """Read a task by tenant; Node APIs must authorize the caller before use."""
         with self.store._connect() as conn:
@@ -690,3 +722,4 @@ class PostgresAgentTaskQueue:
                     ORDER BY created_at DESC LIMIT %s
                 """, (tenant_id, limit)).fetchall()
         return [self._row(row) for row in rows]
+

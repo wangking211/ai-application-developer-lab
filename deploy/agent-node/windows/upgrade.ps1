@@ -3,7 +3,9 @@ param(
   [Parameter(Mandatory=$true)][string]$Source,
   [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')][string]$Instance,
   [string]$Root='C:\MindOSAgent',
-  [ValidateRange(5,300)][int]$HealthTimeoutSeconds=30
+  [ValidateRange(5,300)][int]$HealthTimeoutSeconds=30,
+  [ValidatePattern('^[a-f0-9]{32}$')][string]$MaintenanceId,
+  [switch]$DrainConfirmedByOperator
 )
 $ErrorActionPreference='Stop'
 if($PSVersionTable.PSVersion.Major -lt 7){throw 'PowerShell 7 or later is required for reliable Junction target inspection.'}
@@ -58,6 +60,12 @@ try {
   $oldService=Get-Service $serviceName
   if($oldService.Status -notin @('Running','Stopped')){throw 'Service must be Running or Stopped before upgrade.'}
   $wasRunning=$oldService.Status -eq 'Running'
+  # Elevated Windows installer cannot read another user's Credential Manager.
+  # Require an explicit operator attestation of a matching drained API result.
+  # This is not an automated verification; never pass secrets to the installer.
+  if($wasRunning -and (!$MaintenanceId -or !$DrainConfirmedByOperator)){
+    throw 'Running service requires MaintenanceId and DrainConfirmedByOperator after verifying the matching server drain status. No service was stopped.'
+  }
   $stopSelected={
     if((Get-Service $serviceName).Status -ne 'Stopped'){Stop-Service $serviceName}
     $deadline=(Get-Date).AddSeconds(30)
@@ -85,4 +93,5 @@ try {
 } finally {
   if($lock){$lock.Dispose()}
 }
+
 

@@ -95,6 +95,17 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertNotIn('rm -rf "/opt/mindos-agent/releases"',
                          self.read("deploy/agent-node/macos/uninstall.sh"))
 
+    def test_running_upgrade_requires_maintenance_gate_before_service_switch(self):
+        windows = self.read("deploy/agent-node/windows/upgrade.ps1")
+        macos = self.read("deploy/agent-node/macos/upgrade.sh")
+        self.assertIn("$MaintenanceId", windows)
+        self.assertIn("$DrainConfirmedByOperator", windows)
+        self.assertLess(windows.index("Running service requires MaintenanceId"),
+                        windows.index("Invoke-NodeUpgradeSwitch -Current"))
+        self.assertIn("maintenance-status --config", macos)
+        self.assertIn("Server maintenance check failed; service was not stopped", macos)
+        self.assertLess(macos.index("maintenance-status --config"), macos.index('switch_release "$CURRENT"'))
+
     def test_macos_uninstaller_preserves_support_directory(self):
         script = self.read("deploy/agent-node/macos/uninstall.sh")
         self.assertNotIn('rm -rf "/Library/Application Support/MindOSAgent"', script)
@@ -109,4 +120,5 @@ class CrossPlatformInstallerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 

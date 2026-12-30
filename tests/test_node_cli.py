@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from lab_app.agent.node_cli import _load_config, _save_config, _resolve_runtime_env, preflight_report, run
+from lab_app.agent.node_cli import _load_config, _save_config, _resolve_runtime_env, preflight_report, run, maintenance_status, main
 
 
 class AgentNodeCliConfigTests(unittest.TestCase):
@@ -124,6 +124,38 @@ class AgentNodeCliConfigTests(unittest.TestCase):
         self.assertEqual(event["server_readiness"], "not_checked")
         self.assertNotIn("node-a", output.getvalue())
         worker.run_forever.assert_called_once()
+
+    def test_maintenance_query_uses_enrolled_identity_and_does_not_build_worker(self):
+        config = {"node_id": "node-a", "instance_id": "instance-a",
+                  "server_url": "https://example.invalid"}
+        raw = {"node_id": "node-a", "instance_id": "instance-a",
+               "maintenance_active": True, "maintenance_id": "a" * 32,
+               "reserved_slots": 0, "active_tasks": 0, "drained": True,
+               "unexpected": "do-not-print"}
+        with patch("lab_app.agent.node_cli._load_config", return_value=(None, config)), \
+             patch("lab_app.agent.node_cli.OSSecretStore") as store, \
+             patch("lab_app.agent.node_cli.AgentNodeApiClient") as client, \
+             patch("lab_app.agent.node_cli.build_worker") as build:
+            store.return_value.get.return_value = "secret-not-for-report"
+            client.return_value.maintenance_status.return_value = raw
+            report = maintenance_status("unused.json")
+            self.assertTrue(report["drained"])
+            self.assertNotIn("do-not-print", json.dumps(report))
+            self.assertNotIn("secret-not-for-report", json.dumps(report))
+            client.return_value.maintenance_status.assert_called_once_with(instance_id="instance-a")
+            build.assert_not_called()
+            raw["active_tasks"] = 1
+            with self.assertRaisesRegex(ValueError, "inconsistent maintenance status"):
+                maintenance_status("unused.json")
+
+    def test_maintenance_cli_requires_exact_drained_generation(self):
+        with patch("lab_app.agent.node_cli.maintenance_status",
+                   return_value={"maintenance_id": "a" * 32, "drained": True}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["maintenance-status", "--config", "unused",
+                                   "--maintenance-id", "a" * 32]), 0)
+            self.assertEqual(main(["maintenance-status", "--config", "unused",
+                                   "--maintenance-id", "b" * 32]), 2)
 
     def test_save_config_does_not_add_credentials_and_restricts_posix_mode(self):
         with tempfile.TemporaryDirectory() as temp:

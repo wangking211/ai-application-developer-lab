@@ -67,6 +67,14 @@ class PostgresAgentNodeRegistry:
                     revoked_at TIMESTAMPTZ
                 )
             """)
+            # Maintenance is independent of online/heartbeat status and survives
+            # process restarts. A generation ID fences stale resume requests.
+            conn.execute("""
+                ALTER TABLE agent_nodes
+                  ADD COLUMN IF NOT EXISTS maintenance_id TEXT,
+                  ADD COLUMN IF NOT EXISTS maintenance_requested_at TIMESTAMPTZ,
+                  ADD COLUMN IF NOT EXISTS maintenance_requested_by TEXT
+            """)
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_agent_nodes_tenant_status
                 ON agent_nodes(tenant_id,status,last_heartbeat_at DESC)
@@ -243,10 +251,15 @@ class PostgresAgentNodeRegistry:
             with conn.transaction():
                 row = conn.execute("""
                     UPDATE agent_nodes SET instance_id=%s,status='online',
-                      current_concurrency=0,last_heartbeat_at=now()
+                      current_concurrency=CASE WHEN instance_id IS DISTINCT FROM %s THEN 0
+                                               ELSE current_concurrency END,last_heartbeat_at=now()
                     WHERE node_id=%s AND tenant_id=%s AND revoked_at IS NULL
+                      AND (maintenance_id IS NULL OR
+                           (instance_id=%s AND current_concurrency=0))
                     RETURNING *
-                """, (instance_id, node_id, node["tenant_id"])).fetchone()
+                """, (instance_id, instance_id, node_id, node["tenant_id"], instance_id)).fetchone()
+                if row is None:
+                    raise PermissionError("Node activation refused during maintenance or revocation")
                 self._audit(conn, tenant_id=node["tenant_id"], action="node_instance_activated",
                             actor_id=node_id, node_id=node_id,
                             details={"instance_id": instance_id})
@@ -272,7 +285,8 @@ class PostgresAgentNodeRegistry:
         with self.store._connect() as conn:
             row = conn.execute("""
                 UPDATE agent_nodes SET status='online',
-                  current_concurrency=COALESCE(%s,current_concurrency),
+                  current_concurrency=CASE WHEN maintenance_id IS NULL THEN COALESCE(%s,current_concurrency)
+                                           ELSE current_concurrency END,
                   agent_version=COALESCE(%s,agent_version),metadata=%s::jsonb,
                   last_heartbeat_at=now()
                 WHERE node_id=%s AND tenant_id=%s AND instance_id=%s
@@ -293,7 +307,7 @@ class PostgresAgentNodeRegistry:
             row = conn.execute("""
                 UPDATE agent_nodes SET current_concurrency=current_concurrency+1
                 WHERE node_id=%s AND tenant_id=%s AND instance_id=%s
-                  AND status='online' AND revoked_at IS NULL
+                  AND status='online' AND revoked_at IS NULL AND maintenance_id IS NULL
                   AND current_concurrency < max_concurrency
                 RETURNING current_concurrency,max_concurrency
             """, (node_id, node["tenant_id"], instance_id)).fetchone()
@@ -308,12 +322,91 @@ class PostgresAgentNodeRegistry:
         with self.store._connect() as conn:
             row = conn.execute("""
                 UPDATE agent_nodes SET current_concurrency=GREATEST(current_concurrency-1,0)
-                WHERE node_id=%s AND tenant_id=%s AND instance_id=%s
+                WHERE node_id=%s AND tenant_id=%s AND instance_id=%s AND revoked_at IS NULL
                 RETURNING current_concurrency
             """, (node_id, node["tenant_id"], instance_id)).fetchone()
         if row is None:
             raise PermissionError("Node instance changed")
         return row["current_concurrency"]
+
+    @staticmethod
+    def _maintenance_view(row) -> dict:
+        return {
+            "node_id": row["node_id"], "instance_id": row["instance_id"],
+            "maintenance_id": row["maintenance_id"],
+            "maintenance_active": row["maintenance_id"] is not None,
+            "reserved_slots": row["current_concurrency"],
+        }
+
+    def begin_maintenance(self, *, tenant_id: str, node_id: str, instance_id: str,
+                          requested_by: str) -> dict:
+        """Fence new slot reservations; existing reservations remain counted."""
+        requested_by = self._required(requested_by, "requested_by")
+        instance_id = self._required(instance_id, "instance_id")
+        with self.store._connect() as conn:
+            with conn.transaction():
+                # Same row lock as reserve_slot. Repeated requests reuse the
+                # existing generation rather than clearing/replacing it.
+                row = conn.execute("""
+                    SELECT * FROM agent_nodes
+                    WHERE tenant_id=%s AND node_id=%s AND revoked_at IS NULL
+                      AND status <> 'disabled' AND instance_id=%s FOR UPDATE
+                """, (tenant_id, node_id, instance_id)).fetchone()
+                if row is None:
+                    raise KeyError("active Node instance not found")
+                if row["maintenance_id"] is None:
+                    row = conn.execute("""
+                        UPDATE agent_nodes SET maintenance_id=%s,
+                            maintenance_requested_at=now(),maintenance_requested_by=%s
+                        WHERE tenant_id=%s AND node_id=%s RETURNING *
+                    """, (uuid.uuid4().hex, requested_by, tenant_id, node_id)).fetchone()
+                    self._audit(conn, tenant_id=tenant_id, node_id=node_id,
+                                actor_id=requested_by, action="node_maintenance_started",
+                                details={"maintenance_id": row["maintenance_id"],
+                                         "instance_id": instance_id})
+                return self._maintenance_view(row)
+
+    def maintenance_status(self, *, tenant_id: str, node_id: str,
+                           instance_id: str) -> dict:
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                SELECT * FROM agent_nodes WHERE tenant_id=%s AND node_id=%s
+                  AND instance_id=%s AND revoked_at IS NULL AND status <> 'disabled'
+            """, (tenant_id, node_id, instance_id)).fetchone()
+        if row is None:
+            raise KeyError("active Node instance not found")
+        return self._maintenance_view(row)
+
+    def node_maintenance_status(self, *, node_id: str, node_secret: str,
+                                instance_id: str) -> dict:
+        node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
+        if node["instance_id"] != instance_id:
+            raise PermissionError("Node instance is stale")
+        # Re-read so an admin update after authentication is observed.
+        return self.maintenance_status(tenant_id=node["tenant_id"], node_id=node_id,
+                                       instance_id=instance_id)
+
+    def end_maintenance(self, *, tenant_id: str, node_id: str, instance_id: str,
+                        maintenance_id: str, resumed_by: str) -> dict:
+        """Only the current drained generation may be released."""
+        resumed_by = self._required(resumed_by, "resumed_by")
+        maintenance_id = self._required(maintenance_id, "maintenance_id")
+        with self.store._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    UPDATE agent_nodes SET maintenance_id=NULL,
+                        maintenance_requested_at=NULL,maintenance_requested_by=NULL
+                    WHERE tenant_id=%s AND node_id=%s AND instance_id=%s
+                      AND maintenance_id=%s AND current_concurrency=0
+                      AND revoked_at IS NULL AND status <> 'disabled'
+                    RETURNING *
+                """, (tenant_id, node_id, instance_id, maintenance_id)).fetchone()
+                if row is None:
+                    raise ValueError("maintenance generation changed or reserved slots remain")
+                self._audit(conn, tenant_id=tenant_id, node_id=node_id,
+                            actor_id=resumed_by, action="node_maintenance_ended",
+                            details={"maintenance_id": maintenance_id, "instance_id": instance_id})
+                return self._maintenance_view(row)
 
     def report_runtime(self, *, node_id: str, node_secret: str, instance_id: str,
                        runtime_id: str, version: str,
@@ -449,3 +542,4 @@ class PostgresAgentNodeRegistry:
                             actor_id=revoked_by, node_id=node_id,
                             details={"reason": reason})
         return self._public_node(row)
+

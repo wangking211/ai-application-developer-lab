@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Transactional per-instance macOS Agent Node upgrade with service recovery.
 set -Eeuo pipefail
-SOURCE=""; INSTANCE=""; SERVICE_USER=""; HEALTH_TIMEOUT=30
+SOURCE=""; INSTANCE=""; SERVICE_USER=""; HEALTH_TIMEOUT=30; MAINTENANCE_ID=""
 PREFIX="/opt/mindos-agent"
 APP_SUPPORT="/Library/Application Support/MindOSAgent"
-usage(){ echo "Usage: sudo $0 --source DIR --instance NAME --service-user USER [--health-timeout SECONDS]"; }
+usage(){ echo "Usage: sudo $0 --source DIR --instance NAME --service-user USER [--health-timeout SECONDS] [--maintenance-id ID]"; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --source) SOURCE="${2:?missing source}"; shift 2;;
     --instance) INSTANCE="${2:?missing instance}"; shift 2;;
     --service-user) SERVICE_USER="${2:?missing service user}"; shift 2;;
     --health-timeout) HEALTH_TIMEOUT="${2:?missing timeout}"; shift 2;;
+    --maintenance-id) MAINTENANCE_ID="${2:?missing maintenance ID}"; shift 2;;
     -h|--help) usage; exit 0;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2;;
   esac
@@ -21,6 +22,7 @@ done
 [[ "$INSTANCE" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || { echo "Invalid instance." >&2; exit 2; }
 id "$SERVICE_USER" >/dev/null 2>&1 || { echo "Unknown service user: $SERVICE_USER" >&2; exit 2; }
 [[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] && (( HEALTH_TIMEOUT >= 5 && HEALTH_TIMEOUT <= 300 )) || { echo "Health timeout must be 5-300 seconds." >&2; exit 2; }
+[[ -z "$MAINTENANCE_ID" || "$MAINTENANCE_ID" =~ ^[a-f0-9]{32}$ ]] || { echo "Invalid maintenance ID." >&2; exit 2; }
 command -v python3 >/dev/null && command -v git >/dev/null || { echo "Python 3.11+ and Git required." >&2; exit 2; }
 
 LABEL="system/com.mizhike.mindos-agent-node.$INSTANCE"
@@ -95,7 +97,16 @@ wait_running(){
   return 1
 }
 WAS_LOADED=0
-if loaded; then WAS_LOADED=1; fi
+if loaded; then
+  WAS_LOADED=1
+  # Require the same server-owned, drained generation before stopping a loaded
+  # service. The candidate can query even when the old release lacks this CLI.
+  [[ -n "$MAINTENANCE_ID" ]] || { echo "Loaded service requires a drained server maintenance ID." >&2; exit 2; }
+  sudo -u "$SERVICE_USER" /bin/sh -c 'cd "$1" && exec "$1/venv/bin/python" -E -s -m lab_app.agent.node_cli maintenance-status --config "$2" --maintenance-id "$3"' sh "$REL" "$CFG" "$MAINTENANCE_ID" || {
+    echo "Server maintenance check failed; service was not stopped." >&2; exit 2;
+  }
+fi
+# Do not automatically resume server-side claims after restart.
 # shellcheck source=upgrade-transaction.sh
 source "$(dirname "${BASH_SOURCE[0]}")/upgrade-transaction.sh"
 switch_release "$CURRENT" "../../releases/$(basename "$REL")" "$WAS_LOADED" stop_selected start_selected wait_running
@@ -105,3 +116,4 @@ else
   echo "Instance was not loaded before upgrade; binding updated only. Start and verify readiness separately."
 fi
 echo "Upgrade binding committed: instance=$INSTANCE commit=$SHA release=$(basename "$REL")"
+

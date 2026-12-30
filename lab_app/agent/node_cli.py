@@ -187,6 +187,37 @@ def build_worker(config_path: str):
     return worker, manager, state
 
 
+def maintenance_status(config_path: str) -> dict:
+    """Query the enrolled Node's gate without creating a Worker or SQLite state."""
+    import re
+    _, config = _load_config(config_path)
+    node_id, instance_id = config.get("node_id"), config.get("instance_id")
+    if not all(isinstance(value, str) and value.strip() for value in (node_id, instance_id)):
+        raise ValueError("Node is not enrolled")
+    api = AgentNodeApiClient(
+        base_url=config["server_url"], node_id=node_id,
+        node_secret=OSSecretStore().get(node_id),
+        timeout_seconds=int(config.get("api_timeout_seconds", 30)))
+    raw = api.maintenance_status(instance_id=instance_id)
+    if not isinstance(raw, dict) or raw.get("node_id") != node_id or raw.get("instance_id") != instance_id:
+        raise ValueError("maintenance response identity mismatch")
+    gate = raw.get("maintenance_active")
+    generation = raw.get("maintenance_id")
+    slots, tasks = raw.get("reserved_slots"), raw.get("active_tasks")
+    if (type(gate) is not bool or
+            (gate and (not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{32}", generation))) or
+            (not gate and generation is not None) or
+            type(slots) is not int or slots < 0 or type(tasks) is not int or tasks < 0):
+        raise ValueError("invalid maintenance status contract")
+    drained = gate and slots == 0 and tasks == 0
+    if raw.get("drained") is not drained:
+        raise ValueError("inconsistent maintenance status")
+    # Return a closed schema, never raw server content or credentials.
+    return {"schema_version": 1, "kind": "agent_node_maintenance_status",
+            "maintenance_active": gate, "maintenance_id": generation,
+            "reserved_slots": slots, "active_tasks": tasks, "drained": drained}
+
+
 def preflight_report(worker, manager) -> dict:
     repositories = []
     warnings = []
@@ -262,6 +293,9 @@ def main(argv=None) -> int:
     diagnose_parser = sub.add_parser("diagnose", help="read-only local diagnostics (does not open SQLite)")
     diagnose_parser.add_argument("--config", required=True)
     diagnose_parser.add_argument("--credentials", action="store_true", help="explicitly probe credentials under this process identity")
+    maintenance_parser = sub.add_parser("maintenance-status", help="query the current server-side maintenance gate")
+    maintenance_parser.add_argument("--config", required=True)
+    maintenance_parser.add_argument("--maintenance-id", help="require this generation to be drained")
     args = parser.parse_args(argv)
     try:
         if args.command == "discover":
@@ -286,6 +320,11 @@ def main(argv=None) -> int:
             report = diagnose(args.config, probe_credentials=args.credentials)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["local_checks_passed"] else 2
+        elif args.command == "maintenance-status":
+            report = maintenance_status(args.config)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            if args.maintenance_id is not None:
+                return 0 if report["drained"] and report["maintenance_id"] == args.maintenance_id else 2
         elif args.command == "check":
             worker, manager, _ = build_worker(args.config)
             report = preflight_report(worker, manager)
@@ -297,7 +336,7 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        if args.command in ("run", "diagnose"):
+        if args.command in ("run", "diagnose", "maintenance-status"):
             # Exceptions from OS backends or Runtime config may include sensitive data.
             print(f"Agent Node {args.command} failed: {type(exc).__name__}", file=sys.stderr)
         else:

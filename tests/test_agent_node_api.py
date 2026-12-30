@@ -11,7 +11,7 @@ class FakeRegistry:
         self.node = {
             "node_id": "node-1", "tenant_id": "tenant-a",
             "instance_id": "instance-1", "status": "online",
-            "max_concurrency": 2,
+            "max_concurrency": 2, "maintenance_id": None,
         }
         self.reserved = 0
         self.released = 0
@@ -47,7 +47,7 @@ class FakeRegistry:
         return list(self.approved)
 
     def reserve_slot(self, **kwargs):
-        if self.reserved >= 2:
+        if self.node["maintenance_id"] or self.reserved >= 2:
             return False
         self.reserved += 1
         return True
@@ -57,15 +57,43 @@ class FakeRegistry:
         self.released += 1
         return self.reserved
 
+    def maintenance_status(self, *, tenant_id, node_id, instance_id):
+        if (tenant_id, node_id, instance_id) != (self.node["tenant_id"], self.node["node_id"], self.node["instance_id"]):
+            raise KeyError("active Node instance not found")
+        return {"node_id": node_id, "instance_id": instance_id,
+                "maintenance_id": self.node["maintenance_id"],
+                "maintenance_active": bool(self.node["maintenance_id"]),
+                "reserved_slots": self.reserved}
+
+    def node_maintenance_status(self, *, node_id, node_secret, instance_id):
+        node = self.authenticate_node(node_id=node_id, node_secret=node_secret)
+        return self.maintenance_status(tenant_id=node["tenant_id"], node_id=node_id, instance_id=instance_id)
+
+    def begin_maintenance(self, *, tenant_id, node_id, instance_id, requested_by):
+        self.maintenance_status(tenant_id=tenant_id, node_id=node_id, instance_id=instance_id)
+        self.node["maintenance_id"] = self.node["maintenance_id"] or "a" * 32
+        return self.maintenance_status(tenant_id=tenant_id, node_id=node_id, instance_id=instance_id)
+
+    def end_maintenance(self, *, tenant_id, node_id, instance_id, maintenance_id, resumed_by):
+        self.maintenance_status(tenant_id=tenant_id, node_id=node_id, instance_id=instance_id)
+        if self.node["maintenance_id"] != maintenance_id or self.reserved:
+            raise ValueError("not drained")
+        self.node["maintenance_id"] = None
+        return self.maintenance_status(tenant_id=tenant_id, node_id=node_id, instance_id=instance_id)
+
 
 class FakeQueue:
     def __init__(self):
         self.claim_args = None
+        self.active_count = 0
         self.task = {
             "task_id": "task-1", "tenant_id": "tenant-a",
             "assigned_node_id": "node-1", "lease_owner_id": "node-1:instance-1",
             "fencing_token": 4, "status": "claimed", "payload": {"instruction": "test"},
         }
+
+    def count_active_node_tasks(self, **kwargs):
+        return self.active_count
 
     def claim_next(self, **kwargs):
         self.claim_args = kwargs
@@ -132,6 +160,7 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertEqual(self.queue.claim_args["node_id"], "node-1")
         self.assertEqual(self.queue.claim_args["capabilities"], ["coding", "python"])
         self.assertEqual(self.queue.claim_args["lease_owner_id"], "node-1:instance-1")
+        self.assertEqual(self.queue.claim_args["admitted_instance_id"], "instance-1")
         self.assertEqual(self.registry.reserved, 1)
 
     def test_unapproved_runtime_cannot_claim(self):
@@ -179,6 +208,72 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertEqual(allowed.status_code, 200)
         self.assertEqual(denied.status_code, 403)
 
+    def test_maintenance_blocks_new_claim_but_lease_completion_remains_allowed(self):
+        self.registry.node["maintenance_id"] = "a" * 32
+        self.registry.reserved = 1
+        self.queue.active_count = 1
+        result = self.client.post("/api/agent-nodes/tasks/claim", headers=self.headers,
+            json={"instance_id": "instance-1", "runtime_id": "codex"})
+        self.assertEqual(result.status_code, 200)
+        self.assertIsNone(result.json()["task"])
+        self.assertTrue(result.json()["maintenance"])
+        self.assertIsNone(self.queue.claim_args)
+        response = self.client.get("/api/agent-nodes/maintenance", headers=self.headers,
+            params={"instance_id": "instance-1"})
+        self.assertFalse(response.json()["drained"])
+        for action in ("renew", "complete"):
+            r = self.client.post(f"/api/agent-nodes/tasks/task-1/{action}",
+                headers=self.headers, json={"instance_id": "instance-1", "fencing_token": 4})
+            self.assertEqual(r.status_code, 200, r.text)
+        self.queue.active_count = 0
+        r = self.client.get("/api/agent-nodes/maintenance", headers=self.headers,
+            params={"instance_id": "instance-1"})
+        self.assertTrue(r.json()["drained"])
+
+    def test_stale_node_maintenance_status_is_denied(self):
+        r = self.client.get("/api/agent-nodes/maintenance", headers=self.headers,
+            params={"instance_id": "previous"})
+        self.assertEqual(r.status_code, 403)
+
+    def test_existing_poll_relinquishes_slot_when_gate_closes(self):
+        def reserve_then_gate(**kwargs):
+            self.registry.reserved += 1
+            self.registry.node["maintenance_id"] = "a" * 32
+            return True
+        self.registry.reserve_slot = reserve_then_gate
+        r = self.client.post("/api/agent-nodes/tasks/claim", headers=self.headers,
+            json={"instance_id": "instance-1", "runtime_id": "codex", "wait_seconds": 10})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["maintenance"])
+        self.assertEqual(self.registry.reserved, 0)
+        self.assertIsNone(self.queue.claim_args)
+
+    def test_admin_maintenance_is_tenant_scoped_and_resume_requires_drained_generation(self):
+        app = FastAPI()
+        install_agent_node_api(app, registry=self.registry, task_queue=self.queue,
+            admin_authorizer=lambda: {"sub": "tenant-admin", "tenant_ids": ["tenant-a"]})
+        client = TestClient(app)
+        path = "/api/admin/agent-nodes/node-1/maintenance"
+        params = {"tenant_id": "tenant-a", "instance_id": "instance-1"}
+        self.assertEqual(client.post(path, json={**params, "tenant_id": "other"}).status_code, 403)
+        self.assertEqual(client.post(path, json={**params, "instance_id": "stale"}).status_code, 404)
+        begun = client.post(path, json=params)
+        self.assertEqual(begun.status_code, 200, begun.text)
+        generation = begun.json()["maintenance_id"]
+        self.assertEqual(client.post(path, json=params).json()["maintenance_id"], generation)
+        self.queue.active_count = 1
+        self.assertEqual(client.post(path + "/resume", json={**params, "maintenance_id": generation}).status_code, 409)
+        self.queue.active_count = 0
+        self.assertEqual(client.post(path + "/resume", json={**params, "maintenance_id": "b" * 32}).status_code, 409)
+        ready = client.get(path, params=params)
+        self.assertTrue(ready.json()["drained"])
+        resumed = client.post(path + "/resume", json={**params, "maintenance_id": generation})
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        self.assertFalse(resumed.json()["maintenance_active"])
+        self.assertFalse(resumed.json()["drained"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
+

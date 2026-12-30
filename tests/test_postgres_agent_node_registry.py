@@ -116,6 +116,50 @@ class PostgresAgentNodeRegistryTests(unittest.TestCase):
             tenant_id=node["tenant_id"]) if item["node_id"] == node["node_id"])
         self.assertEqual(current["current_concurrency"], 1)
 
+    def test_maintenance_generation_persists_and_blocks_atomic_reservations(self):
+        registration = self.enroll()
+        n, secret = registration["node"], registration["node_secret"]
+        args = dict(node_id=n["node_id"], node_secret=secret, instance_id=n["instance_id"])
+        scoped = dict(tenant_id=n["tenant_id"], node_id=n["node_id"], instance_id=n["instance_id"])
+        self.assertTrue(self.registry.reserve_slot(**args))
+        gate = self.registry.begin_maintenance(**scoped, requested_by="admin")
+        self.assertEqual(gate["reserved_slots"], 1)
+        self.assertEqual(self.registry.begin_maintenance(**scoped, requested_by="admin")["maintenance_id"],
+                         gate["maintenance_id"])
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertFalse(any(pool.map(lambda _: self.registry.reserve_slot(**args), range(8))))
+        with self.assertRaises(PermissionError):
+            self.registry.activate_instance(**args)
+        self.registry.heartbeat(**args, current_concurrency=0)
+        self.assertEqual(self.registry.node_maintenance_status(**args)["reserved_slots"], 1)
+        with self.assertRaises(ValueError):
+            self.registry.end_maintenance(**scoped, maintenance_id=gate["maintenance_id"], resumed_by="admin")
+        self.registry.release_slot(**args)
+        n2 = self.registry.activate_instance(**args)
+        self.assertEqual(n2["maintenance_id"], gate["maintenance_id"])
+        self.assertFalse(self.registry.reserve_slot(**args))
+        with self.assertRaises(ValueError):
+            self.registry.end_maintenance(**scoped, maintenance_id="f" * 32, resumed_by="admin")
+        self.registry.end_maintenance(**scoped, maintenance_id=gate["maintenance_id"], resumed_by="admin")
+        self.assertTrue(self.registry.reserve_slot(**args))
+        self.registry.release_slot(**args)
+        newer = self.registry.begin_maintenance(**scoped, requested_by="admin")
+        self.assertNotEqual(newer["maintenance_id"], gate["maintenance_id"])
+        with self.assertRaises(ValueError):
+            self.registry.end_maintenance(**scoped, maintenance_id=gate["maintenance_id"], resumed_by="admin")
+
+    def test_maintenance_cannot_cross_scope_or_rotate_instance(self):
+        r = self.enroll()
+        n, secret = r["node"], r["node_secret"]
+        scoped = dict(tenant_id=n["tenant_id"], node_id=n["node_id"], instance_id=n["instance_id"])
+        with self.assertRaises(KeyError):
+            self.registry.begin_maintenance(**{**scoped, "tenant_id": "wrong"}, requested_by="admin")
+        self.registry.begin_maintenance(**scoped, requested_by="admin")
+        with self.assertRaises(PermissionError):
+            self.registry.activate_instance(node_id=n["node_id"], node_secret=secret,
+                                             instance_id="other-instance")
+        self.assertTrue(self.registry.maintenance_status(**scoped)["maintenance_active"])
+
     def test_runtime_report_is_untrusted_until_admin_approval(self):
         registered = self.enroll()
         node, secret = registered["node"], registered["node_secret"]
@@ -185,3 +229,4 @@ class PostgresAgentNodeRegistryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

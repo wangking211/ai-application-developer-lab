@@ -353,3 +353,59 @@ CLI 返回 0 代表报告检查项通过，2 代表至少一个检查失败。st
 - macOS Keychain 非交互 session 的实际可用性不能由 sudo -u、CI 进程或服务注册信息推断。
 - 扫描恢复证据不是持久化事务恢复；下一阶段需要 upgrade journal、明确恢复决策和服务端 drain/lease 门禁。
 - 新增测试及 CI 结果以新提交的 Actions 日志为准。真机双实例与服务端心跳/任务交付验收尚未完成，不得标记生产通过。
+
+## 15. R1-04B-02A：服务端维护与任务排空门禁（2026-12-30）
+
+### 15.1 上轮自动化收口
+
+重新运行 macOS Runner 后发现系统 Bash 3.2 的 EXIT trap 在函数返回后无法读取 local 变量，实际启动失败、停止异常回滚不能完成。已改用 subshell 作用域变量（不影响调用者），并在 GitHub Actions run 52708917792 四个作业全部通过（包含 macOS 上真实 symlink、模拟服务控制的失败回归，以及 Windows 原生 Credential Manager 临时凭据验证）。这仍不是实际 WinSW / LaunchDaemon 真机服务验收。
+
+### 15.2 维护协议
+
+PostgreSQL agent_nodes 增加 maintenance_id、maintenance_requested_at、maintenance_requested_by。旧数据库通过 ADD COLUMN IF NOT EXISTS 增量升级；默认不进入维护。维护标志与 online/heartbeat 状态分离。
+
+| 阶段 | 操作 | 门禁行为 |
+|---|---|---|
+| 请求维护 | 授权管理员按 tenant_id + node_id + instance_id 请求 | 创建 32 位维护 generation ID；重复请求返回当前 ID |
+| 排空 | 节点持续 heartbeat / renew / complete / fail / cancelled | 原有任务可结束；禁止新 slot reservation |
+| Claim 竞争控制 | 真实 PostgreSQL Agent Node API 路径 | 在任务 claim 事务内对注册表行 FOR SHARE 并再次核对 gate、instance 与 reserved slot；maintenance UPDATE 与 claim 串行化 |
+| 已排空 | reserved_slots=0 且 active_tasks=0 且 maintenance_active=true | 才返回 drained=true |
+| 维护中重启 | 原 instance_id 重启且 reserved_slots=0 | 不清除 maintenance ID，不重新开放 claim |
+| 恢复运行 | 管理员带精确 maintenance_id 申请 resume | 仅当前 generation 且 drained 时解除；不自动恢复 |
+
+已领取任务可以启动、续租、流式输出和提交回执；在途轮询发现维护请求后释放其 reservation。租约过期本身不能证明本地任务已结束，未回收任务继续计入 active_tasks，已回收但 reservation 残留仍阻止排空。当前不会自动修改残留 slot 或强制取消任务；需另做有进程证据的安全 reconciliation。正常状态下同一 instance 的重复 activate 不再重置 slot 数，避免已有预约被清零。
+
+### 15.3 API 与 CLI
+
+需宿主应用配置可信 admin_authorizer。维护/恢复端点与现有登记入口采用同一平台管理员/租户管理员授权边界。未挂载 admin_authorizer 时不提供管理端点。Node bearer 仅可查询自己的当前 instance。
+
+- POST /api/admin/agent-nodes/{node_id}/maintenance，body: tenant_id、instance_id。
+- GET /api/admin/agent-nodes/{node_id}/maintenance，query: tenant_id、instance_id。
+- POST /api/admin/agent-nodes/{node_id}/maintenance/resume，body: tenant_id、instance_id、maintenance_id。
+- GET /api/agent-nodes/maintenance?instance_id=...，现有 Node bearer/header。
+
+Node CLI（以持有原生凭据的服务身份，从可信 checkout 或新版 release 执行）：
+
+```bash
+python -m lab_app.agent.node_cli maintenance-status --config /absolute/path/to/node.json
+python -m lab_app.agent.node_cli maintenance-status --config /absolute/path/to/node.json --maintenance-id <generation>
+```
+
+带 generation 参数时，只有返回的身份和 generation 精确匹配且 drained=true 才 exit 0；缺失、过期、不可用、未排空以及契约不一致均 exit 2。CLI 仅读取 Node credential 及向服务端查询，不初始化数据库/Worktree、不发送心跳、不输出 secret。未带 generation 时 exit 0 仅代表查询成功。
+
+### 15.4 升级入口门禁
+
+1. 部署含本协议的服务端（所有副本先升级，旧 API 副本不能参与任务派发）。管理员发起维护，等待状态 drained=true，保留 generation；不要并发 resume。
+2. Windows：已有运行服务必须显式给定 `-MaintenanceId <generation> -DrainConfirmedByOperator`，由操作者在实际服务账户下核验上述 CLI/可信管理 API 的同一 generation 再执行。管理员进程无法代表 WinSW 用户访问 Credential Manager，所以此参数是**人工确认而非密码学证明**，不虚构自动校验。
+3. macOS：已有 loaded 服务必须给定 `--maintenance-id <generation>`；脚本在停止前从候选 release、指定服务账户环境调用真实服务端 Node CLI 检查；失败则不停止旧服务。sudo -u 仍不代表 LaunchDaemon 的 Keychain session。
+4. 已停止节点的升级不会停止/自动启动服务；如已登记，操作者仍应按维护协议检查未结束任务再执行，以避免旧租约/工作状态风险。
+5. 升级后核对实际服务进程 startup evidence、相同身份、版本和服务端心跳。在管理 API 中明确 resume 当前 generation，之后再进行任务领取验收。任一失败都保持 gate，不自动恢复领取。
+6. 卸载门禁、机器签名的本地 drain 证据、持久化 upgrade journal、断电重启恢复、跨服务主机控制器仍待下一增量。维护 gate 是服务端持久状态，不是本地升级事务日志；不能阻止管理员另行手动停止服务，也不能保证子进程退出。
+
+### 15.5 验收新增
+
+- API 契约：租户与 instance scope、旧 generation 拒绝、在途 poll 碰到 gate 释放、维护时完成/renew、活跃任务时禁止 resume。
+- PostgreSQL registry：gate 与 slot reservation 互斥、重启和 heartbeat 不清除 gate 或 slot、重复请求幂等、新旧 generation fencing。
+- PostgreSQL 两节点 E2E：A 领取任务后进入维护、不能再 claim、B 独立领取/完成、A 续租/完成、同 identity 重启、旧 gate 仍存在、resume 后正常领取；真实任务 claim 事务也拒绝维护中的预留 admission。验证过期租约不能产生虚假 drained。
+- CLI 契约：只查询、不启动 Worker、错误 generation 与错误响应拒绝、输出脱敏。
+- 真实服务升级/排空需在 WinSW 和 LaunchDaemon 的测试设备上进一步执行；待 CI 完整输出，不宣称生产完成。

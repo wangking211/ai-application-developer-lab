@@ -113,6 +113,10 @@ class AgentNodeApiClient:
             "version": version, "capabilities": capabilities,
         })
 
+    def maintenance_status(self, *, instance_id: str):
+        return self._request("GET", "/api/agent-nodes/maintenance",
+                             params={"instance_id": instance_id})
+
     def claim(self, *, instance_id: str, runtime_id: str, wait_seconds: int = 10):
         response = self._request("POST", "/api/agent-nodes/tasks/claim", body={
             "instance_id": instance_id, "runtime_id": runtime_id,
@@ -399,3 +403,4 @@ class AgentNodeWorker:
             except NodeApiError:
                 stop_event.wait(backoff)
                 backoff = min(backoff * 2, 30.0)
+

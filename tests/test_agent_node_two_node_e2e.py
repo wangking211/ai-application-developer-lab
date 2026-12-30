@@ -48,7 +48,8 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         self.tenant = "two-node-e2e-" + uuid.uuid4().hex
         self.project = "project-" + uuid.uuid4().hex[:8]
         self.app = FastAPI()
-        install_agent_node_api(self.app, registry=self.registry, task_queue=self.queue)
+        install_agent_node_api(self.app, registry=self.registry, task_queue=self.queue,
+                               admin_authorizer=lambda: {"sub": "test-admin", "tenant_ids": [self.tenant]})
         self.client = TestClient(self.app)
         self.nodes = {}
         self.workspaces = {}
@@ -210,6 +211,103 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             item = next(x for x in current if x["node_id"] == self.nodes[key]["node"]["node_id"])
             self.assertEqual(item["current_concurrency"], 0)
 
+    def test_maintenance_drains_node_a_while_node_b_remains_available(self):
+        for runtime in ("codex", "opencode", "codex"):
+            self.queue.enqueue(tenant_id=self.tenant, project_id=self.project,
+                run_id="maintenance-e2e-" + uuid.uuid4().hex, task_type="review",
+                payload={"test": True}, agent_runtime_id=runtime, required_capabilities=["review"])
+        a = self.nodes["node-a"]["node"]
+        scope = {"tenant_id": self.tenant, "instance_id": a["instance_id"]}
+        path = f"/api/admin/agent-nodes/{a['node_id']}/maintenance"
+        task_a = self.claim("node-a")
+        self.assertIsNotNone(task_a)
+        begun = self.client.post(path, json=scope)
+        self.assertEqual(begun.status_code, 200, begun.text)
+        gate = begun.json()
+        self.assertEqual(gate["reserved_slots"], 1)
+        self.assertEqual(gate["active_tasks"], 1)
+        self.assertFalse(gate["drained"])
+        gen = gate["maintenance_id"]
+        self.assertIsNone(self.claim("node-a"))
+        # Bypass the HTTP polling precheck to prove the actual PostgreSQL claim
+        # transaction rejects a previously reserved admission after the gate.
+        self.assertIsNone(self.queue.claim_next(
+            tenant_id=self.tenant, node_id=a["node_id"],
+            lease_owner_id=f"{a['node_id']}:{a['instance_id']}", capabilities=["review"],
+            agent_runtime_ids=["codex"], admitted_instance_id=a["instance_id"]))
+        self.assertEqual(self.client.post(path + "/resume",
+            json={**scope, "maintenance_id": gen}).status_code, 409)
+        self.assertEqual(self.api("node-a", "POST", "/agent-nodes/instance/activate",
+            {"instance_id": a["instance_id"]}).status_code, 403)
+
+        # An already claimed task may still start, renew, stream and complete.
+        body = {"instance_id": a["instance_id"], "fencing_token": task_a["fencing_token"]}
+        task_path = f"/agent-nodes/tasks/{task_a['task_id']}"
+        for action in ("start", "renew"):
+            response = self.api("node-a", "POST", task_path + "/" + action, body)
+            self.assertEqual(response.status_code, 200, response.text)
+
+        # Node B operates independently while A's maintenance gate is closed.
+        task_b = self.claim("node-b")
+        self.assertIsNotNone(task_b)
+        self.assertNotEqual(task_b["task_id"], task_a["task_id"])
+        self.run_workspace_task_on_review("node-b", task_b)
+        completed = self.api("node-a", "POST", task_path + "/complete",
+                             {**body, "result": {"quality": "passed"}})
+        self.assertEqual(completed.status_code, 200, completed.text)
+        check = self.api("node-a", "GET", "/agent-nodes/maintenance",
+                         params={"instance_id": a["instance_id"]})
+        self.assertEqual(check.status_code, 200, check.text)
+        self.assertTrue(check.json()["drained"])
+        self.assertEqual(check.json()["reserved_slots"], 0)
+        self.assertEqual(check.json()["active_tasks"], 0)
+        # Same instance can restart under maintenance without reopening admission.
+        restarted = self.api("node-a", "POST", "/agent-nodes/instance/activate",
+                             {"instance_id": a["instance_id"]})
+        self.assertEqual(restarted.status_code, 200, restarted.text)
+        self.assertEqual(restarted.json()["maintenance_id"], gen)
+        self.assertIsNone(self.claim("node-a"))
+        resumed = self.client.post(path + "/resume", json={**scope, "maintenance_id": gen})
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        self.assertFalse(resumed.json()["maintenance_active"])
+        next_a = self.claim("node-a")
+        self.assertIsNotNone(next_a)
+        self.assertNotEqual(next_a["task_id"], task_a["task_id"])
+        self.run_workspace_task_on_review("node-a", next_a)
+
+    def test_expired_lease_does_not_prove_maintenance_is_drained(self):
+        a = self.nodes["node-a"]["node"]
+        self.queue.enqueue(tenant_id=self.tenant, project_id=self.project,
+            run_id="expired-drain-" + uuid.uuid4().hex, task_type="review",
+            payload={"test": True}, agent_runtime_id="codex", required_capabilities=["review"])
+        task = self.claim("node-a")
+        with self.store._connect() as conn:
+            conn.execute("UPDATE agent_tasks SET lease_until=now()-interval '1 second' WHERE task_id=%s",
+                         (task["task_id"],))
+        path = f"/api/admin/agent-nodes/{a['node_id']}/maintenance"
+        scope = {"tenant_id": self.tenant, "instance_id": a["instance_id"]}
+        response = self.client.post(path, json=scope)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["active_tasks"], 1)
+        self.assertFalse(response.json()["drained"])
+        self.queue.recover_expired_leases(tenant_id=self.tenant)
+        check = self.client.get(path, params=scope)
+        self.assertEqual(check.json()["active_tasks"], 0)
+        self.assertEqual(check.json()["reserved_slots"], 1)
+        # A lease timeout may leave a local process; never silently force a drain.
+        self.assertFalse(check.json()["drained"])
+
+    def run_workspace_task_on_review(self, key, task):
+        node = self.nodes[key]["node"]
+        body = {"instance_id": node["instance_id"], "fencing_token": task["fencing_token"]}
+        path = f"/agent-nodes/tasks/{task['task_id']}"
+        started = self.api(key, "POST", path + "/start", body)
+        self.assertEqual(started.status_code, 200, started.text)
+        done = self.api(key, "POST", path + "/complete", {**body, "result": {"quality": "passed"}})
+        self.assertEqual(done.status_code, 200, done.text)
+
+
 
 if __name__ == "__main__":
     unittest.main()
+

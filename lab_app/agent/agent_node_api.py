@@ -32,6 +32,15 @@ class InstanceRequest(BaseModel):
     instance_id: str = Field(min_length=1, max_length=256)
 
 
+class AdminMaintenanceRequest(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=256)
+    instance_id: str = Field(min_length=1, max_length=256)
+
+
+class AdminResumeRequest(AdminMaintenanceRequest):
+    maintenance_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 class HeartbeatRequest(BaseModel):
     instance_id: str = Field(min_length=1, max_length=256)
     agent_version: str | None = Field(default=None, max_length=100)
@@ -133,6 +142,20 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         check_instance(node, instance_id)
         return f'{node["node_id"]}:{instance_id}'
 
+    def require_admin_scope(principal: Any, tenant_id: str) -> str:
+        actor = _principal_actor(principal)
+        allowed = principal.get("tenant_ids")
+        if not isinstance(allowed, (list, tuple, set)):
+            allowed = [principal.get("tenant_id")]
+        if principal.get("is_platform_admin") is not True and tenant_id not in allowed:
+            raise HTTPException(status_code=403, detail="tenant administration access denied")
+        return actor
+
+    def drain_status(raw: dict, tenant_id: str) -> dict:
+        active = task_queue.count_active_node_tasks(tenant_id=tenant_id, node_id=raw["node_id"])
+        return {**raw, "active_tasks": active,
+                "drained": raw["maintenance_active"] and raw["reserved_slots"] == 0 and active == 0}
+
     @router.post("/agent-nodes/enroll")
     def enroll(request: EnrollmentRequest):
         try:
@@ -161,6 +184,62 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                     max_concurrency=request.max_concurrency)
             except Exception as exc:
                 _http_error(exc)
+
+        @router.post("/admin/agent-nodes/{node_id}/maintenance")
+        def begin_maintenance(node_id: str, request: AdminMaintenanceRequest,
+                              principal=Depends(admin_authorizer)):
+            actor = require_admin_scope(principal, request.tenant_id)
+            try:
+                raw = registry.begin_maintenance(
+                    tenant_id=request.tenant_id, node_id=node_id,
+                    instance_id=request.instance_id, requested_by=actor)
+                return drain_status(raw, request.tenant_id)
+            except Exception as exc:
+                _http_error(exc)
+
+        @router.get("/admin/agent-nodes/{node_id}/maintenance")
+        def admin_maintenance_status(node_id: str,
+                                     tenant_id: str = Query(..., min_length=1, max_length=256),
+                                     instance_id: str = Query(..., min_length=1, max_length=256),
+                                     principal=Depends(admin_authorizer)):
+            require_admin_scope(principal, tenant_id)
+            try:
+                raw = registry.maintenance_status(
+                    tenant_id=tenant_id, node_id=node_id, instance_id=instance_id)
+                return drain_status(raw, tenant_id)
+            except Exception as exc:
+                _http_error(exc)
+
+        @router.post("/admin/agent-nodes/{node_id}/maintenance/resume")
+        def resume_maintenance(node_id: str, request: AdminResumeRequest,
+                               principal=Depends(admin_authorizer)):
+            actor = require_admin_scope(principal, request.tenant_id)
+            try:
+                raw = registry.maintenance_status(
+                    tenant_id=request.tenant_id, node_id=node_id, instance_id=request.instance_id)
+                status = drain_status(raw, request.tenant_id)
+                if not status["drained"] or status["maintenance_id"] != request.maintenance_id:
+                    raise HTTPException(status_code=409, detail="maintenance generation not drained")
+                # Registry rechecks generation and zero reserved slots atomically.
+                ended = registry.end_maintenance(
+                    tenant_id=request.tenant_id, node_id=node_id, instance_id=request.instance_id,
+                    maintenance_id=request.maintenance_id, resumed_by=actor)
+                return drain_status(ended, request.tenant_id)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                _http_error(exc)
+
+    @router.get("/agent-nodes/maintenance")
+    def own_maintenance_status(instance_id: str = Query(..., min_length=1, max_length=256),
+                               node=Depends(authenticated_node)):
+        check_instance(node, instance_id)
+        try:
+            return drain_status(registry.node_maintenance_status(
+                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
+                instance_id=instance_id), node["tenant_id"])
+        except Exception as exc:
+            _http_error(exc)
 
     @router.post("/agent-nodes/instance/activate")
     def activate_instance(request: InstanceRequest, node=Depends(authenticated_node)):
@@ -200,6 +279,11 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
     def claim_task(request: ClaimRequest, node=Depends(authenticated_node)):
         check_instance(node, request.instance_id)
         owner = lease_owner(node, request.instance_id)
+        # Idle workers receive an empty claim during maintenance, preserving the
+        # existing heartbeat/backoff contract. The atomic reservation below is
+        # authoritative even when this authentication snapshot is stale.
+        if node.get("maintenance_id") is not None:
+            return {"task": None, "maintenance": True}
         approved = registry.list_approved_runtimes(
             tenant_id=node["tenant_id"], node_id=node["node_id"])
         approved_by_id = {item["runtime_id"]: item for item in approved}
@@ -217,29 +301,43 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                 instance_id=request.instance_id)
         except Exception as exc:
             _http_error(exc)
+        def gate_active():
+            return registry.maintenance_status(
+                tenant_id=node["tenant_id"], node_id=node["node_id"],
+                instance_id=request.instance_id)["maintenance_active"]
+
         if not reserved:
+            try:
+                if gate_active():
+                    return {"task": None, "maintenance": True}
+            except Exception as exc:
+                _http_error(exc)
             raise HTTPException(status_code=429, detail="Agent Node concurrency limit reached")
+        task = None
         try:
             deadline = time.monotonic() + request.wait_seconds
-            task = None
+            maintenance = False
             while True:
+                # A poll reserved just before maintenance relinquishes its slot
+                # promptly. The PostgreSQL queue rechecks admission under a registry row
+                # lock in the claim transaction; existing work remains counted.
+                if gate_active():
+                    maintenance = True
+                    break
                 task = task_queue.claim_next(
                     tenant_id=node["tenant_id"], node_id=node["node_id"],
                     lease_owner_id=owner, capabilities=sorted(approved_caps),
-                    agent_runtime_ids=[request.runtime_id], lease_seconds=60)
+                    agent_runtime_ids=[request.runtime_id], lease_seconds=60,
+                    admitted_instance_id=request.instance_id)
                 if task is not None or time.monotonic() >= deadline:
                     break
                 time.sleep(0.5)
+            return {"task": task, "maintenance": maintenance}
+        finally:
             if task is None:
                 registry.release_slot(
                     node_id=node["node_id"], node_secret=node["_authenticated_secret"],
                     instance_id=request.instance_id)
-            return {"task": task}
-        except Exception:
-            registry.release_slot(
-                node_id=node["node_id"], node_secret=node["_authenticated_secret"],
-                instance_id=request.instance_id)
-            raise
 
     @router.post("/agent-nodes/tasks/{task_id}/workspace")
     def assign_task_workspace(task_id: str, request: WorkspaceAssignRequest,
@@ -354,3 +452,4 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
             _http_error(exc)
 
     app.include_router(router)
+
