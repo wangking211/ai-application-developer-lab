@@ -1,0 +1,41 @@
+"""Static safety checks for cross-platform Agent Node installer scripts."""
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class CrossPlatformInstallerTests(unittest.TestCase):
+    def read(self, path):
+        return (ROOT / path).read_text(encoding="utf-8")
+
+    def test_windows_installer_preserves_config_and_requires_service_identity(self):
+        script = self.read("deploy/agent-node/windows/install.ps1")
+        self.assertIn("Preserving existing config", script)
+        self.assertIn("ServiceAccount", script)
+        self.assertIn("WinSW", script)
+        self.assertIn(".install-complete", script)
+        self.assertNotIn("LocalSystem", script)
+
+    def test_windows_uninstaller_preserves_programdata(self):
+        script = self.read("deploy/agent-node/windows/uninstall.ps1")
+        self.assertNotIn("Remove-Item $env:ProgramData", script)
+        self.assertIn("Credential Manager entries", script)
+        self.assertIn("other Agent Node services remain", script)
+
+    def test_macos_installer_uses_per_instance_launchd_and_keychain_warning(self):
+        script = self.read("deploy/agent-node/macos/install.sh")
+        self.assertIn("com.mizhike.mindos-agent-node.$INSTANCE.plist", script)
+        self.assertIn("--service-user", script)
+        self.assertIn("Keychain", script)
+        self.assertIn("Preserving existing config", script)
+
+    def test_macos_uninstaller_preserves_support_directory(self):
+        script = self.read("deploy/agent-node/macos/uninstall.sh")
+        self.assertNotIn('rm -rf "/Library/Application Support/MindOSAgent"', script)
+        self.assertIn("Keychain credentials", script)
+        self.assertIn("Other Agent Node launchd instances remain", script)
+
+
+if __name__ == "__main__":
+    unittest.main()
