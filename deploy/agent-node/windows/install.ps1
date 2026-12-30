@@ -19,13 +19,15 @@ if($d.node_secret -or $d.password){throw 'Do not put secrets in JSON config.'}
 if(!(Get-Command python -ErrorAction SilentlyContinue) -or !(Get-Command git -ErrorAction SilentlyContinue)){throw 'Python 3.11+ and Git are required.'}
 $v=python -c "import sys;print('%d.%d'%sys.version_info[:2])"
 if([version]$v -lt [version]'3.11'){throw 'Python 3.11+ required.'}
-$releases="$Root\releases";$cfgDir="$env:ProgramData\MindOSAgent";$dataDir="$cfgDir\data";$serviceDir="$Root\service"
+$releases="$Root\releases";$cfgDir="$env:ProgramData\MindOSAgent";$dataDir="$cfgDir\data\$Instance";$serviceDir="$Root\service"
 New-Item -ItemType Directory -Force -Path $releases,$cfgDir,$dataDir,$serviceDir | Out-Null
 $nodeConfig="$cfgDir\$Instance.json"
 if(!(Test-Path $nodeConfig)){Copy-Item $Config $nodeConfig}else{Write-Host "Preserving existing config: $nodeConfig"}
 if($ServiceAccount){
-  & icacls $cfgDir /grant "$ServiceAccount`:(OI)(CI)M" /T | Out-Null
-  if($LASTEXITCODE -ne 0){throw 'Could not grant service account access to Node config/data directory.'}
+  & icacls $nodeConfig /grant "$ServiceAccount`:F" | Out-Null
+  if($LASTEXITCODE -ne 0){throw 'Could not grant service account access to this Node config.'}
+  & icacls $dataDir /grant "$ServiceAccount`:(OI)(CI)M" /T | Out-Null
+  if($LASTEXITCODE -ne 0){throw 'Could not grant service account access to this Node instance data directory.'}
 } else { Write-Warning 'Pass -ServiceAccount DOMAIN\\user (or .\\user) and grant it access to the config/data directory before enrollment.' }
 $sha='';try{$sha=(git -C $Source rev-parse --short=12 HEAD).Trim()}catch{}
 if(!$sha){$sha=Get-Date -Format yyyyMMddHHmmss}
