@@ -2,13 +2,13 @@
   <id>MindOSAgentNode</id>
   <name>MindOS Agent Node</name>
   <description>Executes approved MindOS tasks using local Agent Runtime installations.</description>
-  <executable>C:\\MindOSAgent\\venv\\Scripts\\python.exe</executable>
-  <arguments>-m lab_app.agent.node_cli run --config C:\\ProgramData\\MindOSAgent\\node.json</arguments>
-  <workingdirectory>C:\\MindOSAgent\\app</workingdirectory>
+  <executable>C:\MindOSAgent\venv\Scripts\python.exe</executable>
+  <arguments>-m lab_app.agent.node_cli run --config C:\ProgramData\MindOSAgent\node.json</arguments>
+  <workingdirectory>C:\MindOSAgent\app</workingdirectory>
   <startmode>Automatic</startmode>
   <onfailure action="restart" delay="10 sec"/>
   <stoptimeout>30 sec</stoptimeout>
-  <logpath>C:\\ProgramData\\MindOSAgent\\logs</logpath>
+  <logpath>C:\ProgramData\MindOSAgent\logs</logpath>
   <log mode="roll-by-size">
     <sizeThreshold>10240</sizeThreshold>
     <keepFiles>8</keepFiles>
