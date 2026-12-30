@@ -178,7 +178,7 @@
 
 ### Windows 使用
 
-在管理员 PowerShell 中，从 Agent Node 源码仓库根目录执行：
+要求 PowerShell 7+。在管理员 PowerShell 中，从 Agent Node 源码仓库根目录执行：
 
 ```powershell
 .\deploy\agent-node\windows\upgrade.ps1 -Source . -Instance <instance>
@@ -228,8 +228,9 @@ sudo ./deploy/agent-node/macos/upgrade.sh \
 - `tests/test_cross_platform_installers.py`：新增升级回滚契约静态检查。
 - `.github/workflows/python-tests.yml`：Windows Runner 解析升级 PowerShell；macOS Runner 执行升级 Shell 语法检查。
 
-最新升级实现提交：`cdd504c0c6b6bf32761b491717a3325a49c674a9`。
-最新 CI 配置提交：`764419afa1937d246490dc67cc4d111407e56b14`。
+升级实现提交：`554e363931af4eb80e3bf1f0ebbe4548c32f7689`（Windows PowerShell 7+ 前置检查）。
+最新回归测试提交：`73c6dc1a892d2c75ce8989c05b4a232078b0bd45`。
+CI 配置提交：`764419afa1937d246490dc67cc4d111407e56b14`。
 
 ### R1-04 验收状态
 
