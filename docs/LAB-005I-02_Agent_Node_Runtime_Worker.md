@@ -145,7 +145,7 @@ stop = threading.Event()
 worker.run_forever(stop)
 ```
 
-同一 Node 安装多个 Runtime 时，建议每个 Runtime 使用独立 worker 进程或独立 worker 实例；每次 claim 只指定一个 runtime_id。每个任务拥有独立 execution_id 和租约 fencing token。
+同一 Node 安装多个 Runtime 时，可以为每个 Runtime 创建独立 worker 实例/进程，但它们必须共享同一个 node_id、node_secret 和当前 instance_id。由一个 Node Supervisor 首先调用 activate_instance；后续 Runtime Worker 设置 activate_on_initialize=False，避免互相轮换 instance_id。每次 claim 只指定一个 runtime_id。每个任务拥有独立 execution_id 和租约 fencing token。
 
 review_handler 必须由管理员配置为受控审核逻辑；没有审核处理器时，review task 会失败，不会假报成功。
 
