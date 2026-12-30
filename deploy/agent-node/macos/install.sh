@@ -47,7 +47,7 @@ if [[ ! -f "$REL/.install-complete" ]]; then
  touch "$REL/.install-complete"
 fi
 chown -R root:wheel "$REL"; chmod -R go-w "$REL"
-TMP="$PREFIX/.current.new"; ln -sfn "releases/$SHA" "$TMP"; mv -h "$TMP" "$PREFIX/current"
+ln -sfn "releases/$SHA" "$PREFIX/current"
 mkdir -p "$APP_SUPPORT/logs"; chown -R "$SERVICE_USER":staff "$APP_SUPPORT/logs"; chmod 0750 "$APP_SUPPORT/logs"
 PYTHON="$PREFIX/current/venv/bin/python"
 cat > "$PLIST" <<EOF
