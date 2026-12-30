@@ -335,3 +335,16 @@ LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实�
 - Node 撤销与 Registry 审计。
 
 设计说明：`docs/LAB-005I-01B_Agent_Node_Enrollment与Runtime注册.md`。HTTPS Node API 和长轮询由 01C 实现。
+
+
+### LAB-005I-01C：HTTPS Agent Node API
+
+新增 `lab_app/agent/agent_node_api.py` 和 `tests/test_agent_node_api.py`：
+- Bearer Node credential + X-Agent-Node-ID 身份认证。
+- tenant/node/instance 从 Registry 派生，禁止请求体选择身份。
+- 一次性 enrollment、实例激活、心跳和 Runtime 报告。
+- 单 Runtime 能力审批后领取任务，避免跨 Runtime 能力混合。
+- 长轮询领取、租约续期、状态读取、执行事件、完成/失败/取消确认。
+- 服务端并发槽位原子预留，心跳不能覆盖槽位计数。
+
+说明：`docs/LAB-005I-01C_HTTPS_Agent_Node_API与任务协议.md`。当前尚未包含 mTLS、Node 安装器、WebSocket、管理 UI 和生产网关配置。
