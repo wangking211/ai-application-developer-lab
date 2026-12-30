@@ -296,3 +296,19 @@ PostgreSQL 后端新增：
 - 新增说明：`docs/LAB-005H-08_交付管理与安全治理.md`。
 
 管理 API 依赖宿主应用注入真实 SSO/OIDC 身份验证与 tenant-scoped RBAC。审计表为应用追加式记录，生产环境还应配置数据库权限与外部不可变审计归档。本阶段没有交付独立 Web 管理前端。
+
+
+## LAB-005I-01 真实研发团队 Agent Node 试点规划
+
+LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实试点，规划文档：
+`docs/LAB-005I-01_真实研发团队AgentNode调度与试点.md`。
+
+核心方向：
+- PostgreSQL 独立 Agent Task Queue（不复用 GitHub Webhook Queue）。
+- Node enrollment、Runtime capability registry、心跳和并发预算。
+- HTTPS 长轮询、任务租约续期、lease fencing 和执行事件协议。
+- 将 LAB-005A 结构化 Artifact 转换为持久化 DAG 任务。
+- 两个 Node 上 Codex/OpenCode 多窗口并行研发，独立 Worktree 和 Sandbox。
+- 故障注入、断点恢复、测试证据和 Draft PR 端到端验收。
+
+首期拆分为 005I-01A 至 005I-01E；先完成任务队列和节点注册，再接入真实 Agent Runtime。
