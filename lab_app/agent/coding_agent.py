@@ -163,9 +163,12 @@ class CodingAgentRunner:
         process = None
         output_parts: list[str] = []
         output_size = 0
+        if cancel_event is not None and cancel_event.is_set():
+            record.status = "cancelled"
+            record.error = "execution cancelled before spawn"
+            record.finished_at = _now()
+            return {**asdict(record), "root_exit_observed": False}
         try:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("execution cancelled before spawn")
             process = subprocess.Popen(
                 argv, cwd=str(worktree), env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

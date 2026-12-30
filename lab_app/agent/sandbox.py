@@ -153,7 +153,10 @@ class ContainerTestRunner:
                 "DOCKER_CONTENT_TRUST": "0",
             }
             if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("execution cancelled before spawn")
+                record.status = "cancelled"
+                record.error = "execution cancelled before spawn"
+                record.finished_at = _now()
+                return {**asdict(record), "root_exit_observed": False}
             process = subprocess.Popen(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, shell=False, env=env,

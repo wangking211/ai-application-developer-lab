@@ -50,10 +50,28 @@ class ExecutionIdentityTests(unittest.TestCase):
         stop = threading.Event()
         stop.set()
         evidence = []
-        with self.assertRaisesRegex(RuntimeError,"before spawn"):
-            runner.run(agent_id="fixture",workspace_id="ws",tenant_id="tenant",prompt="test",
+        with patch("lab_app.agent.coding_agent.subprocess.Popen") as spawn:
+            result = runner.run(agent_id="fixture",workspace_id="ws",tenant_id="tenant",prompt="test",
                        execution_id="b"*32,cancel_event=stop,
                        process_observer=lambda *args:evidence.append(args))
+            spawn.assert_not_called()
+        self.assertEqual(result["status"],"cancelled")
+        self.assertFalse(result["root_exit_observed"])
+        self.assertEqual(evidence,[])
+
+    def test_container_cancelled_before_spawn_preserves_cancelled_contract(self):
+        runner = ContainerTestRunner(self.manager,[TestProfile(
+            "fixture","example.invalid/test@sha256:"+"a"*64,("check",))],engine=sys.executable)
+        stop = threading.Event()
+        stop.set()
+        evidence = []
+        with patch("lab_app.agent.sandbox.subprocess.Popen") as spawn:
+            result = runner.run(profile_id="fixture",workspace_id="ws",tenant_id="tenant",
+                execution_id="d"*32,cancel_event=stop,
+                process_observer=lambda *args:evidence.append(args))
+            spawn.assert_not_called()
+        self.assertEqual(result["status"],"cancelled")
+        self.assertFalse(result["root_exit_observed"])
         self.assertEqual(evidence,[])
 
     def test_container_cli_observation_does_not_claim_container_exit(self):
