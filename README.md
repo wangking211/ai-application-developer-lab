@@ -373,3 +373,18 @@ LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实�
 **重要边界：** 当前 E2E 使用 FakeWorkspaceManager，不代表已在两台真实机器部署，也没有实际运行 Codex/OpenCode CLI。下一阶段 LAB-005I-02 将实现 Node Runtime Agent、真实 CLI 适配、续租/取消、Sandbox 和两台设备部署验收。
 
 文档：`docs/LAB-005I-01E_双AgentNode端到端协议验收.md`。
+
+
+### LAB-005I-02：Agent Node Runtime Worker
+
+新增 `lab_app/agent/agent_node_worker.py`：
+- HTTPS Agent Node API client（urllib，TLS 校验）。
+- Node 激活、Runtime 报告、心跳和长轮询。
+- Node-local Worktree 创建/恢复及 workspace 绑定。
+- CodingAgentRunner / ContainerTestRunner 适配。
+- 执行事件回传、自动续租、取消检测。
+- API 失联时停止写回旧租约并退避重试。
+
+Sandbox runner 增加 cancel_event 和输出回调。文档：`docs/LAB-005I-02_Agent_Node_Runtime_Worker.md`。
+
+当前是可嵌入 Python 服务的 Worker 库，不是已打包的系统服务安装器；真实两台设备、真实 Codex/OpenCode CLI 与 rootless 容器部署仍需单独验收。
