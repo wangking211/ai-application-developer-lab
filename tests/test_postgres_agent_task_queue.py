@@ -1,0 +1,180 @@
+"""PostgreSQL integration tests for LAB-005I-01A Agent Task Queue."""
+import os
+import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+from lab_app.agent.postgres_state_store import PostgresStateStore
+from lab_app.agent.postgres_agent_task_queue import PostgresAgentTaskQueue
+
+
+DSN = os.getenv("LAB_TEST_POSTGRES_DSN")
+
+
+@unittest.skipUnless(DSN, "LAB_TEST_POSTGRES_DSN is not configured")
+class PostgresAgentTaskQueueTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.store = PostgresStateStore(DSN)
+        cls.queue = PostgresAgentTaskQueue(cls.store)
+
+    def setUp(self):
+        self.tenant = "agent-task-test-" + uuid.uuid4().hex
+        self.project = "project-" + uuid.uuid4().hex[:8]
+        self.run = "run-" + uuid.uuid4().hex[:8]
+
+    def enqueue(self, **kwargs):
+        defaults = dict(
+            tenant_id=self.tenant, project_id=self.project, run_id=self.run,
+            task_type="coding", payload={"instruction": "implement unit"},
+            required_capabilities=["coding"], agent_runtime_id="codex",
+        )
+        defaults.update(kwargs)
+        return self.queue.enqueue(**defaults)
+
+    def claim(self, node="node-a", owner=None, capabilities=None, runtimes=None):
+        return self.queue.claim_next(
+            tenant_id=self.tenant, node_id=node,
+            lease_owner_id=owner or ("owner-" + uuid.uuid4().hex),
+            capabilities=capabilities or ["coding", "python"],
+            agent_runtime_ids=runtimes or ["codex"], lease_seconds=30)
+
+    def test_two_nodes_cannot_claim_same_task(self):
+        task = self.enqueue()
+        def claim(node):
+            return self.queue.claim_next(
+                tenant_id=self.tenant, node_id=node, lease_owner_id="owner-" + node,
+                capabilities=["coding"], agent_runtime_ids=["codex"], lease_seconds=30)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(claim, ["node-a", "node-b"]))
+        claimed = [item for item in results if item is not None]
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(claimed[0]["task_id"], task["task_id"])
+        self.assertEqual(claimed[0]["status"], "claimed")
+        self.assertEqual(claimed[0]["attempts"], 1)
+        self.assertEqual(claimed[0]["fencing_token"], 1)
+
+    def test_capability_and_runtime_must_match(self):
+        self.enqueue()
+        self.assertIsNone(self.queue.claim_next(
+            tenant_id=self.tenant, node_id="node-a", lease_owner_id="owner-a",
+            capabilities=["documentation"], agent_runtime_ids=["opencode"]))
+        task = self.claim()
+        self.assertIsNotNone(task)
+
+    def test_dependencies_block_claim_until_parent_succeeds(self):
+        parent = self.enqueue(payload={"instruction": "parent"})
+        child = self.enqueue(payload={"instruction": "child"},
+                             depends_on=[parent["task_id"]])
+        self.assertIsNotNone(self.claim())
+        self.assertIsNone(self.claim(node="node-b"))
+        claimed_parent = self.queue.list_tasks(tenant_id=self.tenant, run_id=self.run)[0]
+        # Find the currently claimed parent independent of query ordering.
+        claimed_parent = next(x for x in self.queue.list_tasks(
+            tenant_id=self.tenant, run_id=self.run) if x["status"] == "claimed")
+        done = self.queue.complete(
+            tenant_id=self.tenant, task_id=claimed_parent["task_id"],
+            node_id="node-a", lease_owner_id=claimed_parent["lease_owner_id"],
+            fencing_token=claimed_parent["fencing_token"], result={"ok": True})
+        self.assertEqual(done["status"], "succeeded")
+        next_task = self.claim(node="node-b")
+        self.assertEqual(next_task["task_id"], child["task_id"])
+
+    def test_stale_owner_is_rejected_after_lease_recovery_and_reclaim(self):
+        task = self.enqueue()
+        first = self.claim()
+        with self.store._connect() as conn:
+            conn.execute("""
+                UPDATE agent_tasks SET lease_until=now()-interval '1 second'
+                WHERE tenant_id=%s AND task_id=%s
+            """, (self.tenant, task["task_id"]))
+        recovered = self.queue.recover_expired_leases(tenant_id=self.tenant)
+        self.assertEqual(recovered[0]["status"], "retry_wait")
+        # Make retry immediately eligible for deterministic test.
+        with self.store._connect() as conn:
+            conn.execute("""
+                UPDATE agent_tasks SET available_at=now()
+                WHERE tenant_id=%s AND task_id=%s
+            """, (self.tenant, task["task_id"]))
+        second = self.claim(node="node-b", owner="owner-node-b")
+        self.assertEqual(second["fencing_token"], first["fencing_token"] + 1)
+        with self.assertRaises(PermissionError):
+            self.queue.renew_lease(
+                tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+                lease_owner_id=first["lease_owner_id"],
+                fencing_token=first["fencing_token"], lease_seconds=30)
+
+    def test_start_complete_and_result_persistence(self):
+        task = self.enqueue()
+        claimed = self.claim()
+        running = self.queue.start(
+            tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"])
+        self.assertEqual(running["status"], "running")
+        done = self.queue.complete(
+            tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"], result={"artifact_id": "a-1"})
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(done["result"]["artifact_id"], "a-1")
+
+    def test_retry_then_dead_letter_after_attempt_budget(self):
+        task = self.enqueue(max_attempts=1)
+        claimed = self.claim()
+        failed = self.queue.fail(
+            tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+            lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"],
+            error_code="AGENT_EXIT_NONZERO", error="process exited with status 1")
+        self.assertEqual(failed["status"], "dead_letter")
+        self.assertEqual(failed["last_error_code"], "AGENT_EXIT_NONZERO")
+
+    def test_cancel_queued_and_running_tasks(self):
+        queued = self.enqueue(payload={"instruction": "cancel queued"})
+        cancelled = self.queue.request_cancel(
+            tenant_id=self.tenant, task_id=queued["task_id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+        running_task = self.enqueue(payload={"instruction": "cancel running"})
+        claimed = self.claim()
+        requested = self.queue.request_cancel(
+            tenant_id=self.tenant, task_id=running_task["task_id"])
+        self.assertEqual(requested["status"], "cancel_requested")
+        with self.assertRaises(PermissionError):
+            self.queue.complete(
+                tenant_id=self.tenant, task_id=running_task["task_id"],
+                node_id="node-a", lease_owner_id=claimed["lease_owner_id"],
+                fencing_token=claimed["fencing_token"], result={"ok": True})
+
+    def test_execution_events_are_idempotent_and_conflicts_rejected(self):
+        task = self.enqueue()
+        event = dict(
+            tenant_id=self.tenant, task_id=task["task_id"],
+            execution_id="exec-1", node_id="node-a", sequence=1,
+            event_type="stdout", payload={"text": "hello"})
+        first = self.queue.append_event(**event)
+        duplicate = self.queue.append_event(**event)
+        self.assertEqual(first["event_id"], duplicate["event_id"])
+        changed = dict(event, payload={"text": "tampered"})
+        with self.assertRaises(ValueError):
+            self.queue.append_event(**changed)
+
+    def test_idempotent_enqueue_returns_existing_task(self):
+        key = "request-" + uuid.uuid4().hex
+        first = self.enqueue(idempotency_key=key)
+        second = self.enqueue(idempotency_key=key)
+        self.assertEqual(first["task_id"], second["task_id"])
+
+    def test_tenant_isolation_for_claim_and_listing(self):
+        task = self.enqueue()
+        other = "other-tenant-" + uuid.uuid4().hex
+        self.assertIsNone(self.queue.claim_next(
+            tenant_id=other, node_id="node-x", lease_owner_id="owner-x",
+            capabilities=["coding"], agent_runtime_ids=["codex"]))
+        self.assertEqual(self.queue.list_tasks(tenant_id=other), [])
+        self.assertEqual(self.queue.list_tasks(tenant_id=self.tenant)[0]["task_id"],
+                         task["task_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()
