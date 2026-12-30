@@ -89,7 +89,7 @@ python -m lab_app.agent.node_cli check --config /etc/mindos-agent/node-a.json
 python -m lab_app.agent.node_cli run --config /etc/mindos-agent/node-a.json
 ```
 
-先以前台方式启动并观察：
+先以前台方式启动并观察。check 命令会检查 OS Keyring 凭据、配置、Git checkout、默认分支、Runtime 可执行文件和 Worktree root 写权限；若 checkout 存在未提交变更，会给出警告，因为 Worktree 从已提交 HEAD 创建，不会自动带入本地未提交内容。
 - Node heartbeat 正常。
 - Runtime 报告并由管理员批准。
 - Node 领取任务后能创建本机 Worktree。
