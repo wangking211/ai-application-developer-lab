@@ -12,8 +12,22 @@ import time
 import uuid
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
+
+
+def _validate_base_url(base_url: str) -> str:
+    if not isinstance(base_url, str):
+        raise ValueError("base_url must be text")
+    parsed = urlsplit(base_url)
+    local_http = parsed.scheme == "http" and parsed.hostname in {
+        "localhost", "127.0.0.1", "::1"
+    }
+    if (parsed.scheme != "https" and not local_http) or not parsed.netloc:
+        raise ValueError("Agent Node API must use HTTPS (HTTP is allowed only for loopback)")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("base_url must not contain credentials, query, or fragment")
+    return base_url.rstrip("/")
 
 
 class NodeApiError(RuntimeError):
@@ -25,15 +39,14 @@ class NodeApiError(RuntimeError):
 class AgentNodeApiClient:
     def __init__(self, *, base_url: str, node_id: str, node_secret: str,
                  timeout_seconds: int = 30):
-        if not isinstance(base_url, str) or not base_url.startswith(("https://", "http://localhost")):
-            raise ValueError("Agent Node API must use HTTPS (HTTP is allowed only for localhost)")
+        base_url = _validate_base_url(base_url)
         if not isinstance(node_id, str) or not node_id.strip():
             raise ValueError("node_id is required")
         if not isinstance(node_secret, str) or not node_secret.strip():
             raise ValueError("node_secret is required")
         if not 1 <= timeout_seconds <= 120:
             raise ValueError("timeout_seconds must be between 1 and 120")
-        self.base_url = base_url.rstrip("/")
+        self.base_url = base_url
         self.node_id = node_id
         self._node_secret = node_secret
         self.timeout_seconds = timeout_seconds
@@ -42,12 +55,11 @@ class AgentNodeApiClient:
     def enroll(*, base_url: str, enrollment_code: str, instance_id: str,
                os_arch: str | None = None, metadata: dict | None = None,
                timeout_seconds: int = 30) -> dict:
-        if not base_url.startswith(("https://", "http://localhost")):
-            raise ValueError("Agent Node API must use HTTPS (HTTP is allowed only for localhost)")
+        base_url = _validate_base_url(base_url)
         body = {"enrollment_code": enrollment_code, "instance_id": instance_id,
                 "os_arch": os_arch, "metadata": metadata or {}}
         request = Request(
-            base_url.rstrip("/") + "/api/agent-nodes/enroll",
+            base_url + "/api/agent-nodes/enroll",
             data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
