@@ -181,7 +181,8 @@ class AgentNodeWorker:
                  test_profile_id: str | None = None,
                  review_handler: Callable[[dict], dict] | None = None,
                  lease_seconds: int = 60, poll_wait_seconds: int = 10,
-                 agent_version: str = "lab-agent-node/0.1"):
+                 agent_version: str = "lab-agent-node/0.1",
+                 activate_on_initialize: bool = True):
         if not 10 <= lease_seconds <= 3600:
             raise ValueError("lease_seconds must be between 10 and 3600")
         if not 0 <= poll_wait_seconds <= 20:
@@ -201,9 +202,11 @@ class AgentNodeWorker:
         self.lease_seconds = lease_seconds
         self.poll_wait_seconds = poll_wait_seconds
         self.agent_version = agent_version
+        self.activate_on_initialize = activate_on_initialize
 
     def initialize(self):
-        self.api.activate(self.instance_id)
+        if self.activate_on_initialize:
+            self.api.activate(self.instance_id)
         self.api.report_runtime(
             instance_id=self.instance_id, runtime_id=self.runtime_id,
             version=self.runtime_version, capabilities=self.capabilities)
