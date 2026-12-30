@@ -46,6 +46,7 @@ class PostgresAgentTaskQueue:
                     max_attempts INTEGER NOT NULL DEFAULT 5,
                     available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     assigned_node_id TEXT,
+                    affinity_node_id TEXT,
                     lease_owner_id TEXT,
                     lease_until TIMESTAMPTZ,
                     fencing_token BIGINT NOT NULL DEFAULT 0,
@@ -59,6 +60,10 @@ class PostgresAgentTaskQueue:
                     finished_at TIMESTAMPTZ,
                     UNIQUE (tenant_id, idempotency_key)
                 )
+            """)
+            conn.execute("""
+                ALTER TABLE agent_tasks
+                ADD COLUMN IF NOT EXISTS affinity_node_id TEXT
             """)
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_agent_tasks_claimable
@@ -379,6 +384,7 @@ class PostgresAgentTaskQueue:
                 row = conn.execute("""
                     SELECT t.* FROM agent_tasks t
                     WHERE t.tenant_id=%s
+                      AND (t.affinity_node_id IS NULL OR t.affinity_node_id=%s)
                       AND t.status IN ('queued','retry_wait')
                       AND t.available_at <= %s
                       AND (t.agent_runtime_id IS NULL OR t.agent_runtime_id = ANY(%s))
@@ -391,7 +397,7 @@ class PostgresAgentTaskQueue:
                       )
                     ORDER BY t.priority DESC,t.created_at ASC
                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
-                """, (tenant_id, now, agent_runtime_ids,
+                """, (tenant_id, node_id, now, agent_runtime_ids,
                       json.dumps(sorted(set(capabilities))))).fetchone()
                 if row is None:
                     return None
@@ -472,6 +478,25 @@ class PostgresAgentTaskQueue:
                       lease_until=NULL,lease_owner_id=NULL,finished_at=now(),updated_at=now()
                     WHERE tenant_id=%s AND task_id=%s RETURNING *
                 """, (result_json, tenant_id, task_id)).fetchone()
+                if current["task_type"] in ("coding", "test") and current["workspace_id"]:
+                    # Dependent coding/test work remains on the Node that owns
+                    # this local Worktree; independent tasks remain schedulable
+                    # on any approved Node.
+                    conn.execute("""
+                        UPDATE agent_tasks child SET
+                          workspace_id=COALESCE(child.workspace_id,%s),
+                          affinity_node_id=COALESCE(child.affinity_node_id,%s),
+                          updated_at=now()
+                        WHERE child.tenant_id=%s AND child.status='queued'
+                          AND child.task_type IN ('coding','test')
+                          AND EXISTS (
+                            SELECT 1 FROM agent_task_dependencies d
+                            WHERE d.tenant_id=child.tenant_id
+                              AND d.task_id=child.task_id
+                              AND d.depends_on_task_id=%s
+                          )
+                    """, (current["workspace_id"], current["assigned_node_id"],
+                          tenant_id, task_id))
         return self._row(row)
 
     def fail(self, *, tenant_id: str, task_id: str, node_id: str,
