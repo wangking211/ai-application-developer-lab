@@ -46,7 +46,7 @@ chmod 600 /etc/mindos-agent/node-a.json
 - `repositories[].repository_id` 必须与服务端授权的 repository_id 一致。
 - `repositories[].local_path` 是 Node 本机已有的 Git checkout，不会由 Server 传输绝对路径。
 - `coding_agent.argv_template` 必须根据本机已安装 CLI 版本核验；不能直接假设 Codex 与 OpenCode 参数一致。
-- capabilities 只声明该 Worker 已配置并准备好执行的能力。没有 Sandbox 时不要声明 test。
+- capabilities 只声明该 Worker 已配置并准备好执行的能力。没有 Sandbox 时不要声明 test；当前 CLI 尚未集成 review_handler，因此不能声明 review。CLI 会对此 fail closed。
 - 测试 Runtime 必须另外配置 Sandbox、digest 固定的镜像和批准的固定 argv。
 - 配置文件禁止存储 node_secret、API key、OAuth token 或其他凭据。
 
