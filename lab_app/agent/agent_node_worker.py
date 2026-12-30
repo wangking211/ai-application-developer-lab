@@ -278,6 +278,10 @@ class AgentNodeWorker:
                     self.api.renew(
                         task_id=task_id, instance_id=self.instance_id,
                         fencing_token=fencing, lease_seconds=self.lease_seconds)
+                    self.api.heartbeat(
+                        instance_id=self.instance_id, agent_version=self.agent_version,
+                        metadata={"runtime_id": self.runtime_id,
+                                  "runtime_version": self.runtime_version})
                     state = self.api.get_task(
                         task_id=task_id, instance_id=self.instance_id,
                         fencing_token=fencing)
