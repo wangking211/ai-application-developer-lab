@@ -66,6 +66,7 @@ POST /api/agent-nodes/tasks/claim
 任务租约 owner 由服务端派生为 `node_id:instance_id`，不接受客户端传入 tenant_id、node_id 或 lease_owner_id。
 
 ### 执行
+- POST /api/agent-nodes/tasks/{task_id}/workspace
 - POST /api/agent-nodes/tasks/{task_id}/start
 - POST /api/agent-nodes/tasks/{task_id}/renew
 - GET /api/agent-nodes/tasks/{task_id}?instance_id=...&fencing_token=...
@@ -74,7 +75,7 @@ POST /api/agent-nodes/tasks/claim
 - POST /api/agent-nodes/tasks/{task_id}/fail
 - POST /api/agent-nodes/tasks/{task_id}/cancelled
 
-所有写操作都要求当前 instance_id 和 fencing_token。队列再次校验 tenant、Node、lease owner、token 与租约有效期。完成、失败或取消确认后释放并发槽位。
+Node 领取 coding/test task 后，先在本地 WorkspaceManager 中创建 Worktree，再调用 workspace API 绑定 workspace_id；Server 只保存 workspace_id，不接收本机文件系统路径。队列再次校验 tenant、Node、lease owner、token 与租约有效期。coding/test task 未绑定 workspace 前不能 start。依赖任务的本地 Worktree 与 affinity_node_id 由父任务完成时传递，保证测试任务回到创建该 Worktree 的 Node 执行。完成、失败或取消确认后释放并发槽位。
 
 GET task 仅允许当前 Node、当前 instance 和当前 fencing token 读取其任务状态及 payload，Node 可用它轮询 cancel_requested。
 
