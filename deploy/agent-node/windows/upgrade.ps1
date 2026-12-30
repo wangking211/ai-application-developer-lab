@@ -55,12 +55,11 @@ try {
   # credential after start; this script verifies service liveness, not API readiness.
   New-Item -ItemType Junction -Path $candidate -Target $release | Out-Null
 
-  if($wasRunning){Stop-Service $serviceName -Force}
-  $deadline=(Get-Date).AddSeconds(20)
-  do { Start-Sleep -Milliseconds 250; $svc=Get-Service $serviceName } while($svc.Status -ne 'Stopped' -and (Get-Date) -lt $deadline)
-  if($svc.Status -ne 'Stopped'){throw 'Service did not stop cleanly.'}
-
   try {
+    if($wasRunning){Stop-Service $serviceName -Force}
+    $deadline=(Get-Date).AddSeconds(20)
+    do { Start-Sleep -Milliseconds 250; $svc=Get-Service $serviceName } while($svc.Status -ne 'Stopped' -and (Get-Date) -lt $deadline)
+    if($svc.Status -ne 'Stopped'){throw 'Service did not stop cleanly.'}
     Rename-Item -Path $current -NewName 'current.rollback'
     Rename-Item -Path $candidate -NewName 'current'
     if($wasRunning){
@@ -78,10 +77,12 @@ try {
   } catch {
     $upgradeError=$_.Exception.Message
     if((Get-Service $serviceName).Status -ne 'Stopped'){Stop-Service $serviceName -Force -ErrorAction SilentlyContinue}
-    if(Test-Path $current){Rename-Item -Path $current -NewName 'current.failed' -ErrorAction SilentlyContinue}
-    if(Test-Path $backup){Rename-Item -Path $backup -NewName 'current' -ErrorAction Stop}
+    if(Test-Path $backup){
+      if(Test-Path $current){Rename-Item -Path $current -NewName 'current.failed' -ErrorAction SilentlyContinue}
+      Rename-Item -Path $backup -NewName 'current' -ErrorAction Stop
+    }
     if($wasRunning){
-      Start-Service $serviceName -ErrorAction Stop
+      if((Get-Service $serviceName).Status -ne 'Running'){Start-Service $serviceName -ErrorAction Stop}
       $deadline=(Get-Date).AddSeconds($HealthTimeoutSeconds)
       do { Start-Sleep -Seconds 1; $svc=Get-Service $serviceName } while($svc.Status -ne 'Running' -and (Get-Date) -lt $deadline)
       if($svc.Status -ne 'Running'){throw "Upgrade failed ($upgradeError); rollback restored old binding but service did not recover."}
