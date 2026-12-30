@@ -34,6 +34,8 @@ jobs:
         run: |
           bash -n deploy/agent-node/linux/install.sh
           bash -n deploy/agent-node/linux/uninstall.sh
+          bash -n deploy/agent-node/macos/install.sh
+          bash -n deploy/agent-node/macos/uninstall.sh
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Run demo
