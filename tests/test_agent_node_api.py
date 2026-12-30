@@ -71,6 +71,9 @@ class FakeQueue:
         self.claim_args = kwargs
         return dict(self.task)
 
+    def assign_claimed_workspace(self, **kwargs):
+        return {"workspace_id": kwargs["workspace_id"], "status": "claimed"}
+
     def start(self, **kwargs):
         return {"status": "running"}
 
@@ -147,6 +150,14 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.registry.reserved, 0)
         self.assertEqual(self.registry.released, 1)
+
+    def test_node_assigns_local_workspace_before_start(self):
+        response = self.client.post("/api/agent-nodes/tasks/task-1/workspace",
+            headers=self.headers, json={
+                "instance_id": "instance-1", "fencing_token": 4,
+                "workspace_id": "node-local-ws-1"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["workspace_id"], "node-local-ws-1")
 
     def test_complete_releases_concurrency_slot(self):
         response = self.client.post("/api/agent-nodes/tasks/task-1/complete",
