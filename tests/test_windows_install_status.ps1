@@ -39,3 +39,7 @@ try {
   }
   if(Test-Path $root){Remove-Item -LiteralPath $root -Recurse -Force}
 }
+
+# The inspected child intentionally returns 2 for the unregistered fixture.
+# A successful harness must reset that expected child exit status for Actions.
+exit 0
