@@ -426,3 +426,14 @@ Linux headless systemd 的 OS Keyring/Secret Service 必须先在目标发行版
 - CI 增加 macOS shell 脚本语法检查。
 
 Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员从官方渠道获取并校验。macOS LaunchDaemon Keychain 非交互访问须先验证。
+
+
+### LAB-005I-05：Codex / OpenCode Runtime 发现
+
+- `python -m lab_app.agent.node_cli discover`：只读探测 Codex、OpenCode CLI 路径和版本。
+- `--runtime codex|opencode` 可单独检查。
+- 不自动安装、不自动登录、不修改配置、不执行任务。
+- 实现：`lab_app/agent/runtime_discovery.py`；测试：`tests/test_runtime_discovery.py`。
+- 说明：`docs/LAB-005I-05_Runtime_自动发现与适配.md`。
+
+后续继续建设版本化 Runtime Adapter 和真实 CLI smoke tests。
