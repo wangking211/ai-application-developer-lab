@@ -41,7 +41,8 @@ if(!(Test-Path $marker)){
  if($LASTEXITCODE -ne 0){throw 'Python compile check failed.'}
  New-Item -ItemType File $marker | Out-Null
 }
-$current="$Root\current";$serviceName="MindOSAgentNode-$Instance"
+$instanceRoot="$Root\instances\$Instance";$current="$instanceRoot\current";$serviceName="MindOSAgentNode-$Instance"
+New-Item -ItemType Directory -Force $instanceRoot | Out-Null
 $serviceExe="$serviceDir\$serviceName.exe";$serviceXml="$serviceDir\$serviceName.xml"
 $oldService=Get-Service $serviceName -ErrorAction SilentlyContinue
 if($oldService){
@@ -63,7 +64,7 @@ $xml=@"
  <executable>$current\venv\Scripts\python.exe</executable>
  <arguments>-m lab_app.agent.node_cli run --config "$nodeConfig"</arguments>
  <workingdirectory>$current</workingdirectory>
- <startmode>Automatic</startmode>
+ <startmode>Manual</startmode>
  <onfailure action="restart" delay="10 sec"/>
  <stoptimeout>30 sec</stoptimeout>
  <logpath>$dataDir\logs</logpath>
