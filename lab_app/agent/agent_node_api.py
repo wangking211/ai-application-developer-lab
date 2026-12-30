@@ -1,0 +1,337 @@
+"""LAB-005I-01C: authenticated HTTPS API for Agent Nodes.
+
+The host application must provide its trusted admin_authorizer. Node identity,
+tenant, and instance are derived from the registry; request bodies never select
+a tenant or node identity.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+
+class EnrollmentRequest(BaseModel):
+    enrollment_code: str = Field(min_length=20, max_length=256)
+    instance_id: str = Field(min_length=1, max_length=256)
+    os_arch: str | None = Field(default=None, max_length=120)
+    metadata: dict = Field(default_factory=dict)
+
+
+class AdminEnrollmentRequest(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=256)
+    display_name: str = Field(min_length=1, max_length=120)
+    ttl_seconds: int = Field(default=600, ge=60, le=3600)
+    max_concurrency: int = Field(default=2, ge=1, le=32)
+
+
+class InstanceRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+
+
+class HeartbeatRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+    current_concurrency: int = Field(ge=0, le=32)
+    agent_version: str | None = Field(default=None, max_length=100)
+    metadata: dict = Field(default_factory=dict)
+
+
+class RuntimeReportRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+    runtime_id: str = Field(min_length=1, max_length=120)
+    version: str = Field(min_length=1, max_length=100)
+    capabilities: list[str] = Field(default_factory=list, max_length=100)
+
+
+class ClaimRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+    runtime_ids: list[str] = Field(min_length=1, max_length=10)
+    wait_seconds: int = Field(default=0, ge=0, le=20)
+
+
+class TaskLeaseRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+    fencing_token: int = Field(ge=1)
+    lease_seconds: int = Field(default=60, ge=5, le=3600)
+
+
+class TaskEventRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+    fencing_token: int = Field(ge=1)
+    execution_id: str = Field(min_length=1, max_length=256)
+    sequence: int = Field(ge=0)
+    event_type: str = Field(min_length=1, max_length=100)
+    payload: dict = Field(default_factory=dict)
+
+
+class TaskCompleteRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+    fencing_token: int = Field(ge=1)
+    result: dict = Field(default_factory=dict)
+
+
+class TaskFailRequest(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=256)
+    fencing_token: int = Field(ge=1)
+    error_code: str = Field(min_length=1, max_length=100)
+    error: str = Field(default="", max_length=2000)
+    retry_delay_seconds: int | None = Field(default=None, ge=0, le=86400)
+
+
+def _http_error(exc: Exception):
+    if isinstance(exc, PermissionError):
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if isinstance(exc, KeyError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    raise exc
+
+
+def _principal_actor(principal: Any) -> str:
+    if not isinstance(principal, dict):
+        raise HTTPException(status_code=403, detail="trusted admin principal required")
+    actor = principal.get("sub") or principal.get("user_id")
+    if not isinstance(actor, str) or not actor.strip():
+        raise HTTPException(status_code=403, detail="admin actor identity required")
+    return actor.strip()
+
+
+def install_agent_node_api(app: FastAPI, *, registry, task_queue,
+                           admin_authorizer=None, prefix: str = "/api") -> None:
+    """Mount Node API and optional tenant-scoped admin enrollment endpoint."""
+    router = APIRouter(prefix=prefix)
+    bearer = HTTPBearer(auto_error=False)
+
+    def authenticated_node(
+        node_id: str = Header(..., alias="X-Agent-Node-ID"),
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    ):
+        if credentials is None or credentials.scheme.lower() != "bearer":
+            raise HTTPException(status_code=401, detail="Agent Node bearer credential required")
+        try:
+            return registry.authenticate_node(
+                node_id=node_id, node_secret=credentials.credentials)
+        except Exception as exc:
+            _http_error(exc)
+
+    def check_instance(node: dict, instance_id: str):
+        if node.get("instance_id") != instance_id:
+            raise HTTPException(status_code=403, detail="stale Agent Node instance")
+
+    def lease_owner(node: dict, instance_id: str) -> str:
+        check_instance(node, instance_id)
+        return f'{node["node_id"]}:{instance_id}'
+
+    @router.post("/agent-nodes/enroll")
+    def enroll(request: EnrollmentRequest):
+        try:
+            return registry.consume_enrollment(
+                enrollment_code=request.enrollment_code,
+                instance_id=request.instance_id,
+                os_arch=request.os_arch, metadata=request.metadata)
+        except Exception as exc:
+            _http_error(exc)
+
+    if admin_authorizer is not None:
+        @router.post("/admin/agent-nodes/enrollments")
+        def create_enrollment(request: AdminEnrollmentRequest,
+                              principal=Depends(admin_authorizer)):
+            actor = _principal_actor(principal)
+            is_platform_admin = principal.get("is_platform_admin") is True
+            allowed = principal.get("tenant_ids")
+            if not isinstance(allowed, (list, tuple, set)):
+                allowed = [principal.get("tenant_id")]
+            if not is_platform_admin and request.tenant_id not in allowed:
+                raise HTTPException(status_code=403, detail="tenant enrollment access denied")
+            try:
+                return registry.create_enrollment(
+                    tenant_id=request.tenant_id, display_name=request.display_name,
+                    created_by=actor, ttl_seconds=request.ttl_seconds,
+                    max_concurrency=request.max_concurrency)
+            except Exception as exc:
+                _http_error(exc)
+
+    @router.post("/agent-nodes/instance/activate")
+    def activate_instance(request: InstanceRequest, node=Depends(authenticated_node)):
+        try:
+            return registry.activate_instance(
+                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                instance_id=request.instance_id)
+        except NameError:
+            # The route body never contains credentials; use the authenticated header token.
+            raise HTTPException(status_code=500, detail="Node credential dependency is not configured")
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.post("/agent-nodes/heartbeat")
+    def heartbeat(request: HeartbeatRequest, node=Depends(authenticated_node)):
+        check_instance(node, request.instance_id)
+        try:
+            return registry.heartbeat(
+                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                instance_id=request.instance_id,
+                current_concurrency=request.current_concurrency,
+                agent_version=request.agent_version, metadata=request.metadata)
+        except NameError:
+            raise HTTPException(status_code=500, detail="Node credential dependency is not configured")
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.post("/agent-nodes/runtimes/report")
+    def report_runtime(request: RuntimeReportRequest, node=Depends(authenticated_node)):
+        check_instance(node, request.instance_id)
+        try:
+            return registry.report_runtime(
+                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                instance_id=request.instance_id, runtime_id=request.runtime_id,
+                version=request.version, capabilities=request.capabilities)
+        except NameError:
+            raise HTTPException(status_code=500, detail="Node credential dependency is not configured")
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.post("/agent-nodes/tasks/claim")
+    def claim_task(request: ClaimRequest, node=Depends(authenticated_node)):
+        check_instance(node, request.instance_id)
+        owner = lease_owner(node, request.instance_id)
+        approved = registry.list_approved_runtimes(
+            tenant_id=node["tenant_id"], node_id=node["node_id"])
+        approved_by_id = {item["runtime_id"]: item for item in approved}
+        if any(runtime_id not in approved_by_id for runtime_id in request.runtime_ids):
+            raise HTTPException(status_code=403, detail="requested Runtime is not approved")
+        approved_caps = set()
+        for runtime_id in request.runtime_ids:
+            item = approved_by_id[runtime_id]
+            if item["approved_version"] != item["version"]:
+                raise HTTPException(status_code=403, detail="Runtime approval is stale")
+            approved_caps.update(item["approved_capabilities"])
+        if not registry.reserve_slot(
+                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                instance_id=request.instance_id):
+            raise HTTPException(status_code=429, detail="Agent Node concurrency limit reached")
+        try:
+            deadline = time.monotonic() + request.wait_seconds
+            task = None
+            while True:
+                task = task_queue.claim_next(
+                    tenant_id=node["tenant_id"], node_id=node["node_id"],
+                    lease_owner_id=owner, capabilities=sorted(approved_caps),
+                    agent_runtime_ids=request.runtime_ids, lease_seconds=60)
+                if task is not None or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+            if task is None:
+                registry.release_slot(
+                    node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                    instance_id=request.instance_id)
+            return {"task": task}
+        except Exception:
+            registry.release_slot(
+                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                instance_id=request.instance_id)
+            raise
+
+    @router.post("/agent-nodes/tasks/{task_id}/start")
+    def start_task(task_id: str, request: TaskLeaseRequest,
+                   node=Depends(authenticated_node)):
+        owner = lease_owner(node, request.instance_id)
+        try:
+            return task_queue.start(
+                tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
+                lease_owner_id=owner, fencing_token=request.fencing_token)
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.post("/agent-nodes/tasks/{task_id}/renew")
+    def renew_task(task_id: str, request: TaskLeaseRequest,
+                   node=Depends(authenticated_node)):
+        owner = lease_owner(node, request.instance_id)
+        try:
+            return task_queue.renew_lease(
+                tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
+                lease_owner_id=owner, fencing_token=request.fencing_token,
+                lease_seconds=request.lease_seconds)
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.get("/agent-nodes/tasks/{task_id}")
+    def get_task(task_id: str, instance_id: str = Query(..., min_length=1, max_length=256),
+                 fencing_token: int = Query(..., ge=1), node=Depends(authenticated_node)):
+        owner = lease_owner(node, instance_id)
+        try:
+            task = task_queue.get_task(tenant_id=node["tenant_id"], task_id=task_id)
+            if (task["assigned_node_id"] != node["node_id"]
+                    or task["lease_owner_id"] != owner
+                    or task["fencing_token"] != fencing_token):
+                raise PermissionError("task is not owned by this Node lease")
+            return task
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.post("/agent-nodes/tasks/{task_id}/events")
+    def append_task_event(task_id: str, request: TaskEventRequest,
+                          node=Depends(authenticated_node)):
+        owner = lease_owner(node, request.instance_id)
+        try:
+            return task_queue.append_event(
+                tenant_id=node["tenant_id"], task_id=task_id,
+                execution_id=request.execution_id, node_id=node["node_id"],
+                lease_owner_id=owner, fencing_token=request.fencing_token,
+                sequence=request.sequence, event_type=request.event_type,
+                payload=request.payload)
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.post("/agent-nodes/tasks/{task_id}/complete")
+    def complete_task(task_id: str, request: TaskCompleteRequest,
+                      node=Depends(authenticated_node)):
+        owner = lease_owner(node, request.instance_id)
+        try:
+            result = task_queue.complete(
+                tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
+                lease_owner_id=owner, fencing_token=request.fencing_token,
+                result=request.result)
+            registry.release_slot(
+                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                instance_id=request.instance_id)
+            return result
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.post("/agent-nodes/tasks/{task_id}/fail")
+    def fail_task(task_id: str, request: TaskFailRequest,
+                  node=Depends(authenticated_node)):
+        owner = lease_owner(node, request.instance_id)
+        try:
+            result = task_queue.fail(
+                tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
+                lease_owner_id=owner, fencing_token=request.fencing_token,
+                error_code=request.error_code, error=request.error,
+                retry_delay_seconds=request.retry_delay_seconds)
+            registry.release_slot(
+                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                instance_id=request.instance_id)
+            return result
+        except Exception as exc:
+            _http_error(exc)
+
+    @router.post("/agent-nodes/tasks/{task_id}/cancelled")
+    def acknowledge_cancel(task_id: str, request: TaskLeaseRequest,
+                           node=Depends(authenticated_node)):
+        owner = lease_owner(node, request.instance_id)
+        try:
+            result = task_queue.acknowledge_cancel(
+                tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
+                lease_owner_id=owner, fencing_token=request.fencing_token)
+            registry.release_slot(
+                node_id=node["node_id"], node_secret=_node_secret_from_request_placeholder,
+                instance_id=request.instance_id)
+            return result
+        except Exception as exc:
+            _http_error(exc)
+
+    app.include_router(router)
