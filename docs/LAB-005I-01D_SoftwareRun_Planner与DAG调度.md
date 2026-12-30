@@ -82,9 +82,11 @@ approved = planner.approve_plan(
 
 schedule_approved_run 要求：
 - SoftwareRun 已处于 approved_for_workspace。
-- repository_id 在 WorkspaceManager 注册。
+- repository_id 在可信仓库注册表中。
 - 仓库 tenant 和 project 与 SoftwareRun 一致。
 - 使用已审核的 target_branch。
+
+这里的 WorkspaceManager 仅用于服务端验证仓库登记和项目归属，不创建 Worktree。Planner 将 repository_id、target_branch 和任务内容写入任务 payload。执行节点必须在本地预先注册同一个 repository_id，并在领取任务后创建 Worktree。
 
 Planner 将开发工作项映射为 coding task，将测试用例映射为 test task，并生成最终 quality-review task：
 - coding task 之间按 work_item.depends_on 建立依赖。
@@ -92,11 +94,11 @@ Planner 将开发工作项映射为 coding task，将测试用例映射为 test 
 - quality-review task 依赖全部 test task（无测试任务时依赖 coding tasks）。
 - coding task 使用 coding capability；test 使用 test；quality-review 使用 review。
 
-每个 coding task 创建独立 Worktree；对应 test task 复用该 Worktree，但由 DAG 保证在 coding 成功后执行。不同 coding task 不共享可写目录。
+任务领取后，执行 Node 在本机为 coding task 创建独立 Worktree，并通过带租约与 Fencing Token 的 API 将 workspace_id 绑定到任务，再启动 Agent。对应 test task 在 coding 成功后自动继承该 workspace_id 和 affinity_node_id，只能由同一 Node 领取，从而复用本机 Worktree。不同独立 coding task 不共享可写目录。
 
-任务批次先以未来 available_at 暂存。所有 Worktree 成功创建并绑定到任务后，Planner 在同一数据库事务中将 SoftwareRun 设为 queued 并激活整个任务批次，防止 Node 在工作区未准备好时提前领取任务。
+任务批次在 SoftwareRun 和 Artifact 持久化后统一激活。Node 领取 coding task 后创建本地工作区；在 workspace_id 成功绑定前，coding/test task 不允许进入 running 状态。
 
-若 Workspace 创建失败，队列中尚未执行的任务会取消，SoftwareRun 标记 failed，并尝试清理已创建的 Worktree。清理失败需人工核查。
+若 Node 本地 Worktree 创建失败，Node 应将任务标记失败并按重试策略处理；不可把本机路径上传给 Server。
 
 ## 6. 进度与失败传播
 
@@ -133,7 +135,7 @@ python -m unittest discover -s tests -v
 
 - LAB-005A 的团队产物仍由当前固定 Python Handler 生成；本模块不声称它们已由真实 LLM Agent 生成。
 - 任务调度与状态持久化已具备；真实 Codex/OpenCode 执行仍依赖 Node 部署、Runtime 审批和 Sandbox 环境。
-- WorkspaceManager 的仓库注册必须由可信管理员完成。
+- WorkspaceManager 的仓库注册必须由可信管理员在 Server 与每个执行 Node 分别完成；同一 repository_id 必须映射到各自受控的本地 checkout。
 - 本模块不自动 merge、release 或 deploy。
 - 当前是教学/试点实现，生产迁移仍需正式 schema migration、数据库权限和恢复演练。
 
