@@ -322,3 +322,16 @@ LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实�
 - `docs/LAB-005I-01A_PostgreSQL_Agent_Task_Queue.md`
 
 支持原子领取、租约续期、Fencing Token、依赖门禁、重试退避、取消确认、租约回收、幂等执行事件和租户隔离。Node 身份注册与 HTTP 接入尚未包含，分别由 01B/01C 实现。
+
+
+### LAB-005I-01B：Agent Node Registry
+
+新增 `lab_app/agent/postgres_agent_node_registry.py` 与 `tests/test_postgres_agent_node_registry.py`：
+- 一次性 enrollment code（仅存 hash）和短时有效注册。
+- 稳定 node_id、单次签发的高熵 node_secret、进程级 instance_id。
+- Node 心跳、并发上限和实例切换 fencing。
+- Agent Runtime 版本/能力上报，默认不可信。
+- 管理员批准能力白名单；版本或能力变化自动撤销旧批准。
+- Node 撤销与 Registry 审计。
+
+设计说明：`docs/LAB-005I-01B_Agent_Node_Enrollment与Runtime注册.md`。HTTPS Node API 和长轮询由 01C 实现。
