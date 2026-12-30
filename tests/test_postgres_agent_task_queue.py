@@ -142,10 +142,12 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
                 UPDATE agent_tasks SET lease_until=now()-interval '1 second'
                 WHERE tenant_id=%s AND task_id=%s
             """, (self.tenant, task["task_id"]))
-        self.queue.recover_expired_leases(tenant_id=self.tenant)
+        recovered = self.queue.recover_expired_leases(tenant_id=self.tenant)
+        self.assertEqual(recovered[0]["status"], "retry_wait")
+        self.assertEqual(recovered[0]["affinity_node_id"], "node-a")
         with self.store._connect() as conn:
             conn.execute("""
-                UPDATE agent_tasks SET available_at=now()
+                UPDATE agent_tasks SET available_at=now()-interval '1 second'
                 WHERE tenant_id=%s AND task_id=%s
             """, (self.tenant, task["task_id"]))
         self.assertIsNone(self.queue.claim_next(
