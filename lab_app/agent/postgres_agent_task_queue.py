@@ -248,6 +248,8 @@ class PostgresAgentTaskQueue:
             deps = list(dict.fromkeys(x.strip() for x in deps))
             if key in deps:
                 raise ValueError("task cannot depend on itself")
+            if task_type in ("coding", "test") and len(deps) > 1:
+                raise ValueError("coding/test tasks may have at most one workspace predecessor")
             priority = item.get("priority", 0)
             max_attempts = item.get("max_attempts", 5)
             if not isinstance(priority, int) or not -100 <= priority <= 100:
