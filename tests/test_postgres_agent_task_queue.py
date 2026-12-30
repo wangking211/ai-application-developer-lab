@@ -39,6 +39,48 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
             capabilities=capabilities or ["coding", "python"],
             agent_runtime_ids=runtimes or ["codex"], lease_seconds=30)
 
+    def test_enqueue_batch_is_atomic_and_respects_dag_dependencies(self):
+        batch = self.queue.enqueue_batch(
+            tenant_id=self.tenant, project_id=self.project, run_id=self.run,
+            tasks=[
+                {"task_key": "code-1", "task_type": "coding",
+                 "payload": {"instruction": "implement feature"},
+                 "required_capabilities": ["coding"], "agent_runtime_id": "codex"},
+                {"task_key": "test-1", "task_type": "test",
+                 "payload": {"instruction": "test feature"},
+                 "required_capabilities": ["test"], "agent_runtime_id": "codex",
+                 "depends_on": ["code-1"]},
+            ])
+        self.assertEqual(len(batch), 2)
+        code_task = next(x for x in batch if x["task_key"] == "code-1")
+        test_task = next(x for x in batch if x["task_key"] == "test-1")
+        claimed = self.queue.claim_next(
+            tenant_id=self.tenant, node_id="node-a", lease_owner_id="owner-a",
+            capabilities=["coding", "test"], agent_runtime_ids=["codex"])
+        self.assertEqual(claimed["task_id"], code_task["task_id"])
+        completed = self.queue.complete(
+            tenant_id=self.tenant, task_id=claimed["task_id"], node_id="node-a",
+            lease_owner_id="owner-a", fencing_token=claimed["fencing_token"],
+            result={"ok": True})
+        self.assertEqual(completed["status"], "succeeded")
+        next_task = self.queue.claim_next(
+            tenant_id=self.tenant, node_id="node-b", lease_owner_id="owner-b",
+            capabilities=["coding", "test"], agent_runtime_ids=["codex"])
+        self.assertEqual(next_task["task_id"], test_task["task_id"])
+
+    def test_enqueue_batch_rejects_cycles_without_partial_rows(self):
+        with self.assertRaises(ValueError):
+            self.queue.enqueue_batch(
+                tenant_id=self.tenant, project_id=self.project, run_id=self.run,
+                tasks=[
+                    {"task_key": "a", "task_type": "coding", "payload": {},
+                     "depends_on": ["b"]},
+                    {"task_key": "b", "task_type": "test", "payload": {},
+                     "depends_on": ["a"]},
+                ])
+        self.assertEqual(self.queue.list_tasks(
+            tenant_id=self.tenant, run_id=self.run), [])
+
     def test_two_nodes_cannot_claim_same_task(self):
         task = self.enqueue()
         def claim(node):
