@@ -145,6 +145,11 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
                 tenant_id=self.tenant, task_id=running_task["task_id"],
                 node_id="node-a", lease_owner_id=claimed["lease_owner_id"],
                 fencing_token=claimed["fencing_token"], result={"ok": True})
+        confirmed = self.queue.acknowledge_cancel(
+            tenant_id=self.tenant, task_id=running_task["task_id"],
+            node_id="node-a", lease_owner_id=claimed["lease_owner_id"],
+            fencing_token=claimed["fencing_token"])
+        self.assertEqual(confirmed["status"], "cancelled")
 
     def test_execution_events_are_idempotent_and_conflicts_rejected(self):
         task = self.enqueue()
