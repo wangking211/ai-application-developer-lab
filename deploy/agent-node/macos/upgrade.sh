@@ -41,7 +41,23 @@ FAILED_LINK="$INSTANCE_ROOT/current.failed"
 OLD_TARGET="$(readlink "$CURRENT")"
 WAS_RUNNING=0
 if launchctl print "$LABEL" >/dev/null 2>&1; then WAS_RUNNING=1; fi
-cleanup(){ rm -f "$TMP_LINK"; rmdir "$LOCK" 2>/dev/null || true; }
+ROLLBACK_ARMED=0
+cleanup(){
+  local rc=$?
+  if [[ "$ROLLBACK_ARMED" == "1" && -L "$BACKUP_LINK" ]]; then
+    echo "Interrupted upgrade detected; restoring previous release binding."
+    launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+    rm -f "$CURRENT"
+    mv "$BACKUP_LINK" "$CURRENT"
+    ROLLBACK_ARMED=0
+    if [[ "$WAS_RUNNING" == "1" ]]; then
+      launchctl bootstrap system "$PLIST" || echo "WARNING: previous binding restored but LaunchDaemon bootstrap failed."
+    fi
+  fi
+  rm -f "$TMP_LINK"
+  rmdir "$LOCK" 2>/dev/null || true
+  return "$rc"
+}
 trap cleanup EXIT
 
 if [[ -e "$BACKUP_LINK" || -e "$FAILED_LINK" ]]; then
@@ -79,14 +95,15 @@ fi
 
 ln -s "../../releases/$SHA" "$TMP_LINK"
 mv "$CURRENT" "$BACKUP_LINK"
+ROLLBACK_ARMED=1
 mv "$TMP_LINK" "$CURRENT"
-ROLLBACK_NEEDED=1
 recover(){
   local reason="$1"
   echo "Upgrade failed: $reason; restoring previous release binding."
   launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
   rm -f "$CURRENT"
   if [[ -L "$BACKUP_LINK" ]]; then mv "$BACKUP_LINK" "$CURRENT"; fi
+  ROLLBACK_ARMED=0
   if [[ "$WAS_RUNNING" == "1" ]]; then
     launchctl bootstrap system "$PLIST"
     local i
@@ -122,4 +139,8 @@ if [[ "$WAS_RUNNING" == "1" ]]; then
   fi
 fi
 rm -f "$BACKUP_LINK"
+ROLLBACK_ARMED=0
+if [[ "$WAS_RUNNING" != "1" ]]; then
+  echo "Instance was not loaded before upgrade; only the release binding was updated. Start it and verify Node heartbeat separately."
+fi
 echo "Upgrade succeeded: instance=$INSTANCE release=$SHA previous=$OLD_TARGET"
