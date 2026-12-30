@@ -402,3 +402,6 @@ Sandbox runner 增加 cancel_event 和输出回调。文档：`docs/LAB-005I-02_
 安装与运维说明：`docs/LAB-005I-03_Agent_Node_安装与运维.md`。
 
 **部署边界：** 当前已提交跨平台 CLI 和服务模板，尚未声称真实 Windows/macOS/Linux 设备部署完成。目标机器仍需验证 Keyring 后端、Runtime CLI 参数/认证、容器引擎与服务权限。
+
+
+**Node preflight / doctor:** `python -m lab_app.agent.node_cli check --config <node.json>` now validates the local credential backend, registered Git repositories/default branches, Runtime executable configuration and workspace-root write access. It warns when a repository checkout contains uncommitted changes.
