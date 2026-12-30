@@ -6,6 +6,7 @@ param(
   [int]$HealthTimeoutSeconds=30
 )
 $ErrorActionPreference='Stop'
+if($PSVersionTable.PSVersion.Major -lt 7){throw 'PowerShell 7 or later is required for reliable Junction target inspection.'}
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run elevated.'}
 $Source=(Resolve-Path $Source).Path
