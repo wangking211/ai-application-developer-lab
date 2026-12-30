@@ -126,7 +126,7 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
         self.assertEqual(len(manager.created), 2)
         for index in range(2):
             task = self.queue.claim_next(
-                tenant_id=run["tenant_id"], node_id="node-test",
+                tenant_id=run["tenant_id"], node_id="node-code",
                 lease_owner_id="owner-test-" + str(index),
                 capabilities=["test"], agent_runtime_ids=["codex"])
             self.assertIsNotNone(task)
@@ -135,15 +135,15 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
             workspace_id = workspace_by_coding_task[dependency["depends_on_task_id"]]
             self.queue.assign_claimed_workspace(
                 tenant_id=run["tenant_id"], task_id=task["task_id"],
-                node_id="node-test", lease_owner_id=task["lease_owner_id"],
+                node_id="node-code", lease_owner_id=task["lease_owner_id"],
                 fencing_token=task["fencing_token"], workspace_id=workspace_id)
             self.queue.start(
                 tenant_id=run["tenant_id"], task_id=task["task_id"],
-                node_id="node-test", lease_owner_id=task["lease_owner_id"],
+                node_id="node-code", lease_owner_id=task["lease_owner_id"],
                 fencing_token=task["fencing_token"])
             self.queue.complete(
                 tenant_id=run["tenant_id"], task_id=task["task_id"],
-                node_id="node-test", lease_owner_id=task["lease_owner_id"],
+                node_id="node-code", lease_owner_id=task["lease_owner_id"],
                 fencing_token=task["fencing_token"], result={"tests_passed": True})
         final_review = self.queue.claim_next(
             tenant_id=run["tenant_id"], node_id="node-review",
