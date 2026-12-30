@@ -21,6 +21,7 @@ from lab_app.agent.coding_agent import AgentCommandConfig, CodingAgentRunner
 from lab_app.agent.sandbox import ContainerTestRunner, TestProfile
 from lab_app.agent.state_store import SQLiteStateStore
 from lab_app.agent.workspace import WorkspaceManager
+from lab_app.agent.runtime_discovery import discover_all
 
 SERVICE_NAME = "mindos-agent-node"
 
@@ -266,6 +267,8 @@ def run(config_path: str) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="mindos-agent-node")
     sub = parser.add_subparsers(dest="command", required=True)
+    discover_parser = sub.add_parser("discover", help="detect installed Codex and OpenCode CLIs without running tasks")
+    discover_parser.add_argument("--runtime", choices=("codex", "opencode", "all"), default="all")
     enroll_parser = sub.add_parser("enroll", help="enroll this machine using a one-time code")
     enroll_parser.add_argument("--config", required=True)
     secret_set_parser = sub.add_parser("secret-set", help="store a Runtime secret in the OS credential store")
@@ -278,7 +281,10 @@ def main(argv=None) -> int:
     check_parser.add_argument("--config", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "enroll":
+        if args.command == "discover":
+            runtime_ids = ("codex", "opencode") if args.runtime == "all" else (args.runtime,)
+            print(json.dumps(discover_all(runtime_ids), ensure_ascii=False, indent=2))
+        elif args.command == "enroll":
             print(json.dumps(enroll(args.config), ensure_ascii=False, indent=2))
         elif args.command == "secret-set":
             secret = getpass.getpass("Runtime secret (input hidden): ")
