@@ -92,6 +92,8 @@ def enroll(config_path: str) -> dict:
     path, config = _load_config(config_path)
     if config.get("node_id"):
         raise ValueError("this configuration is already enrolled; revoke it before re-enrollment")
+    # Preflight the secure credential backend before consuming the one-time code.
+    store = OSSecretStore()
     code = getpass.getpass("One-time MindOS enrollment code: ").strip()
     if not code:
         raise ValueError("enrollment code is required")
@@ -104,11 +106,16 @@ def enroll(config_path: str) -> dict:
     secret = registration.get("node_secret")
     if not isinstance(node, dict) or not node.get("node_id") or not isinstance(secret, str):
         raise RuntimeError("enrollment response did not contain Node credentials")
-    store = OSSecretStore()
     store.set(node["node_id"], secret)
     config["node_id"] = node["node_id"]
     config["instance_id"] = instance_id
-    _save_config(path, config)
+    try:
+        _save_config(path, config)
+    except Exception:
+        store.delete(node["node_id"])
+        raise RuntimeError(
+            "Node enrollment succeeded but local configuration could not be saved; "
+            "ask an administrator to revoke the new Node credential before retrying")
     return {"node_id": node["node_id"], "instance_id": instance_id,
             "credential_store": "OS keyring", "secret_written_to_config": False}
 
