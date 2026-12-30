@@ -33,7 +33,8 @@ if "node_secret" in d or "password" in d: raise SystemExit("Do not store credent
 PY
 mkdir -p "$PREFIX/releases" "$APP_SUPPORT"
 CFG="$APP_SUPPORT/$INSTANCE.json"
-if [[ ! -f "$CFG" ]]; then install -o root -g wheel -m 0660 "$CONFIG" "$CFG"; else echo "Preserving existing config: $CFG"; fi
+if [[ ! -f "$CFG" ]]; then install -o "$SERVICE_USER" -g staff -m 0600 "$CONFIG" "$CFG"; else echo "Preserving existing config: $CFG"; chown "$SERVICE_USER":staff "$CFG"; chmod 0600 "$CFG"; fi
+chown "$SERVICE_USER":staff "$APP_SUPPORT"; chmod 0750 "$APP_SUPPORT"
 SHA="$(git -C "$SOURCE" rev-parse --short=12 HEAD 2>/dev/null || date -u +%Y%m%d%H%M%S)"
 REL="$PREFIX/releases/$SHA"
 if [[ ! -f "$REL/.install-complete" ]]; then
