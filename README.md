@@ -312,3 +312,13 @@ LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实�
 - 故障注入、断点恢复、测试证据和 Draft PR 端到端验收。
 
 首期拆分为 005I-01A 至 005I-01E；先完成任务队列和节点注册，再接入真实 Agent Runtime。
+
+
+### LAB-005I-01A：PostgreSQL Agent Task Queue
+
+实现独立于 GitHub Webhook 的 Agent 研发任务队列：
+- `lab_app/agent/postgres_agent_task_queue.py`
+- `tests/test_postgres_agent_task_queue.py`
+- `docs/LAB-005I-01A_PostgreSQL_Agent_Task_Queue.md`
+
+支持原子领取、租约续期、Fencing Token、依赖门禁、重试退避、取消确认、租约回收、幂等执行事件和租户隔离。Node 身份注册与 HTTP 接入尚未包含，分别由 01B/01C 实现。
