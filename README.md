@@ -348,3 +348,16 @@ LAB-005H 交付治理基础已完成。下一阶段转入双 Agent Node 真实�
 - 服务端并发槽位原子预留，心跳不能覆盖槽位计数。
 
 说明：`docs/LAB-005I-01C_HTTPS_Agent_Node_API与任务协议.md`。当前尚未包含 mTLS、Node 安装器、WebSocket、管理 UI 和生产网关配置。
+
+
+### LAB-005I-01D：SoftwareRun Planner 与 DAG 调度
+
+新增 `lab_app/agent/postgres_software_run_planner.py` 与 `tests/test_postgres_software_run_planner.py`：
+- 持久化 LAB-005A SoftwareRun 与六类 Artifact。
+- 独立计划审批、Artifact SHA-256 完整性验证。
+- 计划批准后按开发工作项/测试用例构建 DAG。
+- 每个 coding task 创建独立 Worktree，对应测试任务复用该工作区。
+- 任务批次先暂存，Worktree 全部就绪后原子激活。
+- 失败依赖递归传播，任务完成后进入独立代码变更审核门禁。
+
+文档：`docs/LAB-005I-01D_SoftwareRun_Planner与DAG调度.md`。本阶段不自动合并、发布或部署。
