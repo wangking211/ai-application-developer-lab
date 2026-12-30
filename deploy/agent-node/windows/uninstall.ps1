@@ -10,6 +10,7 @@ New-Item -ItemType Directory -Force $Root | Out-Null
 $lock=[IO.File]::Open("$Root\lifecycle.lock",[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
 try {
 $name="MindOSAgentNode-$Instance";$serviceDir="$Root\service";$exe="$serviceDir\$name.exe";$instanceRoot="$Root\instances\$Instance"
+if(Get-Item -LiteralPath "$instanceRoot\upgrade.pending.json" -Force -ErrorAction SilentlyContinue){throw "Pending upgrade journal; inspect before uninstall."}
 foreach($suffix in @('rollback','next','failed')){
  if(Get-Item -LiteralPath "$instanceRoot\current.$suffix" -Force -ErrorAction SilentlyContinue){throw 'Pending upgrade recovery artifact; inspect before uninstall.'}
 }
@@ -29,3 +30,4 @@ Write-Host 'Removed selected service registration.'
 Write-Host "Preserved: $env:ProgramData\MindOSAgent\$Instance.json, Windows Credential Manager entries,"
 Write-Host '           Node state/worktrees and registered Git checkouts. Review and remove separately if intended.'
 } finally { $lock.Dispose() }
+

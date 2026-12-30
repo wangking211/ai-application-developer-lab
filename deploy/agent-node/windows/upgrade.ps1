@@ -34,6 +34,7 @@ try {
   if($LASTEXITCODE -ne 0 -or (Resolve-Path $top).Path -ne $Source){throw 'Source must be the Git checkout root.'}
   $cfg="$env:ProgramData\MindOSAgent\$Instance.json"
   if(!(Test-Path -LiteralPath $cfg -PathType Leaf)){throw "Instance config missing: $cfg"}
+  if(Get-Item -LiteralPath "$instanceRoot\upgrade.pending.json" -Force -ErrorAction SilentlyContinue){throw "Pending upgrade journal; run read-only repair planner."}
   foreach($suffix in @('rollback','next','failed')){
     if(Get-Item -LiteralPath "$current.$suffix" -Force -ErrorAction SilentlyContinue){throw "Pending recovery artifact: $current.$suffix"}
   }
@@ -83,7 +84,23 @@ try {
     if((Get-Service $serviceName).Status -ne 'Running'){throw 'Service exited during stability window.'}
   }
   . "$PSScriptRoot\upgrade-transaction.ps1"
-  Invoke-NodeUpgradeSwitch -Current $current -Release $release -WasRunning $wasRunning -StopSelected $stopSelected -StartSelected $startSelected -WaitRunning $waitRunning
+  $journal=Join-Path $PSScriptRoot '../upgrade_journal.py'
+  $runningFlag=if($wasRunning){'1'}else{'0'}
+  $journalArgs=@('--root',$Root,'--instance',$Instance)
+  $beginArgs=@('begin','--candidate',(Split-Path -Leaf $release),'--was-running',$runningFlag)
+  if($MaintenanceId){$beginArgs+=@('--maintenance-id',$MaintenanceId)}
+  $journalId=python $journal @journalArgs @beginArgs
+  if($LASTEXITCODE -ne 0 -or $journalId -notmatch '^[a-f0-9]{32}$'){throw 'Unable to persist upgrade journal; service not stopped.'}
+  $journalStep={
+    param([string]$Phase)
+    python $journal @journalArgs stage $journalId $Phase
+    if($LASTEXITCODE -ne 0){throw 'Could not persist journal phase.'}
+  }
+  $journalArchive={
+    python $journal @journalArgs archive $journalId
+    if($LASTEXITCODE -ne 0){throw 'Could not archive journal; inspect pending recovery evidence.'}
+  }
+  Invoke-NodeUpgradeSwitch -Current $current -Release $release -WasRunning $wasRunning -StopSelected $stopSelected -StartSelected $startSelected -WaitRunning $waitRunning -JournalStep $journalStep -JournalArchive $journalArchive
   if($wasRunning){
     Write-Warning 'Service liveness passed. Confirm Node heartbeat and task-claim readiness from MindOS before closing the maintenance window.'
   }else{

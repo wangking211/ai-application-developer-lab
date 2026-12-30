@@ -409,3 +409,54 @@ python -m lab_app.agent.node_cli maintenance-status --config /absolute/path/to/n
 - PostgreSQL 两节点 E2E：A 领取任务后进入维护、不能再 claim、B 独立领取/完成、A 续租/完成、同 identity 重启、旧 gate 仍存在、resume 后正常领取；真实任务 claim 事务也拒绝维护中的预留 admission。验证过期租约不能产生虚假 drained。
 - CLI 契约：只查询、不启动 Worker、错误 generation 与错误响应拒绝、输出脱敏。
 - 真实服务升级/排空需在 WinSW 和 LaunchDaemon 的测试设备上进一步执行；待 CI 完整输出，不宣称生产完成。
+
+## 16. R1-04B-02B-01：持久化 Upgrade Journal 与只读恢复决策（2026-12-30）
+
+### 16.1 事务日志与边界
+
+Windows/macOS 升级入口在候选 release 构建完成、运行实例维护门禁检查完成且未停止服务时，以现有全局生命周期锁保护，在 `instances/<实例>/upgrade.pending.json` 创建事务。仅存 schema/version、transaction ID、实例名、前后 release ID、原服务运行状态、维护 generation、阶段及 UTC 时间；不存配置、凭据、原始服务日志和绝对绑定路径。安装根目录、脚本及 Python 必须来自管理员控制的可信位置（Windows ACL / macOS 权限验收仍需真实主机）。
+
+| 阶段 | 持久化时点 |
+|---|---|
+| prepared | 创建任何候选/回滚绑定之前 |
+| stop_intent / stopped | 选定服务停止前 / 回调返回后 |
+| switch_intent / switched | 绑定改名前 / 改名完成且 current 指向候选 release 后 |
+| start_intent / verified | 恢复原运行状态前 / 运行实例通过 liveness 回调且绑定核对后；原本停止的实例不启动 |
+| committed | 核对候选 current 后、删除临时备份之前 |
+| rollback_intent / rolled_back | 回退动作前 / 原绑定和原服务状态恢复后、清理临时绑定之前 |
+
+每次状态更新通过同目录临时文件、flush、fsync 和原子 replace 写入；POSIX 另外 fsync 目录元数据。Windows Python 无可移植目录 fsync，本轮不宣称物理断电下的完整文件系统/NTFS junction 持久性。release 目录与服务操作不是单个原子事务。提交/回滚后的清理完成才将日志移动至 `upgrade-history/<transaction-id>.json`；已归档记录保留，卸载仍保留历史。异常过程中，如日志写入或归档失败，保持 pending/可见的恢复证据，禁止继续执行不具备日志前置条件的回滚。Windows 失败候选的 current.failed 仍保留并阻塞后续生命周期操作。
+
+新增日志存在即阻塞 install/uninstall/upgrade，包括损坏日志、无 current.rollback 等单独存在日志的情况。status 只报告 upgrade_journal_pending 和 recovery_required，不读取或输出未验证的日志内容。
+
+### 16.2 异常状态恢复检查
+
+从可信 checkout 运行 stdlib 工具（不是从可疑 current 路径运行）：
+
+```powershell
+python deploy/agent-node/upgrade_journal.py --root C:\MindOSAgent --instance node-a repair
+```
+
+```bash
+python3 deploy/agent-node/upgrade_journal.py --root /opt/mindos-agent --instance node-a repair
+```
+
+repair 当前仅提供只读快照（不申请锁、不调用系统服务、不修改链接、不清除日志、不 resume server）。退出 0 仅表示指定实例没有 pending 或已知临时恢复绑定；2 表示有待处理证据或校验错误。输出不可视为证明服务已停止或允许 apply；同时操作生命周期时快照可能过时。工具严格核对 schema、事务 ID、阶段顺序、instance、release ID、完成标记、真实 release 根目录、POSIX symlink 或 Windows junction、实际四种绑定。无法验证时只返回通用错误，不输出任意文件内容。旧版本无 journal 的临时绑定仍需人工核验。
+
+| decision | 恢复指引 |
+|---|---|
+| no_pending_journal | 无待处理日志/临时绑定；不代表服务健康 |
+| legacy_artifacts_manual_review | 无可信事务日志，保留旧恢复证据 |
+| verify_old_service_and_review_cleanup | current 仍指向旧 release，核实服务与日志阶段 |
+| rollback_candidate_after_verified_stop | 有匹配原 release 的 rollback 绑定；先证明候选服务及任务进程彻底停止，再制定回退 |
+| terminal_cleanup_review | terminal 日志与 current 对应，仍需核对进程、临时绑定与维护 gate |
+| binding_mismatch_manual_review / ambiguous_manual_review | 绑定不一致或恢复路径不明确，保留现场，不执行自动操作 |
+
+如 macOS 强制终止留下目录锁，禁止依据日志 PID/时间直接删除锁；需要独立确认生命周期操作已停止。切勿自动删除 current.failed、清零残余 slot、重启 Worker 或解除维护 gate。后续 02B-02 将实现有锁复核、严格停止证据、明确授权、可重复的 repair apply 协议；实际 WinSW/LaunchDaemon 凭据、双实例服务、断电及进程树验收仍未完成。
+
+### 16.3 验收
+
+- 跨平台 stdlib 测试覆盖正常归档、第二次事务、错 transaction、越级阶段、缺失 release 完成标记、错 instance / 路径穿越、遗留绑定、Windows 两次改名间 current 缺失、写入异常、异常绑定。
+- POSIX 真实 symlink 事务测试覆盖回滚及 **SIGKILL**：在 switched 已持久化且尚未启动时杀掉整个测试进程组，再以独立 CLI 得到恢复决策；验证 pending、rollback、其他实例及数据不变，重试被阻止。服务回调是模拟的，不是真实 launchd。
+- Windows NTFS fixture 使用实际 Junction 和相同 Python journal，验证成功/停止/失败回退与回滚失败记录；需 CI Windows Runner 确认。
+- 既有 CI run 52710061817：Linux、Windows、MCP 成功，macOS 作业 cancelled，无测试断言失败证据。本轮通过新提交重新执行；结果以新 run 为准。

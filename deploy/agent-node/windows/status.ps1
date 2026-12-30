@@ -94,7 +94,8 @@ try{
     $doc.service.workingdirectory -eq $current -and
     $doc.service.arguments -eq ('-m lab_app.agent.node_cli run --config "'+$config+'"'))
 }catch{}
-$report.recovery_required=($report.recovery_artifacts.Count -gt 0)
+$report.upgrade_journal_pending=[bool](Get-Item -LiteralPath (Join-Path (Split-Path -Parent $current) "upgrade.pending.json") -Force -ErrorAction SilentlyContinue)
+$report.recovery_required=($report.recovery_artifacts.Count -gt 0 -or $report.upgrade_journal_pending)
 $report.installation_checks_passed=(
   $report.current.status -eq 'valid' -and $report.current.install_complete -and
   $report.config_present -and $report.wrapper_config_valid -and $report.identity_non_builtin -and

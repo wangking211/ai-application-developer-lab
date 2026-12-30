@@ -95,6 +95,13 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertNotIn('rm -rf "/opt/mindos-agent/releases"',
                          self.read("deploy/agent-node/macos/uninstall.sh"))
 
+    def test_pending_journal_blocks_every_lifecycle_entrypoint(self):
+        for name in ("install", "uninstall", "upgrade"):
+            for platform, ext in (("windows", "ps1"), ("macos", "sh")):
+                self.assertIn("upgrade.pending.json", self.read(f"deploy/agent-node/{platform}/{name}.{ext}"))
+        self.assertIn("upgrade_journal_pending", self.read("deploy/agent-node/windows/status.ps1"))
+        self.assertIn("upgrade_journal_pending", self.read("deploy/agent-node/macos/status.py"))
+
     def test_running_upgrade_requires_maintenance_gate_before_service_switch(self):
         windows = self.read("deploy/agent-node/windows/upgrade.ps1")
         macos = self.read("deploy/agent-node/macos/upgrade.sh")

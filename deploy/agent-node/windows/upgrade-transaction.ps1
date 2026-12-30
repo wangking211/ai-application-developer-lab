@@ -7,7 +7,9 @@ function Invoke-NodeUpgradeSwitch {
     [Parameter(Mandatory)][bool]$WasRunning,
     [Parameter(Mandatory)][scriptblock]$StopSelected,
     [Parameter(Mandatory)][scriptblock]$StartSelected,
-    [Parameter(Mandatory)][scriptblock]$WaitRunning
+    [Parameter(Mandatory)][scriptblock]$WaitRunning,
+    [Parameter(Mandatory)][scriptblock]$JournalStep,
+    [Parameter(Mandatory)][scriptblock]$JournalArchive
   )
   $ErrorActionPreference='Stop'
   $backup="$Current.rollback"
@@ -22,18 +24,26 @@ function Invoke-NodeUpgradeSwitch {
       throw "Pending recovery artifact: $path; inspect before retrying."
     }
   }
-  New-Item -ItemType Junction -Path $candidate -Target $Release | Out-Null
   try {
+    New-Item -ItemType Junction -Path $candidate -Target $Release | Out-Null
+    & $JournalStep stop_intent
     if($WasRunning){& $StopSelected}
+    & $JournalStep stopped
+    & $JournalStep switch_intent
     Rename-Item -LiteralPath $Current -NewName 'current.rollback'
     Rename-Item -LiteralPath $candidate -NewName 'current'
+    & $JournalStep switched
+    & $JournalStep start_intent
     if($WasRunning){
       & $StartSelected
       & $WaitRunning
     }
+    & $JournalStep verified
+    & $JournalStep committed
   } catch {
     $original=$_.Exception.Message
     try {
+      & $JournalStep rollback_intent
       if(Get-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue){
         # Stop the candidate first; never restore a binding under a running process.
         & $StopSelected
@@ -46,9 +56,11 @@ function Invoke-NodeUpgradeSwitch {
         & $StartSelected
         & $WaitRunning
       }
+      & $JournalStep rolled_back
       if(Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue){
         Remove-Item -LiteralPath $candidate -Force
       }
+      & $JournalArchive
     } catch {
       throw "ROLLBACK INCOMPLETE: $($_.Exception.Message); original upgrade error: $original. Preserve recovery artifacts."
     }
@@ -56,4 +68,6 @@ function Invoke-NodeUpgradeSwitch {
   }
   # Cleanup is after commit. A cleanup failure keeps recovery evidence for review.
   Remove-Item -LiteralPath $backup -Force
+  & $JournalArchive
 }
+

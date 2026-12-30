@@ -25,6 +25,11 @@ try {
   $r=Read-Status
   if($r.current.status -ne 'valid' -or $r.current.release_id -ne 'abcdef123456' -or !$r.current.install_complete){throw 'Valid Junction was not recognized.'}
   if($r.service.status -ne 'not_registered' -or $r.installation_checks_passed -or !$r.config_present){throw 'Unregistered fixture status incorrect.'}
+  $pending=Join-Path (Split-Path -Parent $current) 'upgrade.pending.json'
+  Set-Content -LiteralPath $pending 'untrusted journal contents'
+  $r=Read-Status
+  if(!$r.upgrade_journal_pending -or !$r.recovery_required -or $r.installation_checks_passed){throw 'Pending journal not detected.'}
+  if((Get-Content -LiteralPath $pending) -ne 'untrusted journal contents'){throw 'Status changed journal.'}
   New-Item -ItemType Junction -Path "$current.rollback" -Target $release | Out-Null
   $lock=[IO.File]::Open((Join-Path $root 'lifecycle.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
   $r=Read-Status

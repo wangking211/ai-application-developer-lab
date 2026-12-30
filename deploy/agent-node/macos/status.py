@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import plistlib
 import pwd
@@ -100,7 +101,8 @@ def inspect_instance(instance: str, *, prefix: Path, support: Path, plist_dir: P
         if expected_user is not None:
             report["identity_match"] = "unavailable"
     report["service"] = service_probe("system/" + label)
-    report["recovery_required"] = bool(report["recovery_artifacts"])
+    report["upgrade_journal_pending"] = os.path.lexists(current.parent / "upgrade.pending.json")
+    report["recovery_required"] = bool(report["recovery_artifacts"]) or report["upgrade_journal_pending"]
     report["installation_checks_passed"] = (
         report["current"]["status"] == "valid" and report["current"]["install_complete"]
         and report["config_present"] and report["plist_valid"] and report["plist_permissions_secure"]

@@ -46,6 +46,7 @@ if (d.get("UserName") != sys.argv[2] or d.get("WorkingDirectory") != sys.argv[3]
     raise SystemExit("Installed LaunchDaemon identity or binding does not match.")
 PY_CHECK
 # Refuse stale recovery evidence before creating a release.
+[[ ! -e "$INSTANCE_ROOT/upgrade.pending.json" && ! -L "$INSTANCE_ROOT/upgrade.pending.json" ]] || { echo "Pending upgrade journal; run read-only repair planner." >&2; exit 2; }
 for suffix in rollback next failed; do
   [[ ! -e "$CURRENT.$suffix" && ! -L "$CURRENT.$suffix" ]] || {
     echo "Pending recovery artifact: $CURRENT.$suffix; inspect before retrying." >&2; exit 2;
@@ -109,7 +110,11 @@ fi
 # Do not automatically resume server-side claims after restart.
 # shellcheck source=upgrade-transaction.sh
 source "$(dirname "${BASH_SOURCE[0]}")/upgrade-transaction.sh"
-switch_release "$CURRENT" "../../releases/$(basename "$REL")" "$WAS_LOADED" stop_selected start_selected wait_running
+JOURNAL="$(dirname "${BASH_SOURCE[0]}")/../upgrade_journal.py"
+JOURNAL_ID="$(python3 "$JOURNAL" --root "$PREFIX" --instance "$INSTANCE" begin --candidate "$(basename "$REL")" --was-running "$WAS_LOADED" --maintenance-id "$MAINTENANCE_ID")"
+journal_step(){ python3 "$JOURNAL" --root "$PREFIX" --instance "$INSTANCE" stage "$JOURNAL_ID" "$1"; }
+journal_archive(){ python3 "$JOURNAL" --root "$PREFIX" --instance "$INSTANCE" archive "$JOURNAL_ID"; }
+switch_release "$CURRENT" "../../releases/$(basename "$REL")" "$WAS_LOADED" stop_selected start_selected wait_running journal_step journal_archive
 if [[ "$WAS_LOADED" == 1 ]]; then
   echo "Service liveness passed; verify MindOS heartbeat, task claim and Keychain in the real service context."
 else

@@ -19,6 +19,7 @@ INSTANCE_ROOT="/opt/mindos-agent/instances/$INSTANCE"
 LOCK="/var/run/mindos-agent-node-lifecycle.lock"
 mkdir "$LOCK" 2>/dev/null || { echo "Another lifecycle operation is running (or stale lock requires inspection)." >&2; exit 2; }
 trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+[[ ! -e "$INSTANCE_ROOT/upgrade.pending.json" && ! -L "$INSTANCE_ROOT/upgrade.pending.json" ]] || { echo "Pending upgrade journal; inspect before uninstall." >&2; exit 2; }
 for suffix in rollback next failed; do
   artifact="$INSTANCE_ROOT/current.$suffix"
   [[ ! -e "$artifact" && ! -L "$artifact" ]] || { echo "Pending recovery artifact: $artifact" >&2; exit 2; }
@@ -45,4 +46,5 @@ echo "Removed selected launchd registration: $PLIST"
 echo "Preserved: /Library/Application Support/MindOSAgent/$INSTANCE.json, Keychain credentials,"
 echo "           Node state, Worktrees and registered Git checkouts."
 echo "Review and remove preserved data/credentials separately only after revoking the server-side Node."
+
 

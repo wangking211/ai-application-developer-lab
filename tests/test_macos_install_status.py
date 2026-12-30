@@ -77,6 +77,16 @@ class InstallationStatusTests(unittest.TestCase):
         self.assertTrue(pending.is_symlink())
         self.assertFalse(r["installation_checks_passed"])
 
+    def test_pending_journal_without_recovery_links_blocks_status(self):
+        pending = self.current.with_name("upgrade.pending.json")
+        pending.write_text("untrusted journal contents")
+        r = self.inspect()
+        self.assertTrue(r["upgrade_journal_pending"])
+        self.assertTrue(r["recovery_required"])
+        self.assertFalse(r["installation_checks_passed"])
+        self.assertEqual(pending.read_text(), "untrusted journal contents")
+        self.assertNotIn("untrusted journal contents", repr(r))
+
     def test_out_of_root_link_is_not_accepted(self):
         self.current.unlink()
         self.current.symlink_to(self.root, target_is_directory=True)

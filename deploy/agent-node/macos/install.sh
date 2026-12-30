@@ -26,6 +26,7 @@ mkdir "$LOCK" 2>/dev/null || { echo "Another lifecycle operation is running (or 
 trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
 [[ "$(id -u "$SERVICE_USER")" != 0 ]] || { echo "A non-root service user is required." >&2; exit 2; }
 [[ ! -e "/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist" ]] || { echo "Instance already installed; use upgrade.sh." >&2; exit 2; }
+[[ ! -e "$PREFIX/instances/$INSTANCE/upgrade.pending.json" && ! -L "$PREFIX/instances/$INSTANCE/upgrade.pending.json" ]] || { echo "Pending upgrade journal; inspect before install." >&2; exit 2; }
 for suffix in rollback next failed; do
   artifact="$PREFIX/instances/$INSTANCE/current.$suffix"
   [[ ! -e "$artifact" && ! -L "$artifact" ]] || { echo "Pending recovery artifact: $artifact" >&2; exit 2; }
@@ -87,4 +88,5 @@ else
  echo "Installed but not started. Validate Keychain access as $SERVICE_USER, enroll and run node_cli check first."
 fi
 echo "Release: $SHA"; echo "Config: $CFG"
+
 

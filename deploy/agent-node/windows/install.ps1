@@ -16,6 +16,7 @@ try {
 $instanceRoot="$Root\instances\$Instance"
 $serviceName="MindOSAgentNode-$Instance"
 if(Get-Service $serviceName -ErrorAction SilentlyContinue){throw 'Service is already registered; use upgrade.ps1 to preserve the service identity.'}
+if(Get-Item -LiteralPath "$instanceRoot\upgrade.pending.json" -Force -ErrorAction SilentlyContinue){throw "Pending upgrade journal; inspect before install."}
 foreach($suffix in @('rollback','next','failed')){
  if(Get-Item -LiteralPath "$instanceRoot\current.$suffix" -Force -ErrorAction SilentlyContinue){throw 'Pending upgrade recovery artifact; inspect before install.'}
 }
@@ -90,3 +91,4 @@ if(!$d.node_id -or !$d.instance_id){
 Write-Warning 'Service registered but not started. Verify service Log On identity matches Windows Credential Manager identity before starting.'
 Write-Host "Installed service: $serviceName"
 } finally { $lock.Dispose() }
+
