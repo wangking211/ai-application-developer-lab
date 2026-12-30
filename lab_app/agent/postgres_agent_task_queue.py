@@ -210,6 +210,99 @@ class PostgresAgentTaskQueue:
                     "SELECT * FROM agent_tasks WHERE task_id=%s", (task_id,)).fetchone()
         return self._row(row)
 
+    def enqueue_batch(self, *, tenant_id: str, project_id: str, run_id: str,
+                      tasks: list[dict]) -> list[dict]:
+        """Atomically create a DAG batch; dependencies reference task_key values."""
+        tenant_id = self._required(tenant_id, "tenant_id")
+        project_id = self._required(project_id, "project_id")
+        run_id = self._required(run_id, "run_id")
+        if not isinstance(tasks, list) or not tasks or len(tasks) > 500:
+            raise ValueError("tasks must contain between 1 and 500 items")
+        prepared = {}
+        for item in tasks:
+            if not isinstance(item, dict):
+                raise ValueError("each task specification must be an object")
+            key = self._required(item.get("task_key"), "task_key", 120)
+            if key in prepared:
+                raise ValueError("task_key values must be unique")
+            task_type = self._required(item.get("task_type"), "task_type", 100)
+            payload = item.get("payload")
+            if not isinstance(payload, dict):
+                raise ValueError("task payload must be an object")
+            payload_json = self._json(payload, "payload", self.max_payload_bytes)
+            caps = item.get("required_capabilities", [])
+            if (not isinstance(caps, list) or len(caps) > 50
+                    or any(not isinstance(x, str) or not x.strip() for x in caps)):
+                raise ValueError("required_capabilities must contain up to 50 strings")
+            caps_json = self._json(sorted(set(x.strip() for x in caps)),
+                                   "required_capabilities", 8192)
+            deps = item.get("depends_on", [])
+            if (not isinstance(deps, list) or len(deps) > 100
+                    or any(not isinstance(x, str) or not x.strip() for x in deps)):
+                raise ValueError("depends_on must contain up to 100 task keys")
+            deps = list(dict.fromkeys(x.strip() for x in deps))
+            if key in deps:
+                raise ValueError("task cannot depend on itself")
+            priority = item.get("priority", 0)
+            max_attempts = item.get("max_attempts", 5)
+            if not isinstance(priority, int) or not -100 <= priority <= 100:
+                raise ValueError("priority must be between -100 and 100")
+            if not isinstance(max_attempts, int) or not 1 <= max_attempts <= 20:
+                raise ValueError("max_attempts must be between 1 and 20")
+            workspace_id = item.get("workspace_id")
+            runtime_id = item.get("agent_runtime_id")
+            if workspace_id is not None:
+                workspace_id = self._required(workspace_id, "workspace_id")
+            if runtime_id is not None:
+                runtime_id = self._required(runtime_id, "agent_runtime_id", 120)
+            prepared[key] = {
+                "task_type": task_type, "payload_json": payload_json,
+                "caps_json": caps_json, "depends_on": deps,
+                "priority": priority, "max_attempts": max_attempts,
+                "workspace_id": workspace_id, "runtime_id": runtime_id,
+            }
+        for key, item in prepared.items():
+            unknown = set(item["depends_on"]) - set(prepared)
+            if unknown:
+                raise ValueError(f"unknown dependency task_key(s) for {key}: {sorted(unknown)}")
+        # Validate the DAG before any write.
+        remaining = {key: set(item["depends_on"]) for key, item in prepared.items()}
+        completed = set()
+        while remaining:
+            ready = [key for key, deps in remaining.items() if deps <= completed]
+            if not ready:
+                raise ValueError("task dependency cycle detected")
+            for key in ready:
+                completed.add(key)
+                remaining.pop(key)
+        ids = {key: uuid.uuid4().hex for key in prepared}
+        now = _now()
+        with self.store._connect() as conn:
+            with conn.transaction():
+                for key, item in prepared.items():
+                    conn.execute("""
+                        INSERT INTO agent_tasks
+                        (task_id,tenant_id,project_id,run_id,workspace_id,task_type,
+                         agent_runtime_id,required_capabilities,payload,priority,
+                         max_attempts,available_at,idempotency_key)
+                        VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s)
+                    """, (ids[key], tenant_id, project_id, run_id,
+                          item["workspace_id"], item["task_type"], item["runtime_id"],
+                          item["caps_json"], item["payload_json"], item["priority"],
+                          item["max_attempts"], now, f"{run_id}:{key}"))
+                for key, item in prepared.items():
+                    for dependency_key in item["depends_on"]:
+                        conn.execute("""
+                            INSERT INTO agent_task_dependencies
+                            (tenant_id,task_id,depends_on_task_id) VALUES(%s,%s,%s)
+                        """, (tenant_id, ids[key], ids[dependency_key]))
+                rows = conn.execute("""
+                    SELECT * FROM agent_tasks WHERE tenant_id=%s AND run_id=%s
+                    ORDER BY created_at,task_id
+                """, (tenant_id, run_id)).fetchall()
+        by_id = {row["task_id"]: self._row(row) for row in rows}
+        return [{**by_id[ids[key]], "task_key": key} for key in prepared]
+
     def claim_next(self, *, tenant_id: str, node_id: str, lease_owner_id: str,
                    capabilities: list[str], agent_runtime_ids: list[str],
                    lease_seconds: int = 60) -> dict | None:
