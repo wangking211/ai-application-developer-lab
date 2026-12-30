@@ -89,6 +89,7 @@ class ContainerTestRunner:
                 raise ValueError("test profile id must be unique")
             self.profiles[profile.profile_id] = profile
         self.records: dict[str, SandboxTestRecord] = {}
+        self._records_lock = threading.Lock()
 
     def list_profiles(self) -> list[dict]:
         return [{"profile_id": p.profile_id, "image": p.image,
@@ -121,7 +122,8 @@ class ContainerTestRunner:
         ]
 
     def run(self, *, profile_id: str, workspace_id: str, tenant_id: str,
-            cancel_event=None, on_output=None) -> dict:
+            cancel_event=None, on_output=None, execution_id: str | None = None,
+            process_observer=None) -> dict:
         profile = self.profiles.get(profile_id)
         if profile is None:
             raise PermissionError("test profile is not registered")
@@ -129,10 +131,16 @@ class ContainerTestRunner:
         if workspace.status != "active":
             raise PermissionError("workspace is not active")
         command = self.build_command(workspace.worktree_path, profile)
-        test_id = uuid.uuid4().hex
+        if execution_id is not None and (not isinstance(execution_id, str)
+                                          or not re.fullmatch(r"[a-f0-9]{32}", execution_id)):
+            raise ValueError("invalid execution identity")
+        test_id = execution_id if execution_id is not None else uuid.uuid4().hex
         record = SandboxTestRecord(
             test_id, tenant_id, workspace_id, profile_id, "running", _now())
-        self.records[test_id] = record
+        with self._records_lock:
+            if test_id in self.records:
+                raise PermissionError("execution identity already used by this runner")
+            self.records[test_id] = record
         process = None
         chunks: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
         output_parts: list[str] = []
@@ -144,11 +152,15 @@ class ContainerTestRunner:
                 "DOCKER_CONFIG": os.devnull,
                 "DOCKER_CONTENT_TRUST": "0",
             }
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("execution cancelled before spawn")
             process = subprocess.Popen(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, shell=False, env=env,
                 start_new_session=(os.name != "nt"),
             )
+            if process_observer is not None:
+                process_observer("process_root_spawned", {"kind":"container_cli", "pid":process.pid})
             assert process.stdout is not None
 
             def read_output():
@@ -156,6 +168,7 @@ class ContainerTestRunner:
                     for chunk in iter(lambda: process.stdout.readline(), b""):
                         chunks.put(chunk)
                 finally:
+                    process.stdout.close()
                     chunks.put(None)
 
             reader = threading.Thread(target=read_output, daemon=True)
@@ -198,7 +211,8 @@ class ContainerTestRunner:
             if record.status not in ("passed",):
                 record.error = "sandbox test did not pass"
             if record.status != "running":
-                while reader.is_alive():
+                drain_deadline = time.monotonic() + 1
+                while reader.is_alive() and time.monotonic() < drain_deadline:
                     try:
                         chunks.get(timeout=0.05)
                     except queue.Empty:
@@ -212,7 +226,12 @@ class ContainerTestRunner:
             raise
         finally:
             record.finished_at = _now()
-        return asdict(record)
+            root_exit_observed = process is not None and process.poll() is not None
+            if process is not None and process_observer is not None:
+                process_observer("process_root_exited" if root_exit_observed else "process_root_exit_unobserved",
+                    {"kind":"container_cli", "pid":process.pid, "exit_code":process.poll(),
+                     "process_tree_verified":False})
+        return {**asdict(record), "root_exit_observed": root_exit_observed}
 
     @staticmethod
     def _terminate(process: subprocess.Popen) -> None:
@@ -271,3 +290,4 @@ def build_sandbox_test_tool_router(runner: ContainerTestRunner,
         allowed_tenants=allowed_tenants,
     ))
     return router
+

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -116,7 +117,8 @@ class CodingAgentRunner:
 
     def run(self, *, agent_id: str, workspace_id: str, tenant_id: str,
             prompt: str, on_output: Callable[[str], None] | None = None,
-            cancel_event: threading.Event | None = None) -> dict:
+            cancel_event: threading.Event | None = None,
+            execution_id: str | None = None, process_observer=None) -> dict:
         config = self.configs.get(agent_id)
         if config is None:
             raise PermissionError("agent is not registered")
@@ -148,14 +150,22 @@ class CodingAgentRunner:
             "NO_COLOR": "1",
         }
         env.update(config.extra_env)
-        execution_id = uuid.uuid4().hex
+        if execution_id is None:
+            execution_id = uuid.uuid4().hex
+        elif not isinstance(execution_id, str) or not re.fullmatch(r"[a-f0-9]{32}", execution_id):
+            raise ValueError("invalid execution identity")
         record = AgentExecutionRecord(
             execution_id, tenant_id, workspace_id, agent_id, "running", _now())
         with self._lock:
+            if execution_id in self.records:
+                raise PermissionError("execution identity already used by this runner")
             self.records[execution_id] = record
+        process = None
         output_parts: list[str] = []
         output_size = 0
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("execution cancelled before spawn")
             process = subprocess.Popen(
                 argv, cwd=str(worktree), env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -165,6 +175,8 @@ class CodingAgentRunner:
             )
             with self._lock:
                 self._processes[execution_id] = process
+            if process_observer is not None:
+                process_observer("process_root_spawned", {"kind":"coding_agent", "pid":process.pid})
             deadline = time.monotonic() + config.timeout_seconds
             assert process.stdout is not None
             chunks: queue.Queue[bytes | None] = queue.Queue()
@@ -173,6 +185,7 @@ class CodingAgentRunner:
                     for chunk in iter(lambda: process.stdout.readline(), b""):
                         chunks.put(chunk)
                 finally:
+                    process.stdout.close()
                     chunks.put(None)
             reader = threading.Thread(target=read_output, daemon=True)
             reader.start()
@@ -216,6 +229,8 @@ class CodingAgentRunner:
             if record.status != "succeeded":
                 record.error = "agent process did not complete successfully"
         except Exception as exc:
+            if process is not None:
+                self._terminate(process)
             record.status = "failed"
             record.error = type(exc).__name__
             raise
@@ -224,7 +239,12 @@ class CodingAgentRunner:
             with self._lock:
                 self._processes.pop(execution_id, None)
                 self._cancelled.discard(execution_id)
-        return asdict(record)
+            root_exit_observed = process is not None and process.poll() is not None
+            if process is not None and process_observer is not None:
+                process_observer("process_root_exited" if root_exit_observed else "process_root_exit_unobserved",
+                    {"kind":"coding_agent", "pid":process.pid, "exit_code":process.poll(),
+                     "process_tree_verified":False})
+        return {**asdict(record), "root_exit_observed": root_exit_observed}
 
     @staticmethod
     def _terminate(process: subprocess.Popen) -> None:
@@ -295,3 +315,4 @@ def build_coding_agent_tool_router(runner: CodingAgentRunner,
         allowed_tenants=allowed_tenants,
     ))
     return router
+

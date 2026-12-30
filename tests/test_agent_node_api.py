@@ -128,6 +128,9 @@ class FakeQueue:
     def get_task(self, **kwargs):
         return dict(self.task)
 
+    def get_owned_task(self, **kwargs):
+        return dict(self.task)
+
     def append_event(self, **kwargs):
         return {"event_id": "event-1", **kwargs}
 
@@ -177,7 +180,7 @@ class AgentNodeApiTests(unittest.TestCase):
     def test_claim_uses_registry_tenant_and_approved_capabilities(self):
         response = self.client.post("/api/agent-nodes/tasks/claim",
             headers=self.headers, json={
-                "instance_id": "instance-1", "runtime_id": "codex", "wait_seconds": 0})
+                "instance_id": "instance-1", "runtime_id": "codex", "execution_protocol": 1, "wait_seconds": 0})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.queue.claim_args["tenant_id"], "tenant-a")
         self.assertEqual(self.queue.claim_args["node_id"], "node-1")
@@ -186,11 +189,18 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertEqual(self.queue.claim_args["admitted_instance_id"], "instance-1")
         self.assertEqual(self.registry.reserved, 1)
 
+    def test_old_claim_protocol_rejected_before_reservation(self):
+        response = self.client.post("/api/agent-nodes/tasks/claim",headers=self.headers,
+            json={"instance_id":"instance-1","runtime_id":"codex"})
+        self.assertEqual(response.status_code,422)
+        self.assertIsNone(self.queue.claim_args)
+        self.assertEqual(self.registry.reserved,0)
+
     def test_unapproved_runtime_cannot_claim(self):
         self.registry.approved = []
         response = self.client.post("/api/agent-nodes/tasks/claim",
             headers=self.headers, json={
-                "instance_id": "instance-1", "runtime_id": "codex"})
+                "instance_id": "instance-1", "runtime_id": "codex", "execution_protocol": 1})
         self.assertEqual(response.status_code, 403)
         self.assertIsNone(self.queue.claim_args)
 
@@ -198,7 +208,7 @@ class AgentNodeApiTests(unittest.TestCase):
         self.queue.claim_next = lambda **kwargs: None
         response = self.client.post("/api/agent-nodes/tasks/claim",
             headers=self.headers, json={
-                "instance_id": "instance-1", "runtime_id": "codex"})
+                "instance_id": "instance-1", "runtime_id": "codex", "execution_protocol": 1})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.registry.reserved, 0)
         self.assertEqual(self.registry.released, 0)
@@ -240,7 +250,7 @@ class AgentNodeApiTests(unittest.TestCase):
         self.registry.reserved = 1
         self.queue.active_count = 1
         result = self.client.post("/api/agent-nodes/tasks/claim", headers=self.headers,
-            json={"instance_id": "instance-1", "runtime_id": "codex"})
+            json={"instance_id": "instance-1", "runtime_id": "codex", "execution_protocol": 1})
         self.assertEqual(result.status_code, 200)
         self.assertIsNone(result.json()["task"])
         self.assertTrue(result.json()["maintenance"])
@@ -268,7 +278,7 @@ class AgentNodeApiTests(unittest.TestCase):
             return None
         self.queue.claim_next = gate_during_claim
         r = self.client.post("/api/agent-nodes/tasks/claim", headers=self.headers,
-            json={"instance_id": "instance-1", "runtime_id": "codex", "wait_seconds": 10})
+            json={"instance_id": "instance-1", "runtime_id": "codex", "execution_protocol": 1, "wait_seconds": 10})
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json()["maintenance"])
         self.assertEqual(self.registry.reserved, 0)
@@ -277,7 +287,7 @@ class AgentNodeApiTests(unittest.TestCase):
     def test_capacity_and_reservation_conflict_return_explicit_http_errors(self):
         self.registry.reserved = 2
         path = "/api/agent-nodes/tasks/claim"
-        body = {"instance_id": "instance-1", "runtime_id": "codex"}
+        body = {"instance_id": "instance-1", "runtime_id": "codex", "execution_protocol": 1}
         self.assertEqual(self.client.post(path, headers=self.headers, json=body).status_code, 429)
         def conflict(**kwargs):
             raise ReservationConflictError("ledger mismatch")

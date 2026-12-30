@@ -602,3 +602,24 @@ unaccounted_reservations 是数量差值（可能包含在途 poll 或残余预�
 真实 PostgreSQL 两节点 E2E：精确 terminal disposition/账本/审计，其他预约保持原值，旧 lease 无法提交，重复操作及不同 actor 拒绝，过期及状态快照核对，取消请求独立处置，审计 insert 后故障整体回滚，并发同操作仅执行一次，历史残余和无追踪分配仍拒绝。HTTP 合约检查无 admin 路由、跨租户、额外属性（包括 requeue 和伪造 actor）、严格声明格式。
 
 暂不提供 OS 自动证明、进程级 execution_id 与 reservation 绑定、受控进程树容器、强制停止、legacy 残余释放、实际 WinSW/LaunchDaemon 断电验证。下一增量 03B 补充 worker 执行身份绑定及独立进程退出证据，之后再设计严格 fencing 的历史残余处理。禁止新旧版本并行运行；本接口依赖 02B-02 账本。
+
+## 21. R1-04B-02B-02B-03B-01：任务执行身份与根进程观测
+
+### 21.1 领取及持久化身份
+
+- 新 HTTP claim 请求必须明确 `execution_protocol: 1`；旧 worker 无版本字段直接 422，不占用预约。新 server 为每次登记节点领取生成随机 execution_id（32 位 UUID hex），与 reservation_id、task_id、tenant/node/instance、fencing_token 同事务写入 agent_tasks 与 agent_task_reservations；每个执行 ID 在持久预约表中全局唯一，重试生成不同 ID，历史账本不可覆盖。纯 queue-only worker 保留原协议；迁移前已领取但未绑定的 legacy task 可使用原有效租约完成，不能通过新协议产生无绑定的远程任务。
+- workspace/start/renew/get/complete/fail/cancelled/events 对新绑定任务全部要求本次 execution_id，持任务行锁核验当前 lease、fencing 和准确 held ledger。缺失/错误执行 ID 或过期 lease 403，账本与任务绑定不一致 409。start 同事务写入 execution_started_at（server 已接受 start，非实际 OS spawn）。
+- 事件持久化附带 fencing_token 和原 lease owner（不向客户端回显 owner）；新事件必须拥有当前 lease/execution，重复事件须匹配原 fence/owner/content 才能读取原回执，旧 attempt 的 exact replay 不修改队列，换用新 fence 或改变内容拒绝。旧 schema 无事件身份记录时，重放必须重新验证当前有效租约。
+- reconciliation schema_version=2 样本增加 execution_id、execution_started_at，不返回原始过程日志，ledger mismatch 也检查执行 ID；无预约的 orphan execution binding 保持隔离。后台超时恢复不会重排含执行 ID 的远程记录。
+
+### 21.2 Worker 与执行记录
+
+新 worker 校验 claim 返回的执行 ID 和预约 ID，先 renew 确认 claimed 状态才进行本地工作树变更；所有请求传递 server ID，CodingAgentRunner.execution_id 与 ContainerTestRunner.test_id 复用该 ID，单个 runner 实例内拒绝重复 ID 启动。真实 Popen 后报告 process_root_spawned（kind、根 PID），观察到 Popen.poll 返回时报告 process_root_exited（退出码、process_tree_verified=false），未观察到时报告 process_root_exit_unobserved。事件使用同一执行 ID/sequence/fence 持久化到 server；通信失效不能声称已记录或进程已退出。未启动前取消不伪造 spawn/exit。coding runner 异常时尽力终止根进程/既有进程组，sandbox 输出 drain 限时。
+
+异常超时、输出超限、运行中取消、未观察到根退出、runner 抛异常或终态提交响应不确定时，worker 不发送新的 fail/retry/cancelled 作为补偿，不删除 worktree，停止续约及当前 worker 的后续轮询；服务端维持预约（若正常终态事务实际上已提交，则以持久状态为准）。下一步由管理员按第20节查看隔离任务。正常返回且 root exit 观察成功的常规任务仍按现有完成或失败流程处理；未启动时已取消可直接确认取消。review 为进程内处理，不伪造子进程事件。
+
+### 21.3 边界与验证
+
+这不是 Job Object/cgroup/进程树收容方案。root PID 是节点报告的观测值，不是防 PID 复用证据；容器 CLI 退出也不代表容器退出。服务重启后仍可能重新使用 instance，需后续 boot/process identity fencing 和独立持久本地 journal；当前停止轮询仅限制当前 worker 进程，不声称阻止服务管理器重启。因此 process_exit_verified 恒 false，管理员处置仍需外部完整停机证据；不自动释放历史残余计数。
+
+部署要求：先完整停止旧 API、后台回收和旧 worker，协调 gate 和 schema，再统一升级；禁止混用。新增真实 PostgreSQL E2E 检查 claim ID 与 ledger、全部错误身份操作拒绝、start 持久化、事件 exact replay、retry 独立 ID、篡改 ledger 绑定阻止 renew；本地真实 Python 子进程验证 root spawn/exit 和重复 ID 拒绝，容器 CLI 测试仅以 subprocess fixture 验证边界，不是真实容器验收。下一增量 03B-02：跨平台根进程/子进程身份、本地持久 journal、服务重启 fencing 及实际 Job Object / POSIX 收容验证。

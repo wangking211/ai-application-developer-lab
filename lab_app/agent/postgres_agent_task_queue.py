@@ -74,7 +74,8 @@ class PostgresAgentTaskQueue:
                 ALTER TABLE agent_tasks
                 ADD COLUMN IF NOT EXISTS affinity_node_id TEXT,
                 ADD COLUMN IF NOT EXISTS lease_instance_id TEXT,
-                ADD COLUMN IF NOT EXISTS reservation_id TEXT
+                ADD COLUMN IF NOT EXISTS reservation_id TEXT,
+                ADD COLUMN IF NOT EXISTS execution_id TEXT
             """)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_task_reservations (
@@ -90,6 +91,15 @@ class PostgresAgentTaskQueue:
                     UNIQUE(task_id,fencing_token),
                     CHECK ((released_at IS NULL) = (release_reason IS NULL))
                 )
+            """)
+            conn.execute("""
+                ALTER TABLE agent_task_reservations
+                ADD COLUMN IF NOT EXISTS execution_id TEXT,
+                ADD COLUMN IF NOT EXISTS execution_started_at TIMESTAMPTZ
+            """)
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_task_reservations_execution
+                  ON agent_task_reservations(execution_id) WHERE execution_id IS NOT NULL
             """)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_task_recovery_decisions (
@@ -167,6 +177,11 @@ class PostgresAgentTaskQueue:
                     payload JSONB NOT NULL,
                     UNIQUE(task_id, execution_id, sequence)
                 )
+            """)
+            conn.execute("""
+                ALTER TABLE agent_execution_events
+                ADD COLUMN IF NOT EXISTS fencing_token BIGINT,
+                ADD COLUMN IF NOT EXISTS lease_owner_id TEXT
             """)
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_agent_execution_events_task_time
@@ -385,14 +400,14 @@ class PostgresAgentTaskQueue:
 
     def assign_claimed_workspace(self, *, tenant_id: str, task_id: str,
                                    node_id: str, lease_owner_id: str,
-                                   fencing_token: int, workspace_id: str) -> dict:
+                                   fencing_token: int, workspace_id: str, execution_id: str | None = None) -> dict:
         """Bind a Node-local Worktree to a task under the current lease."""
         workspace_id = self._required(workspace_id, "workspace_id")
         with self.store._connect() as conn:
             with conn.transaction():
                 current = self._lock_owned(
                     conn, tenant_id=tenant_id, task_id=task_id, node_id=node_id,
-                    lease_owner_id=lease_owner_id, fencing_token=fencing_token)
+                    lease_owner_id=lease_owner_id, fencing_token=fencing_token, execution_id=execution_id)
                 if current["status"] != "claimed":
                     raise ValueError("workspace can only be assigned before task start")
                 if current["workspace_id"] is not None:
@@ -500,12 +515,13 @@ class PostgresAgentTaskQueue:
                 updated = conn.execute("""
                     UPDATE agent_tasks SET status='claimed', attempts=attempts+1,
                       assigned_node_id=%s, lease_owner_id=%s, lease_instance_id=%s, reservation_id=%s,
+                      execution_id=%s,
                       lease_until=%s, fencing_token=%s,
                       started_at=COALESCE(started_at,now()), updated_at=now()
                     WHERE task_id=%s AND tenant_id=%s
                     RETURNING *
                 """, (node_id, lease_owner_id, admitted_instance_id, reservation_id,
-                      now + timedelta(seconds=lease_seconds),
+                      uuid.uuid4().hex if reservation_id else None, now + timedelta(seconds=lease_seconds),
                       fencing, row["task_id"], tenant_id)).fetchone()
                 if reservation_id is not None:
                     self._persist_reservation(conn, updated, reservation_id)
@@ -524,11 +540,12 @@ class PostgresAgentTaskQueue:
                 SELECT r.reservation_id FROM held r JOIN active t
                   ON t.reservation_id=r.reservation_id AND t.task_id=r.task_id
                  AND t.lease_instance_id=r.instance_id AND t.fencing_token=r.fencing_token
+                 AND t.execution_id IS NOT DISTINCT FROM r.execution_id
             )
             SELECT (SELECT count(*) FROM active) AS active_tasks,
                    (SELECT count(*) FROM held) AS held,
                    (SELECT count(*) FROM matched) AS matched,
-                   (SELECT count(*) FROM active WHERE reservation_id IS NOT NULL) AS managed_tasks
+                   (SELECT count(*) FROM active WHERE reservation_id IS NOT NULL OR execution_id IS NOT NULL) AS managed_tasks
         """, (tenant_id, node_id, tenant_id, node_id)).fetchone()
 
     @classmethod
@@ -544,10 +561,10 @@ class PostgresAgentTaskQueue:
     def _persist_reservation(conn, task, reservation_id):
         conn.execute("""
             INSERT INTO agent_task_reservations
-            (reservation_id,tenant_id,node_id,instance_id,task_id,fencing_token)
-            VALUES(%s,%s,%s,%s,%s,%s)
+            (reservation_id,tenant_id,node_id,instance_id,task_id,fencing_token,execution_id)
+            VALUES(%s,%s,%s,%s,%s,%s,%s)
         """, (reservation_id, task["tenant_id"], task["assigned_node_id"],
-              task["lease_instance_id"], task["task_id"], task["fencing_token"]))
+              task["lease_instance_id"], task["task_id"], task["fencing_token"], task["execution_id"]))
         row = conn.execute("""
             UPDATE agent_nodes SET current_concurrency=current_concurrency+1
             WHERE tenant_id=%s AND node_id=%s AND instance_id=%s
@@ -559,7 +576,7 @@ class PostgresAgentTaskQueue:
             raise ReservationConflictError("Node capacity or admission changed")
 
     def _lock_terminal_owned(self, conn, *, tenant_id, task_id, node_id,
-                             lease_owner_id, fencing_token):
+                             lease_owner_id, fencing_token, execution_id=None):
         # All managed terminal paths take the same node->task lock order as
         # admission. No caller-provided reservation ID is trusted.
         node = None
@@ -569,7 +586,7 @@ class PostgresAgentTaskQueue:
             """, (tenant_id, node_id)).fetchone()
         task = self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
                                 node_id=node_id, lease_owner_id=lease_owner_id,
-                                fencing_token=fencing_token)
+                                fencing_token=fencing_token, execution_id=execution_id)
         if node is None:
             if task["reservation_id"] is not None or task["lease_instance_id"] is not None:
                 raise ReservationConflictError("Registered Node reservation has no registry record")
@@ -594,10 +611,10 @@ class PostgresAgentTaskQueue:
                 UPDATE agent_task_reservations SET released_at=now(),release_reason=%s
                 WHERE reservation_id=%s AND tenant_id=%s AND node_id=%s
                   AND instance_id=%s AND task_id=%s AND fencing_token=%s
-                  AND released_at IS NULL
+                  AND execution_id IS NOT DISTINCT FROM %s AND released_at IS NULL
                 RETURNING reservation_id
             """, (reason, task["reservation_id"], task["tenant_id"], node["node_id"],
-                  node["instance_id"], task["task_id"], task["fencing_token"])).fetchone()
+                  node["instance_id"], task["task_id"], task["fencing_token"], task["execution_id"])).fetchone()
             if released is None:
                 raise ReservationConflictError("Task reservation is missing, stale or already released")
         changed = conn.execute("""
@@ -610,7 +627,7 @@ class PostgresAgentTaskQueue:
             raise ReservationConflictError("Node reservation counter changed")
 
     def _lock_owned(self, conn, *, tenant_id, task_id, node_id,
-                    lease_owner_id, fencing_token):
+                    lease_owner_id, fencing_token, execution_id=None):
         row = conn.execute("""
             SELECT * FROM agent_tasks
             WHERE tenant_id=%s AND task_id=%s FOR UPDATE
@@ -621,15 +638,40 @@ class PostgresAgentTaskQueue:
                 or row["status"] not in ("claimed", "running", "cancel_requested")
                 or row["lease_until"] is None or row["lease_until"] <= _now()):
             raise PermissionError("task lease ownership or fencing token is no longer valid")
+        if row["execution_id"] is not None and row["execution_id"] != execution_id:
+            raise PermissionError("task execution identity is stale or missing")
+        # Detect a partially corrupted binding, not just a mismatch in the
+        # task row. The task lock serializes normal release/claim changes.
+        if row["reservation_id"] is not None:
+            held = conn.execute("""
+                SELECT reservation_id FROM agent_task_reservations
+                WHERE reservation_id=%s AND tenant_id=%s AND node_id=%s
+                  AND instance_id=%s AND task_id=%s AND fencing_token=%s
+                  AND execution_id IS NOT DISTINCT FROM %s AND released_at IS NULL
+            """, (row["reservation_id"], tenant_id, node_id, row["lease_instance_id"],
+                  task_id, fencing_token, row["execution_id"])).fetchone()
+            if held is None:
+                raise ReservationConflictError("task execution reservation binding is inconsistent")
+        elif row["execution_id"] is not None:
+            raise ReservationConflictError("task execution has no reservation")
         return row
 
+    def get_owned_task(self, *, tenant_id: str, task_id: str, node_id: str,
+                       lease_owner_id: str, fencing_token: int,
+                       execution_id: str | None = None) -> dict:
+        with self.store._connect() as conn:
+            return self._row(self._lock_owned(
+                conn, tenant_id=tenant_id, task_id=task_id, node_id=node_id,
+                lease_owner_id=lease_owner_id, fencing_token=fencing_token,
+                execution_id=execution_id))
+
     def start(self, *, tenant_id: str, task_id: str, node_id: str,
-              lease_owner_id: str, fencing_token: int) -> dict:
+              lease_owner_id: str, fencing_token: int, execution_id: str | None = None) -> dict:
         with self.store._connect() as conn:
             with conn.transaction():
                 current = self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
                                            node_id=node_id, lease_owner_id=lease_owner_id,
-                                           fencing_token=fencing_token)
+                                           fencing_token=fencing_token, execution_id=execution_id)
                 if current["task_type"] in ("coding", "test") and not current["workspace_id"]:
                     raise ValueError("Agent Node must assign its local Worktree before task start")
                 row = conn.execute("""
@@ -639,18 +681,26 @@ class PostgresAgentTaskQueue:
                 """, (tenant_id, task_id)).fetchone()
                 if row is None:
                     raise PermissionError("task is not in claimed state")
+                if current["execution_id"] is not None:
+                    started = conn.execute("""
+                        UPDATE agent_task_reservations SET execution_started_at=clock_timestamp()
+                        WHERE reservation_id=%s AND execution_id=%s AND released_at IS NULL
+                          AND execution_started_at IS NULL RETURNING reservation_id
+                    """, (current["reservation_id"],execution_id)).fetchone()
+                    if started is None:
+                        raise ReservationConflictError("execution start record conflicts")
         return self._row(row)
 
     def renew_lease(self, *, tenant_id: str, task_id: str, node_id: str,
                     lease_owner_id: str, fencing_token: int,
-                    lease_seconds: int = 60) -> dict:
+                    lease_seconds: int = 60, execution_id: str | None = None) -> dict:
         if not 5 <= lease_seconds <= 3600:
             raise ValueError("lease_seconds must be between 5 and 3600")
         with self.store._connect() as conn:
             with conn.transaction():
                 self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
                                  node_id=node_id, lease_owner_id=lease_owner_id,
-                                 fencing_token=fencing_token)
+                                 fencing_token=fencing_token, execution_id=execution_id)
                 row = conn.execute("""
                     UPDATE agent_tasks SET lease_until=%s,updated_at=now()
                     WHERE tenant_id=%s AND task_id=%s RETURNING *
@@ -658,7 +708,7 @@ class PostgresAgentTaskQueue:
         return self._row(row)
 
     def complete(self, *, tenant_id: str, task_id: str, node_id: str,
-                 lease_owner_id: str, fencing_token: int, result: dict) -> dict:
+                 lease_owner_id: str, fencing_token: int, result: dict, execution_id: str | None = None) -> dict:
         if not isinstance(result, dict):
             raise ValueError("result must be an object")
         result_json = self._json(result, "result", self.max_payload_bytes)
@@ -666,7 +716,7 @@ class PostgresAgentTaskQueue:
             with conn.transaction():
                 current, node = self._lock_terminal_owned(conn, tenant_id=tenant_id, task_id=task_id,
                                            node_id=node_id, lease_owner_id=lease_owner_id,
-                                           fencing_token=fencing_token)
+                                           fencing_token=fencing_token, execution_id=execution_id)
                 if current["status"] == "cancel_requested":
                     raise PermissionError("task cancellation has been requested")
                 row = conn.execute("""
@@ -698,7 +748,7 @@ class PostgresAgentTaskQueue:
 
     def fail(self, *, tenant_id: str, task_id: str, node_id: str,
              lease_owner_id: str, fencing_token: int, error_code: str,
-             error: str, retry_delay_seconds: int | None = None) -> dict:
+             error: str, retry_delay_seconds: int | None = None, execution_id: str | None = None) -> dict:
         error_code = self._required(error_code, "error_code", 100)
         if not isinstance(error, str):
             raise ValueError("error must be text")
@@ -706,7 +756,7 @@ class PostgresAgentTaskQueue:
             with conn.transaction():
                 current, node = self._lock_terminal_owned(conn, tenant_id=tenant_id, task_id=task_id,
                                            node_id=node_id, lease_owner_id=lease_owner_id,
-                                           fencing_token=fencing_token)
+                                           fencing_token=fencing_token, execution_id=execution_id)
                 if current["status"] == "cancel_requested":
                     target = "cancelled"
                     available = None
@@ -902,7 +952,7 @@ class PostgresAgentTaskQueue:
                     WHERE t.tenant_id=%s
                       AND t.status IN ('claimed','running','cancel_requested')
                       AND t.lease_until <= %s AND t.lease_instance_id IS NULL
-                      AND t.reservation_id IS NULL
+                      AND t.reservation_id IS NULL AND t.execution_id IS NULL
                       AND NOT EXISTS (SELECT 1 FROM agent_task_reservations r
                           WHERE r.task_id=t.task_id AND r.released_at IS NULL)
                 """ + registry_guard + """
@@ -954,32 +1004,41 @@ class PostgresAgentTaskQueue:
                     WHERE task_id=%s AND execution_id=%s AND sequence=%s
                 """, (task_id, execution_id, sequence)).fetchone()
                 if existing is not None:
+                    if existing["fencing_token"] is None or existing["lease_owner_id"] is None:
+                        self._lock_owned(conn, tenant_id=tenant_id, task_id=task_id,
+                            node_id=node_id, lease_owner_id=lease_owner_id,
+                            fencing_token=fencing_token, execution_id=execution_id)
+                    elif (existing["fencing_token"] != fencing_token
+                          or existing["lease_owner_id"] != lease_owner_id):
+                        raise PermissionError("event execution lease identity changed")
                     if (existing["tenant_id"] != tenant_id or existing["node_id"] != node_id
                             or existing["event_type"] != event_type
                             or existing["payload"] != json.loads(encoded)):
                         raise ValueError("event sequence is already bound to different content")
-                    return self._row(existing)
+                    return {k:v for k,v in existing.items() if k != "lease_owner_id"}
                 self._lock_owned(
                     conn, tenant_id=tenant_id, task_id=task_id, node_id=node_id,
-                    lease_owner_id=lease_owner_id, fencing_token=fencing_token)
+                    lease_owner_id=lease_owner_id, fencing_token=fencing_token, execution_id=execution_id)
                 row = conn.execute("""
                     INSERT INTO agent_execution_events
-                    (event_id,tenant_id,task_id,execution_id,node_id,sequence,event_type,payload)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
+                    (event_id,tenant_id,task_id,execution_id,node_id,sequence,event_type,payload,fencing_token,lease_owner_id)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
                     ON CONFLICT(task_id,execution_id,sequence) DO NOTHING
                     RETURNING *
                 """, (event_id, tenant_id, task_id, execution_id, node_id,
-                      sequence, event_type, encoded)).fetchone()
+                      sequence, event_type, encoded, fencing_token, lease_owner_id)).fetchone()
                 if row is None:
                     row = conn.execute("""
                         SELECT * FROM agent_execution_events
                         WHERE task_id=%s AND execution_id=%s AND sequence=%s
                     """, (task_id, execution_id, sequence)).fetchone()
+                    if row["fencing_token"] != fencing_token or row["lease_owner_id"] != lease_owner_id:
+                        raise PermissionError("event execution lease identity changed")
                     if (row["tenant_id"] != tenant_id or row["node_id"] != node_id
                             or row["event_type"] != event_type
                             or row["payload"] != json.loads(encoded)):
                         raise ValueError("event sequence is already bound to different content")
-        return self._row(row)
+        return {k:v for k,v in row.items() if k != "lease_owner_id"}
 
     def inspect_node_reconciliation(self, *, tenant_id: str, node_id: str,
                                     instance_id: str, limit: int = 100) -> dict:
@@ -1004,7 +1063,7 @@ class PostgresAgentTaskQueue:
                       AND revoked_at IS NULL AND status <> 'disabled'
                 ), active AS (
                     SELECT t.task_id,t.status,t.fencing_token,t.lease_until,t.reservation_id,
-                           t.lease_instance_id,t.attempts,t.max_attempts,
+                           t.lease_instance_id,t.execution_id,t.attempts,t.max_attempts,
                            t.lease_instance_id IS NOT NULL AS instance_recorded,
                            COALESCE(
                              t.lease_owner_id=n.node_id || ':' || n.instance_id
@@ -1017,14 +1076,15 @@ class PostgresAgentTaskQueue:
                       ON t.tenant_id=n.tenant_id AND t.assigned_node_id=n.node_id
                     WHERE t.status IN ('claimed','running','cancel_requested')
                 ), held AS (
-                    SELECT r.reservation_id,r.task_id,r.instance_id,r.fencing_token
+                    SELECT r.reservation_id,r.task_id,r.instance_id,r.fencing_token,r.execution_id,r.execution_started_at
                     FROM agent_task_reservations r JOIN node n
                       ON r.tenant_id=n.tenant_id AND r.node_id=n.node_id
                     WHERE r.released_at IS NULL
                 ), matched AS (
-                    SELECT r.reservation_id FROM held r JOIN active t
+                    SELECT r.reservation_id,r.execution_started_at FROM held r JOIN active t
                       ON t.reservation_id=r.reservation_id AND t.task_id=r.task_id
                      AND t.lease_instance_id=r.instance_id AND t.fencing_token=r.fencing_token
+                 AND t.execution_id IS NOT DISTINCT FROM r.execution_id
                 ), stats AS (
                     SELECT count(*) AS active_tasks,
                            count(*) FILTER (WHERE owner_matches_instance) AS current_instance_tasks,
@@ -1033,10 +1093,12 @@ class PostgresAgentTaskQueue:
                            count(*) FILTER (WHERE lease_state='missing') AS missing_leases,
                            count(*) FILTER (WHERE lease_state='unexpired') AS unexpired_leases,
                            count(*) FILTER (WHERE NOT instance_recorded) AS legacy_assignments,
-                           count(*) FILTER (WHERE reservation_id IS NULL) AS untracked_assignments
+                           count(*) FILTER (WHERE reservation_id IS NULL) AS untracked_assignments,
+                           count(*) FILTER (WHERE reservation_id IS NULL AND execution_id IS NOT NULL) AS orphan_execution_bindings
                     FROM active
                 ), sample AS (
-                    SELECT task_id,status,fencing_token,lease_until,reservation_id,attempts,max_attempts,
+                    SELECT task_id,status,fencing_token,lease_until,reservation_id,execution_id,attempts,max_attempts,
+                           (SELECT m.execution_started_at FROM matched m WHERE m.reservation_id=active.reservation_id) AS execution_started_at,
                            instance_recorded,owner_matches_instance,lease_state,
                            EXISTS(SELECT 1 FROM matched m WHERE m.reservation_id=active.reservation_id) AS reservation_matches
                     FROM active ORDER BY
@@ -1060,10 +1122,11 @@ class PostgresAgentTaskQueue:
         reserved, active_count = report["reserved_slots"], report["active_tasks"]
         own = report["current_instance_tasks"]
         held, matched = report["held_reservations"], report["matched_reservations"]
-        ledger_mismatch = held != matched or active_count - report["untracked_assignments"] != matched
+        ledger_mismatch = (held != matched or active_count - report["untracked_assignments"] != matched
+                           or report["orphan_execution_bindings"] > 0)
         report.update(
             ledger_mismatch=ledger_mismatch, untracked_reserved_slots=max(0, reserved-held),
-            schema_version=1, read_only=True, process_exit_verified=False,
+            schema_version=2, read_only=True, process_exit_verified=False,
             release_authorized=False, maintenance_active=report["maintenance_id"] is not None,
             unaccounted_reservations=max(0, reserved-own),
             current_tasks_without_reservations=max(0, own-reserved),
@@ -1110,13 +1173,13 @@ class PostgresAgentTaskQueue:
         return self._row(row)
 
     def acknowledge_cancel(self, *, tenant_id: str, task_id: str, node_id: str,
-                           lease_owner_id: str, fencing_token: int) -> dict:
+                           lease_owner_id: str, fencing_token: int, execution_id: str | None = None) -> dict:
         """Confirm that the current lease owner stopped the task process."""
         with self.store._connect() as conn:
             with conn.transaction():
                 current, node = self._lock_terminal_owned(
                     conn, tenant_id=tenant_id, task_id=task_id, node_id=node_id,
-                    lease_owner_id=lease_owner_id, fencing_token=fencing_token)
+                    lease_owner_id=lease_owner_id, fencing_token=fencing_token, execution_id=execution_id)
                 if current["status"] != "cancel_requested":
                     raise ValueError("task cancellation has not been requested")
                 row = conn.execute("""

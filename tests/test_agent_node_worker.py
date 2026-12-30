@@ -24,6 +24,7 @@ class FakeApi:
 
     def renew(self, **kwargs):
         self.calls.append(("renew", kwargs))
+        return {"status": "claimed"}
 
     def get_task(self, **kwargs):
         return {"status": "running"}
@@ -79,7 +80,7 @@ class FakeCodingRunner:
         self.calls.append(kwargs)
         if kwargs.get("on_output"):
             kwargs["on_output"]("generated code output")
-        return {"status": self.status, "exit_code": 0 if self.status == "succeeded" else 1}
+        return {"status": self.status, "exit_code": 0 if self.status == "succeeded" else 1, "root_exit_observed":True}
 
 
 class FakeSandboxRunner:
@@ -90,7 +91,7 @@ class FakeSandboxRunner:
         self.calls.append(kwargs)
         if kwargs.get("on_output"):
             kwargs["on_output"]("test output")
-        return {"status": "passed", "exit_code": 0}
+        return {"status": "passed", "exit_code": 0, "root_exit_observed":True}
 
 
 class AgentNodeWorkerTests(unittest.TestCase):
@@ -99,7 +100,7 @@ class AgentNodeWorkerTests(unittest.TestCase):
         self.coding_runner = FakeCodingRunner()
         self.api = FakeApi({
             "task_id": "task-1", "task_type": "coding", "project_id": "project-a",
-            "fencing_token": 3, "workspace_id": None,
+            "fencing_token": 3, "execution_id":"a"*32, "reservation_id":"b"*32, "workspace_id": None,
             "payload": {
                 "repository_id": "repo-a", "target_branch": "main",
                 "work_item": {"title": "Implement endpoint",
@@ -117,20 +118,25 @@ class AgentNodeWorkerTests(unittest.TestCase):
         result = self.worker.run_once()
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(len(self.workspace_manager.created), 1)
-        self.assertEqual(self.api.calls[1][0], "assign_workspace")
-        self.assertEqual(self.api.calls[2][0], "start")
+        self.assertEqual(self.api.calls[1][0], "renew")
+        self.assertEqual(self.api.calls[2][0], "assign_workspace")
+        self.assertEqual(self.api.calls[3][0], "start")
         self.assertEqual(self.api.calls[-1][0], "complete")
         self.assertTrue(self.api.events)
+        self.assertEqual(self.api.events[0]["execution_id"],"a"*32)
+        for name,args in self.api.calls[1:]:
+            self.assertEqual(args["execution_id"],"a"*32,name)
         call = self.coding_runner.calls[0]
         self.assertEqual(call["workspace_id"], "local-task-1")
         self.assertIn("Implement endpoint", call["prompt"])
         self.assertIsNotNone(call["cancel_event"])
+        self.assertEqual(call["execution_id"],"a"*32)
 
     def test_dependent_test_task_reuses_existing_local_workspace(self):
         self.workspace_manager.known.add("local-parent-workspace")
         self.api.task = {
             "task_id": "test-1", "task_type": "test", "project_id": "project-a",
-            "fencing_token": 8, "workspace_id": "local-parent-workspace",
+            "fencing_token": 8, "execution_id":"a"*32, "reservation_id":"b"*32, "workspace_id": "local-parent-workspace",
             "payload": {"repository_id": "repo-a"},
         }
         result = self.worker.run_once()
@@ -150,12 +156,31 @@ class AgentNodeWorkerTests(unittest.TestCase):
     def test_review_task_uses_injected_review_handler(self):
         self.api.task = {
             "task_id": "review-1", "task_type": "review", "project_id": "project-a",
-            "fencing_token": 2, "workspace_id": None, "payload": {"artifact_refs": ["a1"]},
+            "fencing_token": 2, "execution_id":"a"*32, "reservation_id":"b"*32, "workspace_id": None, "payload": {"artifact_refs": ["a1"]},
         }
         self.worker.review_handler = lambda task: {"status": "approved", "checked": 1}
         result = self.worker.run_once()
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(self.api.calls[-1][0], "complete")
+
+    def test_missing_binding_or_failed_preflight_never_mutates_workspace(self):
+        self.api.task.pop("execution_id")
+        self.assertEqual(self.worker.run_once()["status"],"execution_binding_missing")
+        self.assertEqual(self.workspace_manager.created,[])
+        self.assertEqual(self.coding_runner.calls,[])
+
+    def test_uncertain_terminal_response_never_fails_or_retries_task(self):
+        def rejected(**kwargs):
+            raise RuntimeError("lost completion response")
+        self.api.complete = rejected
+        result = self.worker.run_once()
+        self.assertEqual(result["status"],"execution_uncertain")
+        self.assertNotIn("fail",[call[0] for call in self.api.calls])
+
+    def test_abnormal_process_result_leaves_reservation_for_quarantine(self):
+        self.worker.coding_runner = FakeCodingRunner(status="timed_out")
+        self.assertEqual(self.worker.run_once()["status"],"execution_uncertain")
+        self.assertNotIn("fail",[call[0] for call in self.api.calls])
 
     def test_api_client_rejects_non_tls_remote_endpoint(self):
         for url in ("http://example.com", "http://localhost.evil.test",
@@ -167,3 +192,4 @@ class AgentNodeWorkerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -92,7 +92,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         response = self.api(node_key, "POST", "/agent-nodes/tasks/claim", {
             "instance_id": node["node"]["instance_id"],
             "runtime_id": runtime_id or node["runtime"],
-            "wait_seconds": 0,
+            "wait_seconds": 0, "execution_protocol": 1,
         })
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["task"]
@@ -109,21 +109,20 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             assigned = self.api(node_key, "POST",
                 f"/agent-nodes/tasks/{task['task_id']}/workspace", {
                     "instance_id": node["node"]["instance_id"],
-                    "fencing_token": task["fencing_token"],
+                    "fencing_token": task["fencing_token"], "execution_id": task["execution_id"],
                     "workspace_id": workspace_id,
                 })
             self.assertEqual(assigned.status_code, 200, assigned.text)
         started = self.api(node_key, "POST",
             f"/agent-nodes/tasks/{task['task_id']}/start", {
                 "instance_id": node["node"]["instance_id"],
-                "fencing_token": task["fencing_token"],
+                "fencing_token": task["fencing_token"], "execution_id": task["execution_id"],
             })
         self.assertEqual(started.status_code, 200, started.text)
         event = self.api(node_key, "POST",
             f"/agent-nodes/tasks/{task['task_id']}/events", {
                 "instance_id": node["node"]["instance_id"],
-                "fencing_token": task["fencing_token"],
-                "execution_id": "exec-" + uuid.uuid4().hex,
+                "fencing_token": task["fencing_token"], "execution_id": task["execution_id"],
                 "sequence": 1, "event_type": "progress",
                 "payload": {"stage": task["task_type"], "node": node_key},
             })
@@ -131,7 +130,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         completed = self.api(node_key, "POST",
             f"/agent-nodes/tasks/{task['task_id']}/complete", {
                 "instance_id": node["node"]["instance_id"],
-                "fencing_token": task["fencing_token"],
+                "fencing_token": task["fencing_token"], "execution_id": task["execution_id"],
                 "result": {"status": "passed", "workspace_id": workspace_id},
             })
         self.assertEqual(completed.status_code, 200, completed.text)
@@ -167,7 +166,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         denied = self.api("node-b", "GET",
             f"/agent-nodes/tasks/{coding_a['task_id']}",
             params={"instance_id": self.nodes["node-b"]["node"]["instance_id"],
-                    "fencing_token": coding_a["fencing_token"]})
+                    "fencing_token": coding_a["fencing_token"], "execution_id": coding_a["execution_id"]})
         self.assertEqual(denied.status_code, 403)
 
         self.run_workspace_task("node-a", coding_a)
@@ -190,13 +189,13 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         review_started = self.api("node-a", "POST",
             f"/agent-nodes/tasks/{review['task_id']}/start", {
                 "instance_id": self.nodes["node-a"]["node"]["instance_id"],
-                "fencing_token": review["fencing_token"],
+                "fencing_token": review["fencing_token"], "execution_id": review["execution_id"],
             })
         self.assertEqual(review_started.status_code, 200, review_started.text)
         review_done = self.api("node-a", "POST",
             f"/agent-nodes/tasks/{review['task_id']}/complete", {
                 "instance_id": self.nodes["node-a"]["node"]["instance_id"],
-                "fencing_token": review["fencing_token"],
+                "fencing_token": review["fencing_token"], "execution_id": review["execution_id"],
                 "result": {"quality": "passed"},
             })
         self.assertEqual(review_done.status_code, 200, review_done.text)
@@ -241,7 +240,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             {"instance_id": a["instance_id"]}).status_code, 403)
 
         # An already claimed task may still start, renew, stream and complete.
-        body = {"instance_id": a["instance_id"], "fencing_token": task_a["fencing_token"]}
+        body = {"instance_id": a["instance_id"], "fencing_token": task_a["fencing_token"], "execution_id": task_a["execution_id"]}
         task_path = f"/agent-nodes/tasks/{task_a['task_id']}"
         for action in ("start", "renew"):
             response = self.api("node-a", "POST", task_path + "/" + action, body)
@@ -346,7 +345,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             # Protect old assignments created before the new provenance column.
             conn.execute("DELETE FROM agent_task_reservations WHERE reservation_id=%s",
                          (first["reservation_id"],))
-            conn.execute("UPDATE agent_tasks SET lease_instance_id=NULL,reservation_id=NULL WHERE task_id=%s",
+            conn.execute("UPDATE agent_tasks SET lease_instance_id=NULL,reservation_id=NULL,execution_id=NULL WHERE task_id=%s",
                          (first["task_id"],))
             conn.execute("UPDATE agent_tasks SET lease_until=now()-interval '1 second' WHERE task_id=%s",
                          (legacy["task_id"],))
@@ -452,7 +451,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         task = self.claim("node-a")
         a = self.nodes["node-a"]["node"]
         args = dict(tenant_id=self.tenant, task_id=task["task_id"], node_id=a["node_id"],
-                    lease_owner_id=task["lease_owner_id"], fencing_token=task["fencing_token"], result={})
+                    lease_owner_id=task["lease_owner_id"], fencing_token=task["fencing_token"], execution_id=task["execution_id"], result={})
         original = self.queue._release_terminal_reservation
         def injected(conn, current, node, reason):
             original(conn, current, node, reason)
@@ -512,7 +511,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         self._enqueue_review()
         task = self.claim("node-a")
         a = self.nodes["node-a"]["node"]
-        body = {"instance_id": a["instance_id"], "fencing_token": task["fencing_token"]}
+        body = {"instance_id": a["instance_id"], "fencing_token": task["fencing_token"], "execution_id": task["execution_id"]}
         path = f"/agent-nodes/tasks/{task['task_id']}"
         failed = self.api("node-a", "POST", path+"/fail",
             {**body, "error_code":"TEST", "error":"fixture", "retry_delay_seconds":0})
@@ -527,7 +526,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         self.assertEqual(self._reservation_count(), 1)
         self.queue.request_cancel(tenant_id=self.tenant, task_id=retry["task_id"])
         cancelled = self.api("node-a", "POST", path+"/cancelled",
-            {**body, "fencing_token":retry["fencing_token"]})
+            {**body, "fencing_token":retry["fencing_token"], "execution_id":retry["execution_id"]})
         self.assertEqual(cancelled.status_code, 200, cancelled.text)
         self.assertEqual(self._ledger(retry)["release_reason"], "cancelled")
         self.assertEqual(self._reservation_count(), 0)
@@ -538,8 +537,8 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         legacy, tracked = self.claim("node-a"), self.claim("node-a")
         with self.store._connect() as conn:
             conn.execute("DELETE FROM agent_task_reservations WHERE reservation_id=%s", (legacy["reservation_id"],))
-            conn.execute("UPDATE agent_tasks SET reservation_id=NULL WHERE task_id=%s", (legacy["task_id"],))
-        self.run_workspace_task_on_review("node-a", legacy)
+            conn.execute("UPDATE agent_tasks SET reservation_id=NULL,execution_id=NULL WHERE task_id=%s", (legacy["task_id"],))
+        self.run_workspace_task_on_review("node-a", {**legacy,"execution_id":None})
         self.assertEqual(self._reservation_count(), 1)
         self.assertIsNone(self._ledger(tracked)["released_at"])
         self.run_workspace_task_on_review("node-a", tracked)
@@ -720,16 +719,81 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         self.assertIsNone(self._ledger(task)["released_at"])
         with self.store._connect() as conn:
             conn.execute("UPDATE agent_nodes SET current_concurrency=1 WHERE node_id=%s",(a["node_id"],))
-            conn.execute("UPDATE agent_tasks SET reservation_id=NULL,lease_instance_id=NULL WHERE task_id=%s",
+            conn.execute("UPDATE agent_tasks SET reservation_id=NULL,lease_instance_id=NULL,execution_id=NULL WHERE task_id=%s",
                          (task["task_id"],))
             conn.execute("DELETE FROM agent_task_reservations WHERE task_id=%s",(task["task_id"],))
         self.assertEqual(self.client.post(path,json=body).status_code,409)
         self.assertEqual(self._reservation_count(),1)
         self.assertEqual(self._recovery_audits(task),[])
 
+    def test_execution_binding_claim_start_events_and_retry_fencing(self):
+        self._enqueue_review()
+        first = self.claim("node-a")
+        first_id = first["execution_id"]
+        self.assertEqual(len(first_id),32)
+        ledger = self._ledger(first)
+        self.assertEqual(ledger["execution_id"],first_id)
+        self.assertIsNone(ledger["execution_started_at"])
+        a = self.nodes["node-a"]["node"]
+        path = f"/agent-nodes/tasks/{first['task_id']}"
+        scope = {"instance_id":a["instance_id"],"fencing_token":first["fencing_token"]}
+        good = {**scope,"execution_id":first_id}
+        for action,extra in (("start",{}),("renew",{}),("workspace",{"workspace_id":"wrong-ws"}),
+                             ("complete",{"result":{}}),("fail",{"error_code":"WRONG"}),("cancelled",{})):
+            for token in (None,uuid.uuid4().hex):
+                response = self.api("node-a","POST",path+"/"+action,{**scope,"execution_id":token,**extra})
+                self.assertEqual(response.status_code,403,response.text)
+        self.assertEqual(self.api("node-a","GET",path,params=scope).status_code,403)
+        self.assertEqual(self.api("node-a","GET",path,params=good).status_code,200)
+        self.assertEqual(self.api("node-a","POST",path+"/start",good).status_code,200)
+        self.assertIsNotNone(self._ledger(first)["execution_started_at"])
+        event = {**good,"sequence":1,"event_type":"process_root_spawned","payload":{"kind":"coding_agent","pid":123}}
+        self.assertEqual(self.api("node-a","POST",path+"/events",{**event,"execution_id":uuid.uuid4().hex}).status_code,403)
+        seen = self.api("node-a","POST",path+"/events",event)
+        self.assertEqual(seen.status_code,200,seen.text)
+        self.assertNotIn("lease_owner_id",seen.json())
+        self.assertEqual(self.api("node-a","POST",path+"/events",{**event,"fencing_token":99}).status_code,403)
+        self.assertEqual(self.api("node-a","POST",path+"/fail",
+            {**good,"error_code":"FIXTURE","retry_delay_seconds":0}).status_code,200)
+        second = self.claim("node-a")
+        self.assertNotEqual(second["execution_id"],first_id)
+        self.assertNotEqual(second["reservation_id"],first["reservation_id"])
+        self.assertEqual(self._ledger(first)["execution_id"],first_id)
+        newer = {"instance_id":a["instance_id"],"fencing_token":second["fencing_token"],
+                 "execution_id":second["execution_id"]}
+        self.assertEqual(self.api("node-a","POST",path+"/events",
+            {**event,"fencing_token":newer["fencing_token"]}).status_code,403)
+        self.assertEqual(self.api("node-a","POST",path+"/events",event).json()["event_id"],seen.json()["event_id"])
+        self.assertEqual(self.api("node-a","POST",path+"/complete",
+            {**newer,"execution_id":first_id,"result":{}}).status_code,403)
+        self.assertEqual(self.api("node-a","POST",path+"/complete",{**newer,"result":{}}).status_code,200)
+        self.assertEqual(self._reservation_count(),0)
+
+    def test_execution_binding_drift_blocks_mutation_and_reconciliation(self):
+        self._enqueue_review()
+        task = self.claim("node-a")
+        a = self.nodes["node-a"]["node"]
+        with self.store._connect() as conn:
+            conn.execute("UPDATE agent_task_reservations SET execution_id=%s WHERE reservation_id=%s",
+                (uuid.uuid4().hex,task["reservation_id"]))
+        path = f"/agent-nodes/tasks/{task['task_id']}"
+        scope = {"instance_id":a["instance_id"],"fencing_token":task["fencing_token"],
+                 "execution_id":task["execution_id"]}
+        self.assertEqual(self.api("node-a","POST",path+"/renew",scope).status_code,409)
+        gate_path = f"/api/admin/agent-nodes/{a['node_id']}/maintenance"
+        scope = {"instance_id":a["instance_id"],"tenant_id":self.tenant}
+        gate = self.client.post(gate_path,json=scope).json()
+        report = self.client.get(gate_path+"/reconciliation",
+            params={**scope,"maintenance_id":gate["maintenance_id"]}).json()
+        self.assertTrue(report["ledger_mismatch"])
+        self.assertEqual(report["tasks"][0]["execution_id"],task["execution_id"])
+        self.assertFalse(report["release_authorized"])
+        self.assertFalse(report["process_exit_verified"])
+        self.assertEqual(self._reservation_count(),1)
+
     def run_workspace_task_on_review(self, key, task):
         node = self.nodes[key]["node"]
-        body = {"instance_id": node["instance_id"], "fencing_token": task["fencing_token"]}
+        body = {"instance_id": node["instance_id"], "fencing_token": task["fencing_token"], "execution_id": task["execution_id"]}
         path = f"/agent-nodes/tasks/{task['task_id']}"
         started = self.api(key, "POST", path + "/start", body)
         self.assertEqual(started.status_code, 200, started.text)

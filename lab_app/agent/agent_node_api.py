@@ -70,18 +70,21 @@ class RuntimeReportRequest(BaseModel):
 
 
 class ClaimRequest(BaseModel):
+    execution_protocol: int = Field(strict=True, ge=1, le=1)
     instance_id: str = Field(min_length=1, max_length=256)
     runtime_id: str = Field(min_length=1, max_length=120)
     wait_seconds: int = Field(default=0, ge=0, le=20)
 
 
 class WorkspaceAssignRequest(BaseModel):
+    execution_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     instance_id: str = Field(min_length=1, max_length=256)
     fencing_token: int = Field(ge=1)
     workspace_id: str = Field(min_length=1, max_length=256)
 
 
 class TaskLeaseRequest(BaseModel):
+    execution_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     instance_id: str = Field(min_length=1, max_length=256)
     fencing_token: int = Field(ge=1)
     lease_seconds: int = Field(default=60, ge=5, le=3600)
@@ -97,12 +100,14 @@ class TaskEventRequest(BaseModel):
 
 
 class TaskCompleteRequest(BaseModel):
+    execution_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     instance_id: str = Field(min_length=1, max_length=256)
     fencing_token: int = Field(ge=1)
     result: dict = Field(default_factory=dict)
 
 
 class TaskFailRequest(BaseModel):
+    execution_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     instance_id: str = Field(min_length=1, max_length=256)
     fencing_token: int = Field(ge=1)
     error_code: str = Field(min_length=1, max_length=100)
@@ -383,7 +388,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
             return task_queue.assign_claimed_workspace(
                 tenant_id=node["tenant_id"], task_id=task_id,
                 node_id=node["node_id"], lease_owner_id=owner,
-                fencing_token=request.fencing_token,
+                fencing_token=request.fencing_token, execution_id=request.execution_id,
                 workspace_id=request.workspace_id)
         except Exception as exc:
             _http_error(exc)
@@ -395,7 +400,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         try:
             return task_queue.start(
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
-                lease_owner_id=owner, fencing_token=request.fencing_token)
+                lease_owner_id=owner, fencing_token=request.fencing_token, execution_id=request.execution_id)
         except Exception as exc:
             _http_error(exc)
 
@@ -406,22 +411,21 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         try:
             return task_queue.renew_lease(
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
-                lease_owner_id=owner, fencing_token=request.fencing_token,
+                lease_owner_id=owner, fencing_token=request.fencing_token, execution_id=request.execution_id,
                 lease_seconds=request.lease_seconds)
         except Exception as exc:
             _http_error(exc)
 
     @router.get("/agent-nodes/tasks/{task_id}")
     def get_task(task_id: str, instance_id: str = Query(..., min_length=1, max_length=256),
-                 fencing_token: int = Query(..., ge=1), node=Depends(authenticated_node)):
+                 fencing_token: int = Query(..., ge=1),
+                 execution_id: str | None = Query(None, pattern=r"^[a-f0-9]{32}$"),
+                 node=Depends(authenticated_node)):
         owner = lease_owner(node, instance_id)
         try:
-            task = task_queue.get_task(tenant_id=node["tenant_id"], task_id=task_id)
-            if (task["assigned_node_id"] != node["node_id"]
-                    or task["lease_owner_id"] != owner
-                    or task["fencing_token"] != fencing_token):
-                raise PermissionError("task is not owned by this Node lease")
-            return task
+            return task_queue.get_owned_task(
+                tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
+                lease_owner_id=owner, fencing_token=fencing_token, execution_id=execution_id)
         except Exception as exc:
             _http_error(exc)
 
@@ -446,7 +450,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         try:
             result = task_queue.complete(
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
-                lease_owner_id=owner, fencing_token=request.fencing_token,
+                lease_owner_id=owner, fencing_token=request.fencing_token, execution_id=request.execution_id,
                 result=request.result)
             return result
         except Exception as exc:
@@ -459,7 +463,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         try:
             result = task_queue.fail(
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
-                lease_owner_id=owner, fencing_token=request.fencing_token,
+                lease_owner_id=owner, fencing_token=request.fencing_token, execution_id=request.execution_id,
                 error_code=request.error_code, error=request.error,
                 retry_delay_seconds=request.retry_delay_seconds)
             return result
@@ -473,7 +477,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
         try:
             result = task_queue.acknowledge_cancel(
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
-                lease_owner_id=owner, fencing_token=request.fencing_token)
+                lease_owner_id=owner, fencing_token=request.fencing_token, execution_id=request.execution_id)
             return result
         except Exception as exc:
             _http_error(exc)

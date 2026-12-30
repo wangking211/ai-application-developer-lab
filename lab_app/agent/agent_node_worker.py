@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-import uuid
+import re
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -120,33 +120,33 @@ class AgentNodeApiClient:
     def claim(self, *, instance_id: str, runtime_id: str, wait_seconds: int = 10):
         response = self._request("POST", "/api/agent-nodes/tasks/claim", body={
             "instance_id": instance_id, "runtime_id": runtime_id,
-            "wait_seconds": wait_seconds,
+            "wait_seconds": wait_seconds, "execution_protocol": 1,
         })
         return response.get("task")
 
     def assign_workspace(self, *, task_id: str, instance_id: str,
-                         fencing_token: int, workspace_id: str):
+                         fencing_token: int, workspace_id: str, execution_id: str):
         return self._request("POST", f"/api/agent-nodes/tasks/{task_id}/workspace",
                              body={"instance_id": instance_id,
-                                   "fencing_token": fencing_token,
+                                   "fencing_token": fencing_token, "execution_id": execution_id,
                                    "workspace_id": workspace_id})
 
-    def start(self, *, task_id: str, instance_id: str, fencing_token: int):
+    def start(self, *, task_id: str, instance_id: str, fencing_token: int, execution_id: str):
         return self._request("POST", f"/api/agent-nodes/tasks/{task_id}/start",
                              body={"instance_id": instance_id,
-                                   "fencing_token": fencing_token})
+                                   "fencing_token": fencing_token, "execution_id": execution_id})
 
     def renew(self, *, task_id: str, instance_id: str,
-              fencing_token: int, lease_seconds: int):
+              fencing_token: int, lease_seconds: int, execution_id: str):
         return self._request("POST", f"/api/agent-nodes/tasks/{task_id}/renew",
                              body={"instance_id": instance_id,
-                                   "fencing_token": fencing_token,
+                                   "fencing_token": fencing_token, "execution_id": execution_id,
                                    "lease_seconds": lease_seconds})
 
-    def get_task(self, *, task_id: str, instance_id: str, fencing_token: int):
+    def get_task(self, *, task_id: str, instance_id: str, fencing_token: int, execution_id: str):
         return self._request("GET", f"/api/agent-nodes/tasks/{task_id}",
                              params={"instance_id": instance_id,
-                                     "fencing_token": fencing_token})
+                                     "fencing_token": fencing_token, "execution_id": execution_id})
 
     def event(self, *, task_id: str, instance_id: str, fencing_token: int,
               execution_id: str, sequence: int, event_type: str, payload: dict):
@@ -158,23 +158,23 @@ class AgentNodeApiClient:
                                    "payload": payload})
 
     def complete(self, *, task_id: str, instance_id: str,
-                 fencing_token: int, result: dict):
+                 fencing_token: int, result: dict, execution_id: str):
         return self._request("POST", f"/api/agent-nodes/tasks/{task_id}/complete",
                              body={"instance_id": instance_id,
-                                   "fencing_token": fencing_token, "result": result})
+                                   "fencing_token": fencing_token, "execution_id": execution_id, "result": result})
 
     def fail(self, *, task_id: str, instance_id: str, fencing_token: int,
-             error_code: str, error: str):
+             error_code: str, error: str, execution_id: str):
         return self._request("POST", f"/api/agent-nodes/tasks/{task_id}/fail",
                              body={"instance_id": instance_id,
-                                   "fencing_token": fencing_token,
+                                   "fencing_token": fencing_token, "execution_id": execution_id,
                                    "error_code": error_code, "error": error[:2000]})
 
     def acknowledge_cancel(self, *, task_id: str, instance_id: str,
-                           fencing_token: int):
+                           fencing_token: int, execution_id: str):
         return self._request("POST", f"/api/agent-nodes/tasks/{task_id}/cancelled",
                              body={"instance_id": instance_id,
-                                   "fencing_token": fencing_token})
+                                   "fencing_token": fencing_token, "execution_id": execution_id})
 
 
 class AgentNodeWorker:
@@ -246,11 +246,16 @@ class AgentNodeWorker:
         cancel_event = threading.Event()
         cancel_requested = threading.Event()
         lease_lost = threading.Event()
-        execution_id = uuid.uuid4().hex
+        execution_id = task.get("execution_id")
+        if (not isinstance(execution_id, str) or not re.fullmatch(r"[a-f0-9]{32}", execution_id)
+                or not isinstance(task.get("reservation_id"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", task["reservation_id"])):
+            # An old/malformed server cannot authorize local execution.
+            return {"task_id": task_id, "status": "execution_binding_missing"}
         sequence_lock = threading.Lock()
         sequence = 0
 
-        def emit(chunk: str):
+        def report_event(event_type: str, payload: dict):
             nonlocal sequence
             with sequence_lock:
                 sequence += 1
@@ -259,11 +264,28 @@ class AgentNodeWorker:
                 self.api.event(
                     task_id=task_id, instance_id=self.instance_id,
                     fencing_token=fencing, execution_id=execution_id,
-                    sequence=current_sequence, event_type="output",
-                    payload={"text": chunk[:8192]})
+                    sequence=current_sequence, event_type=event_type, payload=payload)
             except Exception:
                 lease_lost.set()
                 cancel_event.set()
+
+        def emit(chunk: str):
+            report_event("output", {"text": chunk[:8192]})
+
+        # Validate the binding before any local workspace mutation (a claim
+        # response can arrive after the lease expired or cancellation began).
+        try:
+            state = self.api.renew(
+                task_id=task_id, instance_id=self.instance_id, fencing_token=fencing,
+                execution_id=execution_id, lease_seconds=self.lease_seconds)
+            if state.get("status") == "cancel_requested":
+                self.api.acknowledge_cancel(task_id=task_id, instance_id=self.instance_id,
+                    fencing_token=fencing, execution_id=execution_id)
+                return {"task_id": task_id, "status": "cancelled"}
+            if state.get("status") != "claimed":
+                return {"task_id": task_id, "status": "execution_binding_invalid"}
+        except Exception:
+            return {"task_id": task_id, "status": "lease_lost"}
 
         def renew_loop():
             interval = max(2.0, self.lease_seconds / 3)
@@ -273,14 +295,14 @@ class AgentNodeWorker:
                     # the local Worktree is being provisioned.
                     self.api.renew(
                         task_id=task_id, instance_id=self.instance_id,
-                        fencing_token=fencing, lease_seconds=self.lease_seconds)
+                        fencing_token=fencing, execution_id=execution_id, lease_seconds=self.lease_seconds)
                     self.api.heartbeat(
                         instance_id=self.instance_id, agent_version=self.agent_version,
                         metadata={"runtime_id": self.runtime_id,
                                   "runtime_version": self.runtime_version})
                     state = self.api.get_task(
                         task_id=task_id, instance_id=self.instance_id,
-                        fencing_token=fencing)
+                        fencing_token=fencing, execution_id=execution_id)
                     if state.get("status") == "cancel_requested":
                         cancel_requested.set()
                         cancel_event.set()
@@ -292,7 +314,6 @@ class AgentNodeWorker:
 
         renewer = threading.Thread(target=renew_loop, daemon=True)
         renewer.start()
-        created_workspace_id = None
         try:
             if task_type in ("coding", "test"):
                 if workspace_id is None:
@@ -302,12 +323,11 @@ class AgentNodeWorker:
                         tenant_id=self.tenant_id, project_id=task["project_id"],
                         task_id=task_id, base_ref=payload["target_branch"])
                     workspace_id = workspace["workspace_id"]
-                    created_workspace_id = workspace_id
                     if cancel_requested.is_set() or lease_lost.is_set():
                         raise PermissionError("task lease or cancellation changed during workspace setup")
                     self.api.assign_workspace(
                         task_id=task_id, instance_id=self.instance_id,
-                        fencing_token=fencing, workspace_id=workspace_id)
+                        fencing_token=fencing, execution_id=execution_id, workspace_id=workspace_id)
                 else:
                     self.workspace_manager._workspace(workspace_id, self.tenant_id)
             if lease_lost.is_set():
@@ -315,23 +335,26 @@ class AgentNodeWorker:
             if cancel_requested.is_set():
                 self.api.acknowledge_cancel(
                     task_id=task_id, instance_id=self.instance_id,
-                    fencing_token=fencing)
+                    fencing_token=fencing, execution_id=execution_id)
                 return {"task_id": task_id, "status": "cancelled"}
             self.api.start(task_id=task_id, instance_id=self.instance_id,
-                           fencing_token=fencing)
+                           fencing_token=fencing, execution_id=execution_id)
 
+            if cancel_event.is_set():
+                return {"task_id": task_id, "status": "lease_lost"}
             if task_type == "coding":
                 result = self.coding_runner.run(
                     agent_id=self.runtime_id, workspace_id=workspace_id,
                     tenant_id=self.tenant_id, prompt=self._coding_prompt(task),
-                    on_output=emit, cancel_event=cancel_event)
+                    on_output=emit, cancel_event=cancel_event,
+                    execution_id=execution_id, process_observer=report_event)
             elif task_type == "test":
                 if self.sandbox_runner is None or not self.test_profile_id:
                     raise RuntimeError("sandbox test profile is not configured")
                 result = self.sandbox_runner.run(
                     profile_id=self.test_profile_id, workspace_id=workspace_id,
                     tenant_id=self.tenant_id, cancel_event=cancel_event,
-                    on_output=emit)
+                    on_output=emit, execution_id=execution_id, process_observer=report_event)
             elif task_type == "review":
                 if self.review_handler is None:
                     raise RuntimeError("review handler is not configured")
@@ -343,44 +366,38 @@ class AgentNodeWorker:
 
             if lease_lost.is_set():
                 return {"task_id": task_id, "status": "lease_lost"}
+            if task_type in ("coding", "test") and (
+                    result.get("root_exit_observed") is not True
+                    or result.get("status") in ("cancelled", "timed_out", "output_limited")
+                    or cancel_requested.is_set()):
+                # A root exit alone does not establish descendant/container
+                # exit after an abnormal stop. Do not auto-release/retry.
+                return {"task_id": task_id, "status": "execution_uncertain"}
             if cancel_requested.is_set():
                 self.api.acknowledge_cancel(
                     task_id=task_id, instance_id=self.instance_id,
-                    fencing_token=fencing)
+                    fencing_token=fencing, execution_id=execution_id)
                 return {"task_id": task_id, "status": "cancelled"}
             successful = result.get("status") in ("succeeded", "passed", "approved")
             if successful:
                 completed = self.api.complete(
                     task_id=task_id, instance_id=self.instance_id,
-                    fencing_token=fencing, result=result)
+                    fencing_token=fencing, execution_id=execution_id, result=result)
                 return {"task_id": task_id, "status": completed["status"],
                         "result": result}
             status = result.get("status", "failed")
             failed = self.api.fail(
                 task_id=task_id, instance_id=self.instance_id,
-                fencing_token=fencing, error_code=str(status).upper()[:100],
+                fencing_token=fencing, execution_id=execution_id, error_code=str(status).upper()[:100],
                 error=result.get("error") or "Agent task did not pass")
             return {"task_id": task_id, "status": failed["status"],
                     "result": result}
-        except Exception as exc:
-            if created_workspace_id:
-                try:
-                    self.workspace_manager.remove_worktree(
-                        workspace_id=created_workspace_id, tenant_id=self.tenant_id)
-                except Exception:
-                    pass
-            if lease_lost.is_set():
-                return {"task_id": task_id, "status": "lease_lost"}
-            if cancel_requested.is_set():
-                self.api.acknowledge_cancel(
-                    task_id=task_id, instance_id=self.instance_id,
-                    fencing_token=fencing)
-                return {"task_id": task_id, "status": "cancelled"}
-            failed = self.api.fail(
-                task_id=task_id, instance_id=self.instance_id,
-                fencing_token=fencing, error_code=type(exc).__name__.upper()[:100],
-                error="Agent Node execution failed")
-            return {"task_id": task_id, "status": failed["status"]}
+        except Exception:
+            # A transport failure, runner exception or lost terminal response
+            # is not proof of process exit. Preserve worktree and reservation;
+            # stop renewals and let the existing quarantine process resolve it.
+            return {"task_id": task_id, "status":
+                    "lease_lost" if lease_lost.is_set() else "execution_uncertain"}
         finally:
             stop_renewal.set()
             renewer.join(timeout=2)
@@ -400,6 +417,12 @@ class AgentNodeWorker:
                 backoff = 1.0
                 if result is None:
                     stop_event.wait(idle_seconds)
+                elif result["status"] in ("lease_lost", "execution_uncertain",
+                                          "execution_binding_missing", "execution_binding_invalid"):
+                    # Do not poll for further work in this worker process.
+                    # A service-manager restart still requires host-level fencing.
+                    stop_event.set()
+                    return
             except NodeApiError:
                 stop_event.wait(backoff)
                 backoff = min(backoff * 2, 30.0)
