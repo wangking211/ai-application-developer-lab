@@ -38,6 +38,7 @@ jobs:
           bash -n deploy/agent-node/macos/uninstall.sh
           bash -n deploy/agent-node/macos/upgrade.sh
           bash -n deploy/agent-node/macos/upgrade-transaction.sh
+          bash -n deploy/agent-node/macos/status.sh
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Run demo
@@ -71,6 +72,8 @@ jobs:
           python-version: '3.11'
       - name: Run cross-platform installer safety tests
         run: python -m unittest discover -s tests -p 'test_cross_platform_installers.py' -v
+      - name: Test redacted read-only runtime diagnostics
+        run: python -m unittest discover -s tests -p 'test_node_diagnostics.py' -v
       - name: Validate macOS shell syntax and plist
         if: runner.os == 'macOS'
         run: |
@@ -78,10 +81,14 @@ jobs:
           bash -n deploy/agent-node/macos/uninstall.sh
           bash -n deploy/agent-node/macos/upgrade.sh
           bash -n deploy/agent-node/macos/upgrade-transaction.sh
+          bash -n deploy/agent-node/macos/status.sh
           plutil -lint deploy/agent-node/macos/com.mizhike.mindos-agent-node.plist
       - name: Exercise POSIX symlink transaction and simulated service failures
         if: runner.os == 'macOS'
         run: python -m unittest discover -s tests -p 'test_macos_upgrade_transaction.py' -v
+      - name: Inspect real POSIX bindings and plist fixtures
+        if: runner.os == 'macOS'
+        run: python -m unittest discover -s tests -p 'test_macos_install_status.py' -v
       - name: Validate Windows PowerShell syntax
         if: runner.os == 'Windows'
         shell: pwsh
@@ -91,7 +98,9 @@ jobs:
             'deploy/agent-node/windows/uninstall.ps1',
             'deploy/agent-node/windows/upgrade.ps1',
             'deploy/agent-node/windows/upgrade-transaction.ps1',
-            'tests/test_windows_upgrade_transaction.ps1'
+            'deploy/agent-node/windows/status.ps1',
+            'tests/test_windows_upgrade_transaction.ps1',
+            'tests/test_windows_install_status.ps1'
           )
           foreach ($file in $files) {
             $tokens = $null
@@ -108,3 +117,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./tests/test_windows_upgrade_transaction.ps1
+      - name: Inspect actual NTFS installation and recovery fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/test_windows_install_status.ps1
+      - name: Install native credential dependency
+        if: runner.os == 'Windows'
+        run: python -m pip install "keyring>=25,<26"
+      - name: Round-trip a disposable Credential Manager entry as runner identity
+        if: runner.os == 'Windows'
+        run: python -c "import runpy; runpy.run_path('tests/smoke_windows_native_credential.py', run_name='__main__')"

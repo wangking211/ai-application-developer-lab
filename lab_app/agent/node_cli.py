@@ -23,7 +23,8 @@ from lab_app.agent.state_store import SQLiteStateStore
 from lab_app.agent.workspace import WorkspaceManager
 from lab_app.agent.runtime_discovery import discover_all
 
-SERVICE_NAME = "mindos-agent-node"
+from lab_app.agent.node_credentials import OSSecretStore, SERVICE_NAME
+from lab_app.agent.node_diagnostics import diagnose, process_identity, service_identity_status, startup_evidence
 
 
 def _load_config(path: str | Path) -> tuple[Path, dict[str, Any]]:
@@ -56,37 +57,6 @@ def _save_config(path: Path, data: dict) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
-
-
-class OSSecretStore:
-    """Use the configured OS credential backend; fail closed without one."""
-    def __init__(self):
-        try:
-            import keyring
-            backend = keyring.get_keyring()
-            priority = getattr(backend, "priority", 0)
-            if callable(priority):
-                priority = priority()
-            if not priority or priority <= 0:
-                raise RuntimeError("no secure OS credential backend is available")
-            self.keyring = keyring
-        except ImportError as exc:
-            raise RuntimeError("install keyring to use the OS credential store") from exc
-
-    def set(self, account: str, secret: str) -> None:
-        self.keyring.set_password(SERVICE_NAME, account, secret)
-
-    def get(self, account: str) -> str:
-        secret = self.keyring.get_password(SERVICE_NAME, account)
-        if not secret:
-            raise KeyError("Node credential is not present in the OS credential store")
-        return secret
-
-    def delete(self, account: str) -> None:
-        try:
-            self.keyring.delete_password(SERVICE_NAME, account)
-        except self.keyring.errors.PasswordDeleteError:
-            pass
 
 
 def _resolve_runtime_env(coding: dict, secret_store=None) -> dict[str, str]:
@@ -251,7 +221,17 @@ def preflight_report(worker, manager) -> dict:
 
 
 def run(config_path: str) -> None:
+    identity = process_identity()
+    policy = service_identity_status(sys.platform, identity)
+    if policy in ("unavailable", "builtin_service_account_refused", "root_refused"):
+        print(json.dumps({"schema_version": 1, "kind": "agent_node_startup_refused",
+                          "service_identity_policy": policy, "process_identity": identity,
+                          "credential_resolution": "not_checked"}), flush=True)
+        raise RuntimeError("service identity rejected")
     worker, _, _ = build_worker(config_path)
+    # Emitted by the running process, only after build_worker resolved credentials.
+    # This is local evidence, not server-side heartbeat or task readiness.
+    print(json.dumps(startup_evidence(worker.node_id, worker.instance_id, identity=identity), ensure_ascii=False), flush=True)
     stop = threading.Event()
 
     def request_stop(_signum, _frame):
@@ -279,6 +259,9 @@ def main(argv=None) -> int:
     run_parser.add_argument("--config", required=True)
     check_parser = sub.add_parser("check", help="validate local configuration and credentials")
     check_parser.add_argument("--config", required=True)
+    diagnose_parser = sub.add_parser("diagnose", help="read-only local diagnostics (does not open SQLite)")
+    diagnose_parser.add_argument("--config", required=True)
+    diagnose_parser.add_argument("--credentials", action="store_true", help="explicitly probe credentials under this process identity")
     args = parser.parse_args(argv)
     try:
         if args.command == "discover":
@@ -299,6 +282,10 @@ def main(argv=None) -> int:
                               "store": "OS keyring"}))
         elif args.command == "run":
             run(args.config)
+        elif args.command == "diagnose":
+            report = diagnose(args.config, probe_credentials=args.credentials)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report["local_checks_passed"] else 2
         elif args.command == "check":
             worker, manager, _ = build_worker(args.config)
             report = preflight_report(worker, manager)
@@ -310,9 +297,14 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print(f"Agent Node error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if args.command in ("run", "diagnose"):
+            # Exceptions from OS backends or Runtime config may include sensitive data.
+            print(f"Agent Node {args.command} failed: {type(exc).__name__}", file=sys.stderr)
+        else:
+            print(f"Agent Node error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

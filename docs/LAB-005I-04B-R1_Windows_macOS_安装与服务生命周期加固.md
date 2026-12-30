@@ -287,3 +287,69 @@ CI 配置提交：`764419afa1937d246490dc67cc4d111407e56b14`。
 - [ ] R1-05 status/diagnose 与服务身份/凭据验收。
 
 当前只达到代码和本地文件系统回归验证，不宣称完成生产验收。
+
+
+## 14. R1-04B-01：只读状态诊断、原生凭据策略与服务进程证据（2026-12-30）
+
+R1-04A CI run 52670899877：Linux 292 项（通过 291、跳过 1）、Windows 七个 Junction 动态场景、MCP 集成全部成功；macOS 作业最终 cancelled，不能记为通过。
+
+### 14.1 本轮代码
+
+- `node_credentials.py`：Windows 强制 WinVaultKeyring (Credential Manager)，macOS 强制 macOS Keyring。禁止通过环境配置或备用 backend 降级；Linux 保留原有配置 keyring 行为。凭据读写异常脱敏。
+- `node_cli run`：在构建 Worker 和读取凭据前拒绝 Windows SYSTEM、LocalService、NetworkService、macOS root，以及无法确认的 Windows/macOS 进程身份。使用实际 token SID / 有效 UID 检查，不读取环境变量用户名。非内置身份不代表无管理员权限，仍需专用服务账户及目录权限审计。
+- `node_diagnostics.py`：新 `node_cli diagnose` 读取本地配置结构、身份指纹、路径存在性/权限、Runtime 可执行文件与可选凭据。不会初始化 Worktree 或 SQLite、注册仓库、Enrollment、调用服务端或执行 Runtime；现有 `node_cli check` 仍会构建 Worker，不适合运行中的无副作用诊断。
+- `windows/status.ps1`、`macos/status.sh`：查看实际安装路径、current 绑定、release marker、服务注册与身份、恢复证据及生命周期锁。状态为快照，不持有排他锁，不修改任何配置或服务。失败的 launchctl 查询只能报告未加载或不可用，不是服务已停止的证明。
+- Worker 成功构建（包括 Node Secret、配置的 Runtime Secret 读取）后，从启动进程 stdout 输出 `agent_node_startup_local_evidence`：PID、实际 UID/SID、身份指纹、凭据策略与加载成功字段。不得把该事件单独当成 MindOS 服务端就绪。
+- 诊断不打印 secret、Runtime 凭据账户名、原配置内容、异常中可能包含的秘密或原始 launchctl/WinSW 配置。身份指纹是 Node ID + instance ID 的 SHA-256，而非凭据摘要。
+- 新增新旧路径、故障证据、凭据策略和脱敏回归测试；Windows Runner 独立使用唯一随机临时账户做原生 Credential Manager 写入、读取、删除验证，不使用 MindOS 的正式凭据，也不是 WinSW Log On 会话测试。
+
+### 14.2 验收命令
+
+请从可信的当前 Git checkout 执行状态脚本。示例实例 a，服务账户替换为现场实际账户：
+
+Windows 管理员 PowerShell 7：
+
+```powershell
+.\deploy\agent-node\windows\status.ps1 -Instance a -ExpectedServiceAccount '.\MindOSNodeA'
+```
+
+macOS 管理员终端：
+
+```bash
+sudo ./deploy/agent-node/macos/status.sh --instance a --expected-service-user mindosnodea
+```
+
+只读诊断（已安装 release 的 Python，工作目录为该实例 current；以实际服务账户运行）：
+
+```bash
+python -m lab_app.agent.node_cli diagnose --config /absolute/path/to/node.json
+python -m lab_app.agent.node_cli diagnose --config /absolute/path/to/node.json --credentials
+```
+
+Windows 将 Python 替换成 current\venv\Scripts\python.exe，config 换成 ProgramData 的该实例 JSON。默认不访问 OS 凭据，显式 --credentials 才尝试读取；若 Keychain 需要交互、实际服务账户不具备访问权限或凭据缺失，诊断不能视为通过。不要在生产维护窗口外解锁或迁移 Keychain。
+
+CLI 返回 0 代表报告检查项通过，2 代表至少一个检查失败。status 的 installation_checks_passed 仅代表本地安装/注册检查；diagnose 的 local_checks_passed 仅代表被执行的局部检查。credential_probe=not_requested / not_checked 不等于凭据成功；server_readiness 始终 not_checked。not_initialized 表示路径尚未创建、父路径看似可写，不代表数据库存在或已通过真实写入、完整性检查。os.access 不是 Windows ACL 完整证明。
+
+### 14.3 真实双实例验收记录模板
+
+在 Windows 10/11 或 Server、macOS 各准备两个已授权测试实例。禁止直接在生产实例注入故障。安装前从批准来源准备 WinSW；配置不同 Node ID、instance ID、state_db、workspace_root 和服务账户。使用 MindOS 一次性 Enrollment 代码，牢记不要提交配置原文、日志原文或凭据。
+
+| 步骤 | A 实例证据 | B 实例证据 | 验收 |
+|---|---|---|---|
+| 安装但不启动 | 状态 JSON、注册身份 | 状态 JSON、注册身份 | 身份与路径不同，均无 recovery artifacts |
+| 以服务身份启动 | 新 PID 和 startup evidence | 新 PID 和 startup evidence | 非内置 SID / 非 root UID；凭据 resolution passed |
+| 绑定真实进程 | Windows 通过 WinSW wrapper PID 和 Worker 子进程关联；macOS 同 launchd PID | 同 A | 事件必须来自本次服务启动，而非管理员 CLI；对比注册 SID/UID |
+| 服务端验收 | Node 心跳、Runtime、任务领取与完成回执 | 同 A | 身份指纹与服务端记录对应 |
+| 暂停 A 任务分发，升级 A | 前后 release 和相同身份指纹、状态、回执 | 版本/进程状态/任务回执 | A 版本变化，B 保持 |
+| A 启动故障注入（测试环境） | 原 release 回滚、恢复证据、服务端回执 | 同前 | A 恢复旧身份/任务能力，B 未受影响 |
+| 卸载 A | 注册移除、保留配置及工作数据 | 服务及 release 仍在 | 禁止自动共享 release 清理 |
+
+所有待机/启动/故障操作需在测试设备和维护窗口执行，不上传敏感数据。若存在 current.rollback / current.next / current.failed 或未确定生命周期锁，不自动删除、替换或启动；先确定原版本与服务状态并人工核验。当前没有持久化升级事务日志，因此本阶段仅报告异常恢复证据，不增加盲目 apply 的 repair 操作。
+
+### 14.4 兼容性与验收边界
+
+- 原先使用非原生或其他用户 keyring 的 Windows/macOS 节点可能无法读取现有凭据；升级前在实际服务身份和原生 backend 下核验。如需迁移，由管理员按安全凭据迁移流程处理，禁止打印 secret 或未经撤销重新 Enrollment。
+- 启动身份门禁仅拒绝列出的内置 Windows 身份和 macOS root，不自动验证普通账户所属管理员组、完整 ACL、服务登录类型或实际启动权限。
+- macOS Keychain 非交互 session 的实际可用性不能由 sudo -u、CI 进程或服务注册信息推断。
+- 扫描恢复证据不是持久化事务恢复；下一阶段需要 upgrade journal、明确恢复决策和服务端 drain/lease 门禁。
+- 新增测试及 CI 结果以新提交的 Actions 日志为准。真机双实例与服务端心跳/任务交付验收尚未完成，不得标记生产通过。
