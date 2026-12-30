@@ -81,6 +81,35 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
         self.assertEqual(self.queue.list_tasks(
             tenant_id=self.tenant, run_id=self.run), [])
 
+    def test_dependent_test_task_is_pinned_to_coding_node_and_worktree(self):
+        tasks = self.queue.enqueue_batch(
+            tenant_id=self.tenant, project_id=self.project, run_id=self.run,
+            tasks=[
+                {"task_key": "code", "task_type": "coding",
+                 "payload": {"instruction": "code"}, "required_capabilities": ["coding"]},
+                {"task_key": "test", "task_type": "test",
+                 "payload": {"instruction": "test"}, "required_capabilities": ["test"],
+                 "depends_on": ["code"]},
+            ])
+        coding = self.claim(node="node-a", owner="owner-a")
+        self.queue.assign_claimed_workspace(
+            tenant_id=self.tenant, task_id=coding["task_id"], node_id="node-a",
+            lease_owner_id=coding["lease_owner_id"],
+            fencing_token=coding["fencing_token"], workspace_id="local-ws-a")
+        self.queue.complete(
+            tenant_id=self.tenant, task_id=coding["task_id"], node_id="node-a",
+            lease_owner_id=coding["lease_owner_id"],
+            fencing_token=coding["fencing_token"], result={"ok": True})
+        self.assertIsNone(self.queue.claim_next(
+            tenant_id=self.tenant, node_id="node-b", lease_owner_id="owner-b",
+            capabilities=["test"], agent_runtime_ids=["codex"]))
+        test_task = self.queue.claim_next(
+            tenant_id=self.tenant, node_id="node-a", lease_owner_id="owner-a-test",
+            capabilities=["test"], agent_runtime_ids=["codex"])
+        self.assertEqual(test_task["task_id"], tasks[1]["task_id"])
+        self.assertEqual(test_task["workspace_id"], "local-ws-a")
+        self.assertEqual(test_task["affinity_node_id"], "node-a")
+
     def test_two_nodes_cannot_claim_same_task(self):
         task = self.enqueue()
         def claim(node):
