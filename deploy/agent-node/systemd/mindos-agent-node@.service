@@ -26,7 +26,7 @@ RestrictSUIDSGID=true
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/var/lib/mindos-agent /srv/git
+ReadWritePaths=/etc/mindos-agent /var/lib/mindos-agent /srv/git
 
 [Install]
 WantedBy=multi-user.target
