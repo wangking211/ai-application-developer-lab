@@ -103,6 +103,19 @@ class PostgresAgentNodeRegistryTests(unittest.TestCase):
             node_id=node["node_id"], node_secret=secret,
             instance_id=node["instance_id"]), node["max_concurrency"] - 1)
 
+    def test_heartbeat_does_not_overwrite_server_managed_slot_count(self):
+        registered = self.enroll()
+        node, secret = registered["node"], registered["node_secret"]
+        self.assertTrue(self.registry.reserve_slot(
+            node_id=node["node_id"], node_secret=secret,
+            instance_id=node["instance_id"]))
+        self.registry.heartbeat(
+            node_id=node["node_id"], node_secret=secret,
+            instance_id=node["instance_id"], current_concurrency=None)
+        current = next(item for item in self.registry.list_nodes(
+            tenant_id=node["tenant_id"]) if item["node_id"] == node["node_id"])
+        self.assertEqual(current["current_concurrency"], 1)
+
     def test_runtime_report_is_untrusted_until_admin_approval(self):
         registered = self.enroll()
         node, secret = registered["node"], registered["node_secret"]
