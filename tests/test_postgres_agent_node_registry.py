@@ -1,0 +1,159 @@
+"""PostgreSQL integration tests for LAB-005I-01B Agent Node registry."""
+import os
+import unittest
+import uuid
+
+from lab_app.agent.postgres_state_store import PostgresStateStore
+from lab_app.agent.postgres_agent_node_registry import PostgresAgentNodeRegistry
+
+
+DSN = os.getenv("LAB_TEST_POSTGRES_DSN")
+
+
+@unittest.skipUnless(DSN, "LAB_TEST_POSTGRES_DSN is not configured")
+class PostgresAgentNodeRegistryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.store = PostgresStateStore(DSN)
+        cls.registry = PostgresAgentNodeRegistry(cls.store)
+
+    def enroll(self, tenant=None, display_name="Build Node"):
+        enrollment = self.registry.create_enrollment(
+            tenant_id=tenant or ("node-test-" + uuid.uuid4().hex),
+            display_name=display_name, created_by="platform-admin",
+            ttl_seconds=600, max_concurrency=3)
+        return self.registry.consume_enrollment(
+            enrollment_code=enrollment["enrollment_code"],
+            instance_id="instance-" + uuid.uuid4().hex,
+            os_arch="linux-x86_64", metadata={"region": "test"})
+
+    def test_enrollment_code_is_single_use_and_secret_is_not_persisted(self):
+        enrollment = self.registry.create_enrollment(
+            tenant_id="tenant-" + uuid.uuid4().hex,
+            display_name="Node One", created_by="admin", max_concurrency=4)
+        registered = self.registry.consume_enrollment(
+            enrollment_code=enrollment["enrollment_code"], instance_id="boot-1")
+        node = registered["node"]
+        self.assertEqual(node["max_concurrency"], 4)
+        self.assertNotIn("credential_hash", node)
+        self.assertNotIn("node_secret", node)
+        self.assertTrue(registered["node_secret"])
+        with self.assertRaises(PermissionError):
+            self.registry.consume_enrollment(
+                enrollment_code=enrollment["enrollment_code"], instance_id="boot-2")
+
+    def test_enrollment_expiry_is_enforced(self):
+        enrollment = self.registry.create_enrollment(
+            tenant_id="tenant-" + uuid.uuid4().hex,
+            display_name="Expired Node", created_by="admin")
+        with self.store._connect() as conn:
+            conn.execute("""
+                UPDATE agent_node_enrollments SET expires_at=now()-interval '1 second'
+                WHERE enrollment_id=%s
+            """, (enrollment["enrollment_id"],))
+        with self.assertRaises(PermissionError):
+            self.registry.consume_enrollment(
+                enrollment_code=enrollment["enrollment_code"], instance_id="boot-expired")
+
+    def test_node_authentication_heartbeat_and_instance_fencing(self):
+        registered = self.enroll()
+        node = registered["node"]
+        secret = registered["node_secret"]
+        with self.assertRaises(PermissionError):
+            self.registry.authenticate_node(node_id=node["node_id"], node_secret="wrong")
+        active = self.registry.authenticate_node(node_id=node["node_id"], node_secret=secret)
+        self.assertEqual(active["tenant_id"], node["tenant_id"])
+        beat = self.registry.heartbeat(
+            node_id=node["node_id"], node_secret=secret,
+            instance_id=node["instance_id"], current_concurrency=2,
+            agent_version="node-agent/1.0", metadata={"load": "normal"})
+        self.assertEqual(beat["current_concurrency"], 2)
+        rotated = "instance-restart-" + uuid.uuid4().hex
+        self.registry.activate_instance(
+            node_id=node["node_id"], node_secret=secret, instance_id=rotated)
+        with self.assertRaises(PermissionError):
+            self.registry.heartbeat(
+                node_id=node["node_id"], node_secret=secret,
+                instance_id=node["instance_id"], current_concurrency=0)
+        current = self.registry.heartbeat(
+            node_id=node["node_id"], node_secret=secret,
+            instance_id=rotated, current_concurrency=0)
+        self.assertEqual(current["instance_id"], rotated)
+
+    def test_concurrency_limit_is_enforced(self):
+        registered = self.enroll()
+        node, secret = registered["node"], registered["node_secret"]
+        with self.assertRaises(ValueError):
+            self.registry.heartbeat(
+                node_id=node["node_id"], node_secret=secret,
+                instance_id=node["instance_id"], current_concurrency=4)
+
+    def test_runtime_report_is_untrusted_until_admin_approval(self):
+        registered = self.enroll()
+        node, secret = registered["node"], registered["node_secret"]
+        reported = self.registry.report_runtime(
+            node_id=node["node_id"], node_secret=secret,
+            instance_id=node["instance_id"], runtime_id="codex",
+            version="1.2.3", capabilities=["coding", "python", "shell"])
+        self.assertFalse(reported["approved"])
+        self.assertEqual(self.registry.list_approved_runtimes(
+            tenant_id=node["tenant_id"]), [])
+        approved = self.registry.approve_runtime(
+            tenant_id=node["tenant_id"], node_id=node["node_id"],
+            runtime_id="codex", approved_capabilities=["coding", "python"],
+            approved_by="platform-admin")
+        self.assertTrue(approved["approved"])
+        self.assertEqual(approved["approved_capabilities"], ["coding", "python"])
+        self.assertEqual(len(self.registry.list_approved_runtimes(
+            tenant_id=node["tenant_id"])), 1)
+        with self.assertRaises(ValueError):
+            self.registry.approve_runtime(
+                tenant_id=node["tenant_id"], node_id=node["node_id"],
+                runtime_id="codex", approved_capabilities=["unknown-capability"],
+                approved_by="platform-admin")
+
+    def test_runtime_version_change_invalidates_previous_approval(self):
+        registered = self.enroll()
+        node, secret = registered["node"], registered["node_secret"]
+        args = dict(node_id=node["node_id"], node_secret=secret,
+                    instance_id=node["instance_id"], runtime_id="opencode",
+                    capabilities=["coding", "python"])
+        self.registry.report_runtime(version="1.0.0", **args)
+        self.registry.approve_runtime(
+            tenant_id=node["tenant_id"], node_id=node["node_id"],
+            runtime_id="opencode", approved_capabilities=["coding"],
+            approved_by="admin")
+        changed = self.registry.report_runtime(version="2.0.0", **args)
+        self.assertFalse(changed["approved"])
+        self.assertEqual(self.registry.list_approved_runtimes(
+            tenant_id=node["tenant_id"]), [])
+
+    def test_node_revocation_invalidates_credentials_and_runtime_approval(self):
+        registered = self.enroll()
+        node, secret = registered["node"], registered["node_secret"]
+        self.registry.report_runtime(
+            node_id=node["node_id"], node_secret=secret,
+            instance_id=node["instance_id"], runtime_id="codex",
+            version="1.0", capabilities=["coding"])
+        self.registry.approve_runtime(
+            tenant_id=node["tenant_id"], node_id=node["node_id"],
+            runtime_id="codex", approved_capabilities=["coding"],
+            approved_by="admin")
+        revoked = self.registry.revoke_node(
+            tenant_id=node["tenant_id"], node_id=node["node_id"],
+            revoked_by="admin", reason="Node decommissioned by operator")
+        self.assertEqual(revoked["status"], "disabled")
+        with self.assertRaises(PermissionError):
+            self.registry.authenticate_node(node_id=node["node_id"], node_secret=secret)
+        self.assertEqual(self.registry.list_approved_runtimes(
+            tenant_id=node["tenant_id"]), [])
+
+    def test_node_listing_is_tenant_scoped(self):
+        registered = self.enroll()
+        node = registered["node"]
+        self.assertEqual(len(self.registry.list_nodes(tenant_id=node["tenant_id"])), 1)
+        self.assertEqual(self.registry.list_nodes(tenant_id="unrelated-tenant"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
