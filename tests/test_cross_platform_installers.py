@@ -41,6 +41,25 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertIn('ln -sfn "../../releases/$SHA" "$INSTANCE_ROOT/current"', script)
         self.assertIn('$INSTANCE_ROOT/current', script)
 
+    def test_windows_upgrade_is_transactional_and_scoped_to_one_instance(self):
+        script = self.read("deploy/agent-node/windows/upgrade.ps1")
+        self.assertIn("current.rollback", script)
+        self.assertIn("current.failed", script)
+        self.assertIn("Start-Service", script)
+        self.assertIn("Stop-Service", script)
+        self.assertIn("previous binding was restored", script)
+        self.assertIn('$serviceName="MindOSAgentNode-$Instance"', script)
+        self.assertNotIn("node_cli check", script)
+
+    def test_macos_upgrade_uses_instance_symlink_and_rollback(self):
+        script = self.read("deploy/agent-node/macos/upgrade.sh")
+        self.assertIn('CURRENT="$INSTANCE_ROOT/current"', script)
+        self.assertIn('BACKUP_LINK="$INSTANCE_ROOT/current.rollback"', script)
+        self.assertIn('mv "$CURRENT" "$BACKUP_LINK"', script)
+        self.assertIn('launchctl bootstrap system "$PLIST"', script)
+        self.assertIn('restoring previous release binding', script)
+        self.assertIn('sudo -u "$SERVICE_USER"', script)
+
     def test_macos_uninstaller_preserves_support_directory(self):
         script = self.read("deploy/agent-node/macos/uninstall.sh")
         self.assertNotIn('rm -rf "/Library/Application Support/MindOSAgent"', script)
