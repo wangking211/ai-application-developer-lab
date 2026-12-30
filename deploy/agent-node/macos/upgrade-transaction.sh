@@ -4,9 +4,11 @@
 # Tests substitute process-control callbacks but use real filesystem symlinks.
 switch_release() (
   set -Eeuo pipefail
-  local current="$1" target="$2" was_loaded="$3" stop="$4" start="$5" wait_running="$6"
-  local backup="${current}.rollback" next="${current}.next"
-  local armed=0 switched=0 rc old
+  # Bash 3.2 may unwind function locals before EXIT. The function already runs
+  # in a subshell, so use subshell-scoped variables for rollback evidence.
+  current="$1" target="$2" was_loaded="$3" stop="$4" start="$5" wait_running="$6"
+  backup="${current}.rollback" next="${current}.next"
+  armed=0 switched=0 rc=0 old=""
   # Never overwrite existing operator recovery evidence or a regular file.
   [[ -L "$current" && -d "$current" ]] || { echo "Invalid current release binding." >&2; exit 2; }
   [[ ! -e "$backup" && ! -L "$backup" && ! -e "$next" && ! -L "$next" ]] || {
@@ -62,3 +64,4 @@ switch_release() (
   armed=0
   rm -f "$backup"
 )
+
