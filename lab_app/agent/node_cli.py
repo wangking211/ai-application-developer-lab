@@ -1,0 +1,228 @@
+"""LAB-005I-03: cross-platform Agent Node bootstrap and foreground runner.
+
+Secrets are stored through the OS credential backend (keyring), never in the
+JSON configuration. The process is intended to be supervised by systemd,
+Windows Service Wrapper, or launchd.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+from lab_app.agent.agent_node_worker import AgentNodeApiClient, AgentNodeWorker
+from lab_app.agent.coding_agent import AgentCommandConfig, CodingAgentRunner
+from lab_app.agent.sandbox import ContainerTestRunner, TestProfile
+from lab_app.agent.state_store import SQLiteStateStore
+from lab_app.agent.workspace import WorkspaceManager
+
+SERVICE_NAME = "mindos-agent-node"
+
+
+def _load_config(path: str | Path) -> tuple[Path, dict[str, Any]]:
+    config_path = Path(path).expanduser().resolve()
+    if not config_path.is_file():
+        raise FileNotFoundError(f"configuration file not found: {config_path}")
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("configuration root must be an object")
+    required = ("server_url", "tenant_id", "runtime_id", "runtime_version",
+                "capabilities", "workspace_root", "state_db", "repositories",
+                "coding_agent")
+    missing = [key for key in required if key not in data]
+    if missing:
+        raise ValueError("configuration missing required fields: " + ", ".join(missing))
+    return config_path, data
+
+
+def _save_config(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                         encoding="utf-8")
+    try:
+        os.chmod(temporary, 0o600)
+    except OSError:
+        pass
+    temporary.replace(path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+class OSSecretStore:
+    """Use the configured OS credential backend; fail closed without one."""
+    def __init__(self):
+        try:
+            import keyring
+            backend = keyring.get_keyring()
+            priority = getattr(backend, "priority", 0)
+            if callable(priority):
+                priority = priority()
+            if not priority or priority <= 0:
+                raise RuntimeError("no secure OS credential backend is available")
+            self.keyring = keyring
+        except ImportError as exc:
+            raise RuntimeError("install keyring to use the OS credential store") from exc
+
+    def set(self, account: str, secret: str) -> None:
+        self.keyring.set_password(SERVICE_NAME, account, secret)
+
+    def get(self, account: str) -> str:
+        secret = self.keyring.get_password(SERVICE_NAME, account)
+        if not secret:
+            raise KeyError("Node credential is not present in the OS credential store")
+        return secret
+
+    def delete(self, account: str) -> None:
+        try:
+            self.keyring.delete_password(SERVICE_NAME, account)
+        except self.keyring.errors.PasswordDeleteError:
+            pass
+
+
+def enroll(config_path: str) -> dict:
+    path, config = _load_config(config_path)
+    if config.get("node_id"):
+        raise ValueError("this configuration is already enrolled; revoke it before re-enrollment")
+    code = getpass.getpass("One-time MindOS enrollment code: ").strip()
+    if not code:
+        raise ValueError("enrollment code is required")
+    instance_id = "node-boot-" + uuid.uuid4().hex
+    registration = AgentNodeApiClient.enroll(
+        base_url=config["server_url"], enrollment_code=code,
+        instance_id=instance_id, os_arch=f"{sys.platform}-{os.name}",
+        metadata={"agent_version": "lab-agent-node/0.1"})
+    node = registration.get("node")
+    secret = registration.get("node_secret")
+    if not isinstance(node, dict) or not node.get("node_id") or not isinstance(secret, str):
+        raise RuntimeError("enrollment response did not contain Node credentials")
+    store = OSSecretStore()
+    store.set(node["node_id"], secret)
+    config["node_id"] = node["node_id"]
+    config["instance_id"] = instance_id
+    _save_config(path, config)
+    return {"node_id": node["node_id"], "instance_id": instance_id,
+            "credential_store": "OS keyring", "secret_written_to_config": False}
+
+
+def build_worker(config_path: str):
+    path, config = _load_config(config_path)
+    node_id = config.get("node_id")
+    instance_id = config.get("instance_id")
+    if not node_id or not instance_id:
+        raise ValueError("Node is not enrolled; run the enroll command first")
+    secret = OSSecretStore().get(node_id)
+    api = AgentNodeApiClient(
+        base_url=config["server_url"], node_id=node_id, node_secret=secret,
+        timeout_seconds=int(config.get("api_timeout_seconds", 30)))
+
+    local_state_path = Path(config["state_db"]).expanduser()
+    workspace_root = Path(config["workspace_root"]).expanduser()
+    state = SQLiteStateStore(local_state_path)
+    manager = WorkspaceManager(workspace_root, state_store=state)
+    for item in config["repositories"]:
+        if not isinstance(item, dict):
+            raise ValueError("repository entries must be objects")
+        manager.register_repository(
+            repository_id=item["repository_id"], tenant_id=config["tenant_id"],
+            project_id=item["project_id"], local_path=item["local_path"],
+            default_branch=item.get("default_branch", "main"))
+
+    coding = config["coding_agent"]
+    command = AgentCommandConfig(
+        agent_id=config["runtime_id"],
+        executable=coding["executable"],
+        argv_template=tuple(coding["argv_template"]),
+        timeout_seconds=int(coding.get("timeout_seconds", 1800)),
+        max_output_bytes=int(coding.get("max_output_bytes", 512 * 1024)),
+        extra_env=coding.get("extra_env", {}),
+    )
+    coding_runner = CodingAgentRunner(manager, [command])
+
+    sandbox_config = config.get("sandbox")
+    sandbox_runner = None
+    test_profile_id = None
+    if sandbox_config:
+        profile = TestProfile(
+            profile_id=sandbox_config["profile_id"],
+            image=sandbox_config["image"],
+            argv=tuple(sandbox_config["argv"]),
+            timeout_seconds=int(sandbox_config.get("timeout_seconds", 600)),
+            memory_limit=sandbox_config.get("memory_limit", "1g"),
+            cpu_limit=sandbox_config.get("cpu_limit", "2"),
+            pids_limit=int(sandbox_config.get("pids_limit", 128)),
+            tmpfs_size=sandbox_config.get("tmpfs_size", "256m"),
+        )
+        sandbox_runner = ContainerTestRunner(
+            manager, [profile], engine=sandbox_config.get("engine", "docker"))
+        test_profile_id = profile.profile_id
+
+    worker = AgentNodeWorker(
+        api_client=api, node_id=node_id, instance_id=instance_id,
+        tenant_id=config["tenant_id"], runtime_id=config["runtime_id"],
+        runtime_version=config["runtime_version"],
+        capabilities=config["capabilities"], workspace_manager=manager,
+        coding_runner=coding_runner, sandbox_runner=sandbox_runner,
+        test_profile_id=test_profile_id,
+        lease_seconds=int(config.get("lease_seconds", 60)),
+        poll_wait_seconds=int(config.get("poll_wait_seconds", 10)),
+        agent_version=config.get("agent_version", "lab-agent-node/0.1"),
+    )
+    return worker, manager, state
+
+
+def run(config_path: str) -> None:
+    worker, _, _ = build_worker(config_path)
+    stop = threading.Event()
+
+    def request_stop(_signum, _frame):
+        stop.set()
+
+    import signal
+    signal.signal(signal.SIGINT, request_stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, request_stop)
+    worker.run_forever(stop)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="mindos-agent-node")
+    sub = parser.add_subparsers(dest="command", required=True)
+    enroll_parser = sub.add_parser("enroll", help="enroll this machine using a one-time code")
+    enroll_parser.add_argument("--config", required=True)
+    run_parser = sub.add_parser("run", help="run the Node worker in the foreground")
+    run_parser.add_argument("--config", required=True)
+    check_parser = sub.add_parser("check", help="validate local configuration and credentials")
+    check_parser.add_argument("--config", required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "enroll":
+            print(json.dumps(enroll(args.config), ensure_ascii=False, indent=2))
+        elif args.command == "run":
+            run(args.config)
+        elif args.command == "check":
+            worker, manager, _ = build_worker(args.config)
+            print(json.dumps({
+                "node_id": worker.node_id, "runtime_id": worker.runtime_id,
+                "repositories_registered": len(manager.repositories),
+                "workspace_root": str(manager.root),
+                "credential_store": "OS keyring",
+            }, ensure_ascii=False, indent=2))
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"Agent Node error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
