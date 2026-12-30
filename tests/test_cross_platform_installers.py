@@ -35,6 +35,11 @@ class CrossPlatformInstallerTests(unittest.TestCase):
         self.assertNotIn('rm -rf "/Library/Application Support/MindOSAgent"', script)
         self.assertIn("Keychain credentials", script)
         self.assertIn("Other Agent Node launchd instances remain", script)
+        self.assertIn('PLIST="/Library/LaunchDaemons/com.mizhike.mindos-agent-node.$INSTANCE.plist"', script)
+        self.assertIn('launchctl bootout system "$PLIST"', script)
+        self.assertIn('rm -f "$PLIST"', script)
+        self.assertNotIn('PLIST=""', script)
+        self.assertIn("OTHER_PLISTS=", script)
 
 
 if __name__ == "__main__":
