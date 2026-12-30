@@ -405,3 +405,13 @@ Sandbox runner 增加 cancel_event 和输出回调。文档：`docs/LAB-005I-02_
 
 
 **Node preflight / doctor:** `python -m lab_app.agent.node_cli check --config <node.json>` now validates the local credential backend, registered Git repositories/default branches, Runtime executable configuration and workspace-root write access. It warns when a repository checkout contains uncommitted changes.
+
+
+### LAB-005I-04：Linux Agent Node 安装与升级
+
+- `deploy/agent-node/linux/install.sh`：幂等安装/升级，按 Git commit 建立版本目录，原子切换 current。
+- `deploy/agent-node/linux/uninstall.sh`：安全卸载服务与应用版本，默认保留配置、Keyring、SQLite 状态、Worktree。
+- `tests/test_node_installer.py`：验证安装器不覆盖 Node 配置、不删除工作数据。
+- `docs/LAB-005I-04_Linux_Node_安装升级与卸载.md`：安装、Enrollment、升级、回滚与卸载步骤。
+
+Linux headless systemd 的 OS Keyring/Secret Service 必须先在目标发行版验证；安装器不会降级到明文凭据存储。Windows/macOS 自动安装脚本仍在后续跨平台阶段。
