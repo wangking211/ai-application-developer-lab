@@ -718,3 +718,7 @@ python -m lab_app.agent.node_cli execution-journal-resolve --config node.json \
 - 首轮真实 Docker CI 揭示原有 `--mount ...,rw` 非法参数：去掉独立 rw 字段（bind 默认读写），
   保持根文件系统 read-only；真实测试同时检查工作区写入。控制命令 stdout 严格解析，
   stderr 不混入机器可读证据；CI 专用固定夹具允许显示参数拒绝原因。
+
+- 真实工作区标记读写测试揭示 capability-drop 下默认容器 root 无法访问服务账户 0700 工作区。
+  POSIX 执行使用服务账户实际有效 UID:GID（不 chmod、不恢复 DAC 权限）；适用直接映射宿主 UID 的
+  daemon，userns-remap、Docker Desktop/Windows 权限映射仍需实机验证和受控配置。

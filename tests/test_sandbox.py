@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 import threading
@@ -106,6 +107,7 @@ else: sys.exit(2)
         self.assertIn("--security-opt=no-new-privileges", command)
         self.assertIn("--pull=never", command)
         self.assertIn("--pids-limit=128", command)
+        self.assertEqual(command[command.index("--user")+1],f"{os.geteuid()}:{os.getegid()}")
         self.assertEqual(command[command.index("--mount")+1],
                          f"type=bind,src={Path(self.workspace['worktree_path']).resolve()},dst=/workspace")
         self.assertIn(IMAGE, command)

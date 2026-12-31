@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import os
 import re
 import shutil
 import threading
@@ -100,6 +101,11 @@ class ContainerTestRunner:
             raise PermissionError("workspace path is outside managed root")
         if "," in str(path):
             raise ValueError("workspace path cannot contain commas for container mount syntax")
+        # A capability-dropped container root cannot bypass permissions on
+        # a POSIX service account's private worktree. Match its effective
+        # numeric identity rather than chmod-ing the workspace or granting caps.
+        user = (["--user",f"{os.geteuid()}:{os.getegid()}"]
+                if hasattr(os,"geteuid") and hasattr(os,"getegid") else [])
         return [
             self.engine, "create",
             "--network=none",
@@ -108,6 +114,7 @@ class ContainerTestRunner:
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
+            *user,
             f"--pids-limit={profile.pids_limit}",
             f"--memory={profile.memory_limit}",
             f"--cpus={profile.cpu_limit}",
