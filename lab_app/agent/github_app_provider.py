@@ -91,9 +91,18 @@ class GitHubAppReadProvider:
 
     def list_reviews(self, repository: str, pr_number: int) -> list[dict]:
         repository = self._repository(repository)
-        data = self._request(
-            f"{self.api_root}/repos/{repository}/pulls/{pr_number}/reviews?per_page=100")
-        return data if isinstance(data, list) else []
+        if not isinstance(pr_number, int) or pr_number < 1:
+            raise ValueError("pr_number must be positive")
+        reviews = []
+        for page in range(1, 11):
+            data = self._request(
+                f"{self.api_root}/repos/{repository}/pulls/{pr_number}/reviews?per_page=100&page={page}")
+            if not isinstance(data, list):
+                raise RuntimeError("GitHub review response is invalid")
+            reviews.extend(data)
+            if len(data) < 100:
+                return reviews
+        raise RuntimeError("GitHub review history exceeds the supported pagination limit")
 
     def list_review_threads(self, repository: str, pr_number: int) -> list[dict]:
         repository = self._repository(repository)
@@ -103,8 +112,9 @@ class GitHubAppReadProvider:
           repository(owner:$owner, name:$name) {
             pullRequest(number:$number) {
               reviewThreads(first:100, after:$cursor) {
-                nodes { id isResolved path line startLine comments(first:20) {
+                nodes { id isResolved path line startLine comments(first:100) {
                   nodes { id body author { login } createdAt }
+                  pageInfo { hasNextPage }
                 } }
                 pageInfo { hasNextPage endCursor }
               }
@@ -125,7 +135,12 @@ class GitHubAppReadProvider:
                 connection = data["data"]["repository"]["pullRequest"]["reviewThreads"]
             except (KeyError, TypeError) as exc:
                 raise RuntimeError("GitHub GraphQL response omitted review threads") from exc
-            threads.extend(connection.get("nodes") or [])
+            page_threads = connection.get("nodes") or []
+            for thread in page_threads:
+                comment_page = ((thread.get("comments") or {}).get("pageInfo") or {})
+                if comment_page.get("hasNextPage"):
+                    raise RuntimeError("a review thread exceeds the supported comment limit")
+            threads.extend(page_threads)
             page = connection.get("pageInfo") or {}
             if not page.get("hasNextPage"):
                 return threads

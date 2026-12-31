@@ -27,8 +27,14 @@ class ReleaseRequest(_ScopedRequest):
     confirm_review_completed: StrictBool
 
 
+class ReviewFeedbackDecisionRequest(_ScopedRequest):
+    approved: StrictBool
+    comment: str = Field(default="", max_length=4000)
+
+
 def install_software_run_delivery_api(app: FastAPI, *, delivery,
                                       admin_authorizer, pr_lifecycle=None,
+                                      remediation_service=None,
                                       prefix: str = "/api") -> None:
     """Mount operator actions; no Agent Node credential can invoke these routes."""
     router = APIRouter(prefix=prefix)
@@ -112,6 +118,46 @@ def install_software_run_delivery_api(app: FastAPI, *, delivery,
         if pr_lifecycle is None:
             raise HTTPException(status_code=503, detail="PR lifecycle synchronization is not configured")
         return invoke(lambda: pr_lifecycle.get(tenant_id=tenant_id, run_id=run_id))
+
+    @router.post("/admin/software-runs/{run_id}/delivery/review-feedback/sync")
+    def sync_review_feedback(run_id: str, request: _ScopedRequest,
+                             principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if remediation_service is None:
+            raise HTTPException(status_code=503, detail="PR remediation service is not configured")
+        return invoke(lambda: remediation_service.collect(
+            tenant_id=request.tenant_id, run_id=run_id))
+
+    @router.get("/admin/software-runs/{run_id}/delivery/review-feedback/{feedback_id}")
+    def get_review_feedback(run_id: str, feedback_id: str, tenant_id: str,
+                            principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        if remediation_service is None:
+            raise HTTPException(status_code=503, detail="PR remediation service is not configured")
+        def load_feedback():
+            record = remediation_service.get(tenant_id=tenant_id, feedback_id=feedback_id)
+            if record.get("source_run_id") != run_id:
+                raise PermissionError("feedback does not belong to this SoftwareRun")
+            return record
+        return invoke(load_feedback)
+
+    @router.post("/admin/software-runs/{run_id}/delivery/review-feedback/{feedback_id}/decision")
+    def decide_review_feedback(run_id: str, feedback_id: str,
+                               request: ReviewFeedbackDecisionRequest,
+                               principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if remediation_service is None:
+            raise HTTPException(status_code=503, detail="PR remediation service is not configured")
+        def decide():
+            record = remediation_service.get(
+                tenant_id=request.tenant_id, feedback_id=feedback_id)
+            if record.get("source_run_id") != run_id:
+                raise PermissionError("feedback does not belong to this SoftwareRun")
+            return remediation_service.decide(
+                tenant_id=request.tenant_id, feedback_id=feedback_id,
+                reviewer=principal, approved=request.approved,
+                comment=request.comment)
+        return invoke(decide)
 
     @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")
     def release(run_id: str, request: ReleaseRequest,

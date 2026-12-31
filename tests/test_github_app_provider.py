@@ -64,6 +64,31 @@ class GitHubAppProviderTests(unittest.TestCase):
         self.assertEqual(transport.calls[0]["method"], "POST")
         self.assertEqual(transport.calls[1]["body"]["variables"]["cursor"], "cursor-1")
 
+    def test_reviews_follow_rest_pagination(self):
+        transport = FakeTransport([
+            (200, [{"id": i, "state": "COMMENTED"} for i in range(100)]),
+            (200, []),
+        ])
+        provider = GitHubAppReadProvider(
+            installation_token_provider=lambda: "token", transport=transport)
+        reviews = provider.list_reviews("acme/project", 2)
+        self.assertEqual(len(reviews), 100)
+        self.assertIn("page=1", transport.calls[0]["url"])
+        self.assertIn("page=2", transport.calls[1]["url"])
+
+    def test_review_thread_comment_overflow_fails_closed(self):
+        transport = FakeTransport([(
+            200, {"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "nodes": [{"id": "thread-1", "isResolved": False,
+                           "comments": {"nodes": [], "pageInfo": {"hasNextPage": True}}}],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }}}}},
+        )])
+        provider = GitHubAppReadProvider(
+            installation_token_provider=lambda: "token", transport=transport)
+        with self.assertRaises(RuntimeError):
+            provider.list_review_threads("acme/project", 2)
+
     def test_rejects_bad_repo_and_sha_before_network(self):
         transport = FakeTransport([])
         provider = GitHubAppReadProvider(
