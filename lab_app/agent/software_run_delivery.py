@@ -20,12 +20,13 @@ class PostgresSoftwareRunDelivery:
     """Persist the integration/test/review state machine for one SoftwareRun."""
 
     def __init__(self, state_store, task_queue, workspace_manager, test_runner,
-                 *, integration_executor=None):
+                 *, integration_executor=None, git_provider=None):
         self.store = state_store
         self.queue = task_queue
         self.workspace_manager = workspace_manager
         self.test_runner = test_runner
         self.integration_executor = integration_executor or integrate_packages
+        self.git_provider = git_provider
         with self.store._connect() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS software_run_integrations (
@@ -67,6 +68,30 @@ class PostgresSoftwareRunDelivery:
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_software_run_integrations_status
                 ON software_run_integrations(tenant_id,status,updated_at DESC)
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS software_run_publications (
+                    publication_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    integration_id TEXT NOT NULL REFERENCES software_run_integrations(integration_id),
+                    provider TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    branch_name TEXT NOT NULL,
+                    commit_sha TEXT,
+                    pull_request_number BIGINT,
+                    pull_request_url TEXT,
+                    result_json JSONB,
+                    error_code TEXT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(tenant_id,run_id)
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_software_run_publications_status
+                ON software_run_publications(tenant_id,status,updated_at DESC)
             """)
 
     @staticmethod
@@ -346,6 +371,122 @@ class PostgresSoftwareRunDelivery:
                       tenant_id, run_id))
         return self.get_integration(tenant_id=tenant_id, run_id=run_id)
 
+    def publish_approved_run(self, *, tenant_id: str, run_id: str) -> dict:
+        """Publish the approved integration as a deterministic draft Pull Request.
+
+        This creates a branch and draft PR only. It never merges, deploys or
+        releases. Ambiguous provider outcomes are quarantined for reconciliation.
+        """
+        if self.git_provider is None:
+            raise RuntimeError("a trusted Git Provider is not configured")
+        publication_id = uuid.uuid4().hex
+        with self.store._connect() as conn:
+            with conn.transaction():
+                run = self._run(conn, tenant_id, run_id, lock=True)
+                row = conn.execute("""
+                    SELECT * FROM software_run_integrations
+                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                """, (tenant_id, run_id)).fetchone()
+                if row is None:
+                    raise KeyError("SoftwareRun integration not found")
+                integration = dict(row)
+                if integration["status"] == "pull_request_open":
+                    pub = conn.execute("""
+                        SELECT * FROM software_run_publications
+                        WHERE tenant_id=%s AND run_id=%s
+                    """, (tenant_id, run_id)).fetchone()
+                    if pub is None:
+                        raise RuntimeError("publication record is missing; reconcile before proceeding")
+                    return dict(pub)
+                if integration["status"] != "approved_for_publish":
+                    raise PermissionError("independent code review approval is required before publication")
+                review = conn.execute("""
+                    SELECT * FROM software_run_reviews
+                    WHERE tenant_id=%s AND run_id=%s
+                """, (tenant_id, run_id)).fetchone()
+                if review is None or review["decision"] != "approved":
+                    raise PermissionError("approved independent review evidence is required")
+                existing = conn.execute("""
+                    SELECT * FROM software_run_publications
+                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                """, (tenant_id, run_id)).fetchone()
+                if existing:
+                    raise RuntimeError("publication attempt exists; reconcile provider state before retrying")
+                workspace = integration["workspace_json"]
+                if (not isinstance(workspace, dict) or not workspace.get("workspace_id")
+                        or workspace.get("released") is True):
+                    raise ValueError("approved integration worktree is unavailable")
+                conn.execute("""
+                    INSERT INTO software_run_publications
+                    (publication_id,tenant_id,project_id,run_id,integration_id,
+                     provider,status,branch_name)
+                    VALUES(%s,%s,%s,%s,%s,'github','publishing',%s)
+                """, (publication_id, tenant_id, run["project_id"], run_id,
+                      integration["integration_id"],
+                      "mindos/software-run/" + run_id.lower().replace("_", "-")[:72]))
+        try:
+            changes = self.workspace_manager.export_publication_changes(
+                workspace_id=workspace["workspace_id"], tenant_id=tenant_id,
+                project_id=run["project_id"], repository_id=integration["repository_id"],
+                expected_base_commit=integration["base_commit"])
+            if not changes:
+                raise ValueError("integration worktree contains no publishable changes")
+            result = self.git_provider.publish_pull_request(
+                tenant_id=tenant_id, repository_id=integration["repository_id"],
+                run_id=run_id, base_commit=integration["base_commit"],
+                changes=changes, title="SoftwareRun: " + run["title"],
+                body=("## MindOS SoftwareRun delivery\n\n"
+                      + run["goal"] + "\n\n"
+                      + "- Run ID: " + run_id + "\n"
+                      + "- Base commit: " + integration["base_commit"] + "\n"
+                      + "- Integration ID: " + integration["integration_id"] + "\n"
+                      + "- Review evidence SHA-256: " + review["evidence_sha256"] + "\n\n"
+                      + "This is a draft PR. Merge and deployment require separate approval."))
+            if (not isinstance(result, dict) or result.get("provider") != "github"
+                    or not isinstance(result.get("commit_sha"), str)
+                    or not isinstance(result.get("pull_request_number"), int)
+                    or not isinstance(result.get("pull_request_url"), str)):
+                raise ValueError("Git Provider returned an invalid publication receipt")
+            with self.store._connect() as conn:
+                with conn.transaction():
+                    conn.execute("""
+                        UPDATE software_run_publications SET status='pull_request_open',
+                          commit_sha=%s,pull_request_number=%s,pull_request_url=%s,
+                          result_json=%s::jsonb,updated_at=now()
+                        WHERE tenant_id=%s AND run_id=%s AND publication_id=%s
+                          AND status='publishing'
+                    """, (result["commit_sha"], result["pull_request_number"],
+                          result["pull_request_url"], self._json(result),
+                          tenant_id, run_id, publication_id))
+                    conn.execute("""
+                        UPDATE software_run_integrations SET status='pull_request_open',updated_at=now()
+                        WHERE tenant_id=%s AND run_id=%s AND status='approved_for_publish'
+                    """, (tenant_id, run_id))
+                    conn.execute("""
+                        UPDATE software_runs SET status='pull_request_open',updated_at=now()
+                        WHERE tenant_id=%s AND run_id=%s AND status='approved_for_publish'
+                    """, (tenant_id, run_id))
+        except Exception as exc:
+            with self.store._connect() as conn:
+                with conn.transaction():
+                    conn.execute("""
+                        UPDATE software_run_publications SET status='needs_reconciliation',
+                          error_code=%s,updated_at=now()
+                        WHERE tenant_id=%s AND run_id=%s AND publication_id=%s
+                          AND status='publishing'
+                    """, (type(exc).__name__, tenant_id, run_id, publication_id))
+                    conn.execute("""
+                        UPDATE software_runs SET status='delivery_needs_reconciliation',updated_at=now()
+                        WHERE tenant_id=%s AND run_id=%s
+                    """, (tenant_id, run_id))
+            raise
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                SELECT * FROM software_run_publications
+                WHERE tenant_id=%s AND run_id=%s
+            """, (tenant_id, run_id)).fetchone()
+        return dict(row)
+
     def release_integration_workspace(self, *, tenant_id: str, run_id: str) -> dict:
         """Explicit cleanup after review/rejection; retain audit metadata."""
         with self.store._connect() as conn:
@@ -357,8 +498,8 @@ class PostgresSoftwareRunDelivery:
                 if row is None:
                     raise KeyError("SoftwareRun integration not found")
                 item = dict(row)
-                if item["status"] not in ("approved_for_publish", "rejected"):
-                    raise PermissionError("integration workspace is retained until code review completes")
+                if item["status"] not in ("pull_request_open", "rejected"):
+                    raise PermissionError("integration workspace is retained until a PR is opened or delivery is rejected")
                 workspace = item["workspace_json"]
                 if workspace and workspace.get("workspace_id"):
                     self.workspace_manager.remove_worktree(

@@ -17,6 +17,8 @@ class FakeWorkspaceManager:
         self.released = []
     def verify_workspace_baseline(self, *args, **kwargs):
         return BASE
+    def export_publication_changes(self, **kwargs):
+        return [{"path": "src/example.py", "content": "print('ok')\\n", "mode": "100644"}]
     def remove_worktree(self, *, workspace_id, tenant_id):
         self.released.append((tenant_id, workspace_id))
 
@@ -33,6 +35,19 @@ class FakeRunner:
     def run(self, **kwargs):
         self.kwargs = kwargs
         return dict(self.result)
+
+
+class FakeGitProvider:
+    def publish_pull_request(self, **kwargs):
+        self.kwargs = kwargs
+        return {
+            "provider": "github", "repository": "acme/example",
+            "branch": "mindos/software-run/" + kwargs["run_id"],
+            "base_branch": "main", "base_commit": BASE,
+            "commit_sha": "b" * 40, "pull_request_number": 42,
+            "pull_request_url": "https://github.com/acme/example/pull/42",
+            "pull_request_state": "open", "draft": True,
+        }
 
 
 @unittest.skipUnless(DSN, "LAB_TEST_POSTGRES_DSN is not configured")
@@ -85,7 +100,8 @@ class SoftwareRunDeliveryTests(unittest.TestCase):
                         "package_ids": ["pkg-1"]}
         self.delivery = PostgresSoftwareRunDelivery(
             self.store, self.queue, self.manager, self.runner,
-            integration_executor=lambda *args, **kwargs: dict(self.outcome))
+            integration_executor=lambda *args, **kwargs: dict(self.outcome),
+            git_provider=FakeGitProvider())
 
     def package(self, **kwargs):
         return {"package_id": "pkg-1", "identity": {"task_id": self.task_id},
@@ -118,6 +134,13 @@ class SoftwareRunDeliveryTests(unittest.TestCase):
             tenant_id=self.tenant, run_id=self.run_id,
             reviewer=self.reviewer(), approved=True, comment="Reviewed")
         self.assertEqual(approved["status"], "approved_for_publish")
+        with self.assertRaises(PermissionError):
+            self.delivery.release_integration_workspace(
+                tenant_id=self.tenant, run_id=self.run_id)
+        publication = self.delivery.publish_approved_run(
+            tenant_id=self.tenant, run_id=self.run_id)
+        self.assertEqual(publication["status"], "pull_request_open")
+        self.assertEqual(publication["pull_request_number"], 42)
         released = self.delivery.release_integration_workspace(
             tenant_id=self.tenant, run_id=self.run_id)
         self.assertTrue(released["workspace_json"]["released"])

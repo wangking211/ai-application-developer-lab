@@ -88,6 +88,13 @@ def install_software_run_delivery_api(app: FastAPI, *, delivery,
             reviewer=principal, approved=request.approved,
             comment=request.comment))
 
+    @router.post("/admin/software-runs/{run_id}/delivery/publish")
+    def publish(run_id: str, request: _ScopedRequest,
+                principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        return invoke(lambda: delivery.publish_approved_run(
+            tenant_id=request.tenant_id, run_id=run_id))
+
     @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")
     def release(run_id: str, request: ReleaseRequest,
                 principal=Depends(admin_authorizer)):

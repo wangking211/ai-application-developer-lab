@@ -333,6 +333,79 @@ class WorkspaceManager:
         target.write_bytes(data)
         return {"path": relative_path, "size_bytes": len(data), "written": True}
 
+    def export_publication_changes(self, *, workspace_id: str, tenant_id: str,
+                                    project_id: str, repository_id: str,
+                                    expected_base_commit: str) -> list[dict]:
+        """Export bounded UTF-8 changes from a verified, quiescent integration worktree.
+
+        The caller must hold the SoftwareRun publication lock and must have an
+        independent approval record. This method never stages or commits files.
+        """
+        from pathlib import Path
+        import stat
+
+        expected = require_commit_sha(expected_base_commit)
+        self.verify_workspace_baseline(
+            workspace_id, tenant_id=tenant_id, project_id=project_id,
+            repository_id=repository_id, expected_base_commit=expected)
+        record = self._workspace(workspace_id, tenant_id)
+        root = Path(record.worktree_path).resolve(strict=True)
+        candidates = set(
+            part for part in self._git(root, [
+                "diff", "--name-only", "-z", "--no-renames",
+                "--no-ext-diff", "--no-textconv", expected, "--"
+            ]).split("\\0") if part)
+        candidates.update(
+            part for part in self._git(root, [
+                "ls-files", "--others", "--exclude-standard", "-z"
+            ]).split("\\0") if part)
+        if not candidates or len(candidates) > 256:
+            raise ValueError("publication requires between 1 and 256 changed files")
+        changes, total = [], 0
+        for raw_path in sorted(candidates):
+            rel = self._relative_path(raw_path)
+            path_text = rel.as_posix()
+            target = self._resolve_file(
+                workspace_id, tenant_id, path_text, for_write=False)
+            base_entries = self._git(root, [
+                "ls-tree", "-z", expected, "--", path_text
+            ]).split("\\0")
+            base_entry = next((x for x in base_entries if x), "")
+            base_mode = None
+            if base_entry:
+                header, listed_path = base_entry.split("\\t", 1)
+                mode, kind, _oid = header.split(" ")
+                if listed_path != path_text or kind != "blob" or mode not in ("100644", "100755"):
+                    raise ValueError("unsupported Git object in publication change")
+                base_mode = mode
+            if target.exists():
+                info = target.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or getattr(info, "st_file_attributes", 0) & 0x400):
+                    raise ValueError("only ordinary single-link files can be published")
+                if info.st_size > 256 * 1024:
+                    raise ValueError("publication file exceeds size limit")
+                data = target.read_bytes()
+                if len(data) > 256 * 1024:
+                    raise ValueError("publication file exceeds size limit")
+                try:
+                    content = data.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise ValueError("binary files are not supported by this publication adapter") from exc
+                mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
+            else:
+                if base_mode is None:
+                    raise ValueError("changed path disappeared without a tracked base object")
+                content, mode = None, base_mode
+            total += len(content.encode("utf-8")) if content is not None else 0
+            if total > 4 * 1024 * 1024:
+                raise ValueError("publication change set exceeds byte limit")
+            changes.append({"path": path_text, "content": content, "mode": mode})
+        self.verify_workspace_baseline(
+            workspace_id, tenant_id=tenant_id, project_id=project_id,
+            repository_id=repository_id, expected_base_commit=expected)
+        return changes
+
     def git_status(self, *, workspace_id: str, tenant_id: str) -> dict:
         record = self._workspace(workspace_id, tenant_id)
         status = self._git(Path(record.worktree_path),
