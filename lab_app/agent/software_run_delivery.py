@@ -152,16 +152,18 @@ class PostgresSoftwareRunDelivery:
                     WHERE tenant_id=%s AND run_id=%s
                 """, (tenant_id, run_id))
 
-        # Package retrieval is tenant/project/run/task scoped and validates the
-        # terminal receipt against the immutable execution reservation.
-        packages = [self.queue.get_change_package(
-            tenant_id=tenant_id, project_id=project_id, run_id=run_id, task_id=task_id)
-            for task_id in coding_ids]
-        package_ids = [package["package_id"] for package in packages]
+        # Package retrieval and replay are one guarded attempt. If a receipt
+        # lookup fails, preserve a reconciliation state rather than leaving a
+        # permanently ambiguous "integrating" row.
+        package_ids = []
         scope = {"tenant_id": tenant_id, "project_id": project_id,
                  "run_id": run_id, "repository_id": repository_id,
                  "base_commit": base_commit}
         try:
+            packages = [self.queue.get_change_package(
+                tenant_id=tenant_id, project_id=project_id, run_id=run_id, task_id=task_id)
+                for task_id in coding_ids]
+            package_ids = [package["package_id"] for package in packages]
             outcome = self.integration_executor(
                 self.workspace_manager, scope=scope, packages=packages,
                 task_id="integration-" + integration_id)

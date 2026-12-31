@@ -163,6 +163,19 @@ class SoftwareRunDeliveryTests(unittest.TestCase):
                 tenant_id=self.tenant, run_id=self.run_id,
                 reviewer={"user_id": "reviewer", "roles": ["viewer"]}, approved=True)
 
+    def test_missing_durable_package_moves_run_to_reconciliation(self):
+        with patch.object(self.queue, "get_change_package", side_effect=KeyError("package missing")):
+            with self.assertRaises(KeyError):
+                self.delivery.prepare_integration(
+                    tenant_id=self.tenant, run_id=self.run_id,
+                    repository_id=self.repository_id)
+        state = self.delivery.get_integration(tenant_id=self.tenant, run_id=self.run_id)
+        self.assertEqual(state["status"], "needs_reconciliation")
+        with self.store._connect() as conn:
+            run = conn.execute("SELECT status FROM software_runs WHERE tenant_id=%s AND run_id=%s",
+                               (self.tenant, self.run_id)).fetchone()
+        self.assertEqual(run["status"], "delivery_needs_reconciliation")
+
     def test_non_exchange_run_cannot_start_server_integration(self):
         plan = dict(self.plan)
         plan["baseline"] = dict(plan["baseline"], change_exchange_approved=False)
