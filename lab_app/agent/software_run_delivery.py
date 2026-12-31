@@ -1,0 +1,336 @@
+"""Durable SoftwareRun integration, test and independent review gates.
+
+This service is the trusted server-side orchestrator. Agent Nodes never receive
+raw cross-node Change Packages or authority to integrate/publish them.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timezone
+
+from lab_app.agent.change_package import integrate_packages
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+class PostgresSoftwareRunDelivery:
+    """Persist the integration/test/review state machine for one SoftwareRun."""
+
+    def __init__(self, state_store, task_queue, workspace_manager, test_runner,
+                 *, integration_executor=None):
+        self.store = state_store
+        self.queue = task_queue
+        self.workspace_manager = workspace_manager
+        self.test_runner = test_runner
+        self.integration_executor = integration_executor or integrate_packages
+        with self.store._connect() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS software_run_integrations (
+                    integration_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    repository_id TEXT NOT NULL,
+                    base_commit TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    package_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    conflicts JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    workspace_json JSONB,
+                    test_profile_id TEXT,
+                    test_result JSONB,
+                    test_started_at TIMESTAMPTZ,
+                    test_finished_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(tenant_id,run_id)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS software_run_reviews (
+                    review_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    integration_id TEXT NOT NULL REFERENCES software_run_integrations(integration_id),
+                    reviewer_id TEXT NOT NULL,
+                    decision TEXT NOT NULL CHECK (decision IN ('approved','rejected')),
+                    comment TEXT NOT NULL DEFAULT '',
+                    evidence_sha256 TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(tenant_id,run_id),
+                    UNIQUE(integration_id,reviewer_id)
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_software_run_integrations_status
+                ON software_run_integrations(tenant_id,status,updated_at DESC)
+            """)
+
+    @staticmethod
+    def _json(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False)
+
+    def _run(self, conn, tenant_id, run_id, *, lock=False):
+        suffix = " FOR UPDATE" if lock else ""
+        row = conn.execute(
+            "SELECT * FROM software_runs WHERE tenant_id=%s AND run_id=%s" + suffix,
+            (tenant_id, run_id)).fetchone()
+        if row is None:
+            raise KeyError("SoftwareRun not found")
+        return dict(row)
+
+    def get_integration(self, *, tenant_id: str, run_id: str) -> dict:
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                SELECT * FROM software_run_integrations
+                WHERE tenant_id=%s AND run_id=%s
+            """, (tenant_id, run_id)).fetchone()
+            if row is None:
+                raise KeyError("SoftwareRun integration not found")
+            review = conn.execute("""
+                SELECT reviewer_id,decision,comment,evidence_sha256,created_at
+                FROM software_run_reviews WHERE tenant_id=%s AND run_id=%s
+            """, (tenant_id, run_id)).fetchone()
+        result = dict(row)
+        result["review"] = dict(review) if review else None
+        return result
+
+    def prepare_integration(self, *, tenant_id: str, run_id: str,
+                            repository_id: str) -> dict:
+        """Create one durable integration intent; never repeat an ambiguous attempt."""
+        integration_id = uuid.uuid4().hex
+        with self.store._connect() as conn:
+            with conn.transaction():
+                run = self._run(conn, tenant_id, run_id, lock=True)
+                if run["status"] != "awaiting_change_review":
+                    raise PermissionError("SoftwareRun must have all execution tasks succeeded")
+                plan = run["plan_json"]
+                baseline = plan.get("baseline", {})
+                if (baseline.get("change_exchange_approved") is not True
+                        or baseline.get("repository_id") != repository_id
+                        or baseline.get("approval", {}).get("status") != "approved"):
+                    raise PermissionError("explicit Change Package exchange approval is required")
+                existing = conn.execute("""
+                    SELECT * FROM software_run_integrations
+                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                """, (tenant_id, run_id)).fetchone()
+                if existing:
+                    current = dict(existing)
+                    if current["status"] in ("ready_for_test", "conflict", "testing",
+                                              "test_failed", "awaiting_review",
+                                              "approved_for_publish", "rejected"):
+                        return self.get_integration(tenant_id=tenant_id, run_id=run_id)
+                    raise RuntimeError("integration attempt is in progress or needs operator reconciliation")
+                coding_keys = plan.get("coding_task_keys", [])
+                task_map = plan.get("tasks", {})
+                coding_ids = [task_map.get(key) for key in coding_keys]
+                if not coding_ids or any(not isinstance(x, str) for x in coding_ids):
+                    raise ValueError("SoftwareRun has no complete coding task map")
+                rows = conn.execute("""
+                    SELECT * FROM agent_tasks
+                    WHERE tenant_id=%s AND run_id=%s AND task_id=ANY(%s)
+                    ORDER BY task_id
+                """, (tenant_id, run_id, coding_ids)).fetchall()
+                if len(rows) != len(coding_ids) or any(
+                        row["status"] != "succeeded" for row in rows):
+                    raise PermissionError("every coding task must succeed before integration")
+                project_id = run["project_id"]
+                base_commit = baseline.get("base_commit")
+                conn.execute("""
+                    INSERT INTO software_run_integrations
+                    (integration_id,tenant_id,project_id,run_id,repository_id,
+                     base_commit,status)
+                    VALUES(%s,%s,%s,%s,%s,%s,'integrating')
+                """, (integration_id, tenant_id, project_id, run_id,
+                      repository_id, base_commit))
+
+        # Package retrieval is tenant/project/run/task scoped and validates the
+        # terminal receipt against the immutable execution reservation.
+        packages = [self.queue.get_change_package(
+            tenant_id=tenant_id, project_id=project_id, run_id=run_id, task_id=task_id)
+            for task_id in coding_ids]
+        package_ids = [package["package_id"] for package in packages]
+        scope = {"tenant_id": tenant_id, "project_id": project_id,
+                 "run_id": run_id, "repository_id": repository_id,
+                 "base_commit": base_commit}
+        try:
+            outcome = self.integration_executor(
+                self.workspace_manager, scope=scope, packages=packages,
+                task_id="integration-" + integration_id)
+            if outcome.get("status") not in ("conflict", "ready_for_test"):
+                raise ValueError("integration executor returned an unsupported state")
+            workspace = outcome.get("workspace")
+            if outcome["status"] == "ready_for_test":
+                if not isinstance(workspace, dict) or not workspace.get("workspace_id"):
+                    raise ValueError("integration workspace identity is missing")
+                self.workspace_manager.verify_workspace_baseline(
+                    workspace["workspace_id"], tenant_id=tenant_id,
+                    project_id=project_id, repository_id=repository_id,
+                    expected_base_commit=base_commit)
+            with self.store._connect() as conn:
+                conn.execute("""
+                    UPDATE software_run_integrations
+                    SET status=%s,package_ids=%s::jsonb,conflicts=%s::jsonb,
+                        workspace_json=%s::jsonb,updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s AND integration_id=%s
+                      AND status='integrating'
+                """, (outcome["status"], self._json(package_ids),
+                      self._json(outcome.get("conflicts", [])),
+                      self._json(workspace) if workspace else None,
+                      tenant_id, run_id, integration_id))
+        except Exception as exc:
+            # Keep the durable intent and mark it failed. Do not blindly retry:
+            # cleanup may have failed or a process may have stopped mid-flight.
+            with self.store._connect() as conn:
+                conn.execute("""
+                    UPDATE software_run_integrations
+                    SET status='needs_reconciliation',
+                        conflicts=%s::jsonb,updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s AND integration_id=%s
+                      AND status='integrating'
+                """, (self._json([{"code": type(exc).__name__}]),
+                      tenant_id, run_id, integration_id))
+            raise
+        return self.get_integration(tenant_id=tenant_id, run_id=run_id)
+
+    def run_quality_gate(self, *, tenant_id: str, run_id: str,
+                         profile_id: str) -> dict:
+        """Run only a server-registered immutable sandbox profile."""
+        if not isinstance(profile_id, str) or not profile_id.strip() or len(profile_id) > 120:
+            raise ValueError("valid registered test profile id is required")
+        with self.store._connect() as conn:
+            with conn.transaction():
+                run = self._run(conn, tenant_id, run_id, lock=True)
+                row = conn.execute("""
+                    SELECT * FROM software_run_integrations
+                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                """, (tenant_id, run_id)).fetchone()
+                if row is None:
+                    raise KeyError("SoftwareRun integration not found")
+                item = dict(row)
+                if item["status"] in ("awaiting_review", "approved_for_publish"):
+                    return self.get_integration(tenant_id=tenant_id, run_id=run_id)
+                if item["status"] != "ready_for_test":
+                    raise PermissionError("integration must be ready_for_test before quality gate")
+                workspace = item["workspace_json"]
+                if not workspace or not workspace.get("workspace_id"):
+                    raise ValueError("integration workspace is missing")
+                conn.execute("""
+                    UPDATE software_run_integrations SET status='testing',
+                      test_profile_id=%s,test_started_at=now(),test_finished_at=NULL,
+                      test_result=NULL,updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
+                """, (profile_id, tenant_id, run_id))
+        try:
+            result = self.test_runner.run(
+                profile_id=profile_id, workspace_id=workspace["workspace_id"],
+                tenant_id=tenant_id)
+            safe_result = {
+                key: result.get(key) for key in (
+                    "test_id", "profile_id", "status", "exit_code", "output",
+                    "error", "root_exit_observed", "container_exit_verified",
+                    "container_removed_verified", "container_normal_exit_verified")
+            }
+            passed = (result.get("status") == "passed"
+                      and result.get("root_exit_observed") is True
+                      and result.get("container_exit_verified") is True
+                      and result.get("container_removed_verified") is True
+                      and result.get("container_normal_exit_verified") is True)
+            status = "awaiting_review" if passed else "test_failed"
+            with self.store._connect() as conn:
+                conn.execute("""
+                    UPDATE software_run_integrations
+                    SET status=%s,test_result=%s::jsonb,test_finished_at=now(),
+                        updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s AND status='testing'
+                """, (status, self._json(safe_result), tenant_id, run_id))
+        except Exception:
+            # A lost process/container observation is not a test failure or pass.
+            # Leave an explicit uncertain state for operator reconciliation.
+            with self.store._connect() as conn:
+                conn.execute("""
+                    UPDATE software_run_integrations
+                    SET status='needs_reconciliation',updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s AND status='testing'
+                """, (tenant_id, run_id))
+            raise
+        return self.get_integration(tenant_id=tenant_id, run_id=run_id)
+
+    def decide_code_review(self, *, tenant_id: str, run_id: str,
+                           reviewer: dict, approved: bool, comment: str = "") -> dict:
+        """Record an independent code-review decision; never publish or merge."""
+        if type(approved) is not bool or not isinstance(reviewer, dict):
+            raise ValueError("explicit review decision and reviewer principal are required")
+        reviewer_id = reviewer.get("user_id") or reviewer.get("sub")
+        roles = reviewer.get("roles", [])
+        if (not isinstance(reviewer_id, str) or not reviewer_id.strip()
+                or not isinstance(roles, list)
+                or not set(roles).intersection({"code_reviewer", "engineering_lead", "platform_admin"})):
+            raise PermissionError("an authorized independent code reviewer is required")
+        if not isinstance(comment, str) or len(comment) > 4000:
+            raise ValueError("review comment exceeds limit")
+        decision = "approved" if approved else "rejected"
+        import hashlib
+        with self.store._connect() as conn:
+            with conn.transaction():
+                run = self._run(conn, tenant_id, run_id, lock=True)
+                if run["requester_id"] == reviewer_id:
+                    raise PermissionError("requester cannot approve their own SoftwareRun")
+                row = conn.execute("""
+                    SELECT * FROM software_run_integrations
+                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                """, (tenant_id, run_id)).fetchone()
+                if row is None:
+                    raise KeyError("SoftwareRun integration not found")
+                if row["status"] != "awaiting_review":
+                    raise PermissionError("a passed quality gate is required before code review")
+                evidence = {
+                    "integration_id": row["integration_id"],
+                    "package_ids": row["package_ids"],
+                    "test_result": row["test_result"],
+                    "reviewer_id": reviewer_id, "decision": decision,
+                    "comment": comment,
+                }
+                digest = hashlib.sha256(self._json(evidence).encode("utf-8")).hexdigest()
+                conn.execute("""
+                    INSERT INTO software_run_reviews
+                    (review_id,tenant_id,project_id,run_id,integration_id,
+                     reviewer_id,decision,comment,evidence_sha256)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """, (uuid.uuid4().hex, tenant_id, run["project_id"], run_id,
+                      row["integration_id"], reviewer_id, decision, comment, digest))
+                conn.execute("""
+                    UPDATE software_run_integrations SET status=%s,updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s AND status='awaiting_review'
+                """, ("approved_for_publish" if approved else "rejected",
+                      tenant_id, run_id))
+        return self.get_integration(tenant_id=tenant_id, run_id=run_id)
+
+    def release_integration_workspace(self, *, tenant_id: str, run_id: str) -> dict:
+        """Explicit cleanup after review/rejection; retain audit metadata."""
+        with self.store._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT * FROM software_run_integrations
+                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                """, (tenant_id, run_id)).fetchone()
+                if row is None:
+                    raise KeyError("SoftwareRun integration not found")
+                item = dict(row)
+                if item["status"] not in ("approved_for_publish", "rejected"):
+                    raise PermissionError("integration workspace is retained until code review completes")
+                workspace = item["workspace_json"]
+                if workspace and workspace.get("workspace_id"):
+                    self.workspace_manager.remove_worktree(
+                        workspace_id=workspace["workspace_id"], tenant_id=tenant_id)
+                updated = dict(workspace or {})
+                updated["released"] = True
+                conn.execute("""
+                    UPDATE software_run_integrations SET workspace_json=%s::jsonb,
+                      updated_at=now() WHERE tenant_id=%s AND run_id=%s
+                """, (self._json(updated), tenant_id, run_id))
+        return self.get_integration(tenant_id=tenant_id, run_id=run_id)

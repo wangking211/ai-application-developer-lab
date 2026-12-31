@@ -1,0 +1,100 @@
+"""Tenant-scoped administrative API for SoftwareRun delivery gates."""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+
+class _ScopedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: str = Field(min_length=1, max_length=256)
+
+
+class IntegrationRequest(_ScopedRequest):
+    repository_id: str = Field(min_length=1, max_length=256)
+
+
+class QualityGateRequest(_ScopedRequest):
+    profile_id: str = Field(min_length=1, max_length=120)
+
+
+class CodeReviewRequest(_ScopedRequest):
+    approved: StrictBool
+    comment: str = Field(default="", max_length=4000)
+
+
+class ReleaseRequest(_ScopedRequest):
+    confirm_review_completed: StrictBool
+
+
+def install_software_run_delivery_api(app: FastAPI, *, delivery,
+                                      admin_authorizer, prefix: str = "/api") -> None:
+    """Mount operator actions; no Agent Node credential can invoke these routes."""
+    router = APIRouter(prefix=prefix)
+
+    def authorize(principal, tenant_id):
+        if not isinstance(principal, dict):
+            raise HTTPException(status_code=403, detail="trusted admin principal required")
+        actor = principal.get("sub") or principal.get("user_id")
+        allowed = principal.get("tenant_ids")
+        if not isinstance(allowed, (list, tuple, set)):
+            allowed = [principal.get("tenant_id")]
+        if (not isinstance(actor, str) or not actor.strip()
+                or (principal.get("is_platform_admin") is not True
+                    and tenant_id not in allowed)):
+            raise HTTPException(status_code=403, detail="tenant administration access denied")
+        return principal
+
+    def invoke(fn):
+        try:
+            return fn()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/admin/software-runs/{run_id}/delivery")
+    def get_delivery(run_id: str, tenant_id: str,
+                     principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        return invoke(lambda: delivery.get_integration(tenant_id=tenant_id, run_id=run_id))
+
+    @router.post("/admin/software-runs/{run_id}/delivery/integrate")
+    def integrate(run_id: str, request: IntegrationRequest,
+                  principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        return invoke(lambda: delivery.prepare_integration(
+            tenant_id=request.tenant_id, run_id=run_id,
+            repository_id=request.repository_id))
+
+    @router.post("/admin/software-runs/{run_id}/delivery/test")
+    def test(run_id: str, request: QualityGateRequest,
+             principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        return invoke(lambda: delivery.run_quality_gate(
+            tenant_id=request.tenant_id, run_id=run_id,
+            profile_id=request.profile_id))
+
+    @router.post("/admin/software-runs/{run_id}/delivery/review")
+    def review(run_id: str, request: CodeReviewRequest,
+               principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        return invoke(lambda: delivery.decide_code_review(
+            tenant_id=request.tenant_id, run_id=run_id,
+            reviewer=principal, approved=request.approved,
+            comment=request.comment))
+
+    @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")
+    def release(run_id: str, request: ReleaseRequest,
+                principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if request.confirm_review_completed is not True:
+            raise HTTPException(status_code=422, detail="explicit review completion confirmation required")
+        return invoke(lambda: delivery.release_integration_workspace(
+            tenant_id=request.tenant_id, run_id=run_id))
+
+    app.include_router(router)

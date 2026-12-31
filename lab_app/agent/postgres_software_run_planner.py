@@ -379,7 +379,12 @@ class PostgresSoftwareRunPlanner:
                 # Historical planned runs created before baseline approval was
                 # introduced must not silently appear runnable. Do not touch
                 # active reservations; operators reconcile those separately.
-                if run["status"] in ("awaiting_plan_review", "approved_for_workspace", "rejected"):
+                if run["status"] in (
+                        "awaiting_plan_review", "approved_for_workspace", "rejected",
+                        "integrating", "integration_conflict", "integration_needs_reconciliation",
+                        "awaiting_quality_gate", "testing", "quality_failed",
+                        "awaiting_code_review", "approved_for_publish",
+                        "delivery_rejected", "delivery_needs_reconciliation"):
                     return self.get_run(tenant_id=tenant_id, run_id=run_id)
                 conn.execute("""
                     UPDATE agent_tasks t SET status='failed',
