@@ -722,3 +722,34 @@ python -m lab_app.agent.node_cli execution-journal-resolve --config node.json \
 - 真实工作区标记读写测试揭示 capability-drop 下默认容器 root 无法访问服务账户 0700 工作区。
   POSIX 执行使用服务账户实际有效 UID:GID（不 chmod、不恢复 DAC 权限）；适用直接映射宿主 UID 的
   daemon，userns-remap、Docker Desktop/Windows 权限映射仍需实机验证和受控配置。
+
+## 25. LAB-005I-04B-R1-04B-02B-02B-03B-03A：Codex/OpenCode 原生入口、版本绑定及真实 CLI 冒烟
+
+- 03B-02C 容器生命周期已通过 Linux/PostgreSQL、Windows、macOS、MCP、真实 Docker 五项 CI（9d93746）。
+- Runtime 解析支持受信的原生程序；标准 Windows npm `codex.cmd`/`opencode.cmd` 只用于定位
+  相邻的受支持 npm 包 manifest（@openai/codex、opencode-ai、@opencode/cli）。不读取/执行包装器、
+  不调用 cmd.exe/PowerShell、不把 prompt 拼成 shell 命令。验证 package name、version、bin，
+  脚本由解析后的原生 Node 执行、二进制直接执行；任意 .bat/.ps1、非预期 shim、逃逸 package root
+  均拒绝。管理员仍需保护安装根、PATH、解释器、依赖和运行身份。
+- `python -m lab_app.agent.node_cli discover --runtime all`：仅发现并探测已安装入口。
+  `python -m lab_app.agent.node_cli runtime-probe --config node.json`：按指定配置探测，
+  不读 OS keyring、不向模型/服务器发送请求，返回版本一致性。diag 仍保持非执行式。
+- 已配置节点启动必须使用真实 CLI 语义版本（例如 0.77.0），不能继续使用任意占位 1.0。
+  在启动和每次任务启动前，于独立临时 HOME 和 CWD 内无凭据执行有界 --version，
+  仅接受干净 scope 退出及可识别版本，npm package version 与实际输出必须匹配；
+  节点报告经过验证的版本，既有版本变化触发重新审批的规则仍适用。
+  启动记录直接调用的 executable/entry/manifest 的 SHA-256；运行前拒绝路径或内容漂移。
+  不是签名校验、全部依赖校验或原子防替换证明。
+- coding_agent 配置可指定 `npm_package_root`（管理员处理特殊安装位置）和 `node_executable`。
+  缺省 argv_template：Codex exec --json --sandbox workspace-write -- {prompt}；
+  OpenCode run --format json -- {prompt}。显式模板必须使用对应 exec/run 和末尾两个独立参数
+  --、{prompt}。不自动启用任意运行参数、不在 shell 中展开模型输入。现有模板须按此迁移。
+  Windows 超长 argv 在 spawn 前拒绝；prompt 仍作为 argv 传递，不能放入凭据。
+- 正常任务默认 HOME、XDG、临时目录在 Git worktree 外，结束后清除；明确管理员配置的运行
+  目录/密钥例外。secret_env 精确值在本地输出和流式事件中跨 chunk 遮蔽；不能保证编码、
+  变形、部分值或外部日志的全面脱敏。禁止 NODE_OPTIONS/NODE_PATH 等加载器注入。
+- 跨平台测试包含真实 Node shim、恶意字符 prompt 的独立 argv、版本失配、manifest 越界、
+  入口变更、输出遮蔽。新增实际 npm 发行版固定版本 smoke（Codex 0.77.0、OpenCode 1.15.4）
+  在 Linux/Windows/macOS 运行 --version 和 exec/run --help。固定版本只是 CI 试验样本，
+  不是生产版本建议；不使用模型凭据、不发生付费模型请求。真实生成→测试→审核→提交及 MindOS
+  联调另行在获授权的真实服务账户/模型环境验证。

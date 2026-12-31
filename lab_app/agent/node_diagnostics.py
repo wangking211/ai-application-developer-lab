@@ -89,18 +89,23 @@ def _path_status(raw, kind: str) -> str:
         return "inaccessible"
 
 
-def _runtime_status(coding) -> str:
+def _runtime_status(coding,runtime_id) -> str:
     if not isinstance(coding, dict):
         return "invalid"
     executable = coding.get("executable")
     argv = coding.get("argv_template")
-    if not isinstance(executable, str) or not executable or not isinstance(argv, (list, tuple)):
+    if not isinstance(executable,str) or not executable:
         return "invalid"
-    if any(not isinstance(item, str) for item in argv):
+    if argv is not None and (not isinstance(argv,(list,tuple)) or any(not isinstance(item,str) for item in argv)):
         return "invalid"
     try:
-        return "found" if shutil.which(executable) else "not_found"
-    except (OSError, ValueError):
+        from lab_app.agent.runtime_launch import resolve_launch,RuntimeLaunchError
+        resolve_launch(runtime_id,executable,npm_package_root=coding.get("npm_package_root"),
+                       node_executable=coding.get("node_executable"))
+        return "found"
+    except FileNotFoundError:
+        return "not_found"
+    except (RuntimeLaunchError,OSError,ValueError):
         return "invalid"
 
 
@@ -150,7 +155,7 @@ def diagnose(config_path: str, *, probe_credentials: bool = False,
         if report[field] not in ("accessible", "not_initialized"):
             issues.append(field + "_unavailable")
     coding = data["coding_agent"]
-    report["runtime_status"] = _runtime_status(coding)
+    report["runtime_status"] = _runtime_status(coding,data["runtime_id"])
     if report["runtime_status"] != "found":
         issues.append("runtime_executable_unavailable")
     secret_env = coding.get("secret_env", {}) if isinstance(coding, dict) else None

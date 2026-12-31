@@ -13,13 +13,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 import os
 import re
-import shutil
+import subprocess
+import tempfile
 import threading
 import uuid
 from typing import Callable
 
 from lab_app.agent.workspace import WorkspaceManager
 from lab_app.agent.process_scope import spawn_scope, execute_scope
+from lab_app.agent.runtime_launch import resolve_launch, verify_launch, RuntimeLaunchError, PACKAGES
 
 
 MAX_PROMPT_BYTES = 64 * 1024
@@ -41,15 +43,16 @@ class AgentCommandConfig:
     timeout_seconds: int = 900
     max_output_bytes: int = MAX_OUTPUT_BYTES
     extra_env: dict[str, str] = field(default_factory=dict)
+    expected_version: str | None = None
+    npm_package_root: str | None = None
+    node_executable: str | None = None
+    secret_env_names: tuple[str,...] = ()
 
-    def validate(self) -> str:
+    def resolve(self):
         if not self.agent_id or not self.agent_id.strip():
             raise ValueError("agent_id is required")
         if not self.executable or not self.executable.strip():
             raise ValueError("executable is required")
-        executable = shutil.which(self.executable)
-        if executable is None:
-            raise FileNotFoundError("configured agent executable was not found")
         if not self.argv_template:
             raise ValueError("argv_template is required")
         if self.timeout_seconds < 1 or self.timeout_seconds > 3600:
@@ -61,17 +64,63 @@ class AgentCommandConfig:
         for arg in self.argv_template:
             # Reject unknown format placeholders; prevent accidental hidden inputs.
             import string
-            for _, field_name, _, _ in string.Formatter().parse(arg):
-                if field_name and field_name not in ALLOWED_TEMPLATE_KEYS:
+            for _, field_name, spec, conversion in string.Formatter().parse(arg):
+                if field_name is not None and (field_name not in ALLOWED_TEMPLATE_KEYS or spec or conversion):
                     raise ValueError("unsupported argv template placeholder")
+        if self.expected_version is not None and self.agent_id in PACKAGES:
+            expected_command = "exec" if self.agent_id=="codex" else "run"
+            if (self.argv_template[0]!=expected_command or self.argv_template[-2:]!=("--","{prompt}")
+                    or sum(arg.count("{prompt}") for arg in self.argv_template)!=1):
+                raise ValueError("verified runtime requires exec/run and terminal -- {prompt} argument")
         for key, value in self.extra_env.items():
             if (not isinstance(key, str) or not key.replace("_", "").isalnum()
                     or not isinstance(value, str) or key.upper() in {
                         "PATH", "HOME", "USERPROFILE", "PYTHONPATH",
-                        "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
-                    }):
+                        "LD_PRELOAD", "DYLD_INSERT_LIBRARIES","NODE_OPTIONS","NODE_PATH",
+                        "BASH_ENV","ENV","COMSPEC","PATHEXT","PYTHONHOME",
+                    } or key.upper().startswith(("LD_","DYLD_"))):
                 raise ValueError("unsafe extra environment entry")
-        return executable
+        if any(name not in self.extra_env or not self.extra_env[name] for name in self.secret_env_names):
+            raise ValueError("secret environment binding is missing")
+        return resolve_launch(self.agent_id,self.executable,
+                              npm_package_root=self.npm_package_root,node_executable=self.node_executable)
+
+    def validate(self) -> str:
+        return self.resolve().argv_prefix[0]
+
+
+class _SecretStream:
+    """Redact exact configured secret values across arbitrary output chunks."""
+    def __init__(self, values, emit):
+        self.values=sorted(set(v for v in values if v),key=len,reverse=True)
+        self.width=max(map(len,self.values),default=1)
+        self.buffer=""
+        self.parts=[]
+        self.emit=emit
+
+    def feed(self,chunk,final=False):
+        self.buffer+=chunk
+        if not self.values:
+            out,self.buffer=self.buffer,""
+        else:
+            pieces=[]
+            i=0
+            # Keep a suffix long enough to recognize a secret split at any
+            # chunk boundary; never send the raw retained suffix to observers.
+            while i<len(self.buffer) and (final or len(self.buffer)-i>=self.width):
+                secret=next((v for v in self.values if self.buffer.startswith(v,i)),None)
+                if secret is not None:
+                    pieces.append("[REDACTED]")
+                    i+=len(secret)
+                else:
+                    pieces.append(self.buffer[i])
+                    i+=1
+            self.buffer=self.buffer[i:]
+            out="".join(pieces)
+        if out:
+            self.parts.append(out)
+            if self.emit is not None:
+                self.emit(out)
 
 
 @dataclass
@@ -95,11 +144,21 @@ class CodingAgentRunner:
                  configs: list[AgentCommandConfig]):
         self.workspace_manager = workspace_manager
         self.configs = {}
+        self.launches = {}
+        self.verified = {}
+        self.fingerprints = {}
         for config in configs:
             if config.agent_id in self.configs:
                 raise ValueError("agent_id must be unique")
-            config.validate()
+            launch=config.resolve()
+            initial=launch.fingerprint()
+            version=verify_launch(launch,config.expected_version) if config.expected_version is not None else None
+            if launch.fingerprint()!=initial:
+                raise RuntimeLaunchError("runtime entry changed during startup verification")
             self.configs[config.agent_id] = config
+            self.launches[config.agent_id]=launch
+            self.verified[config.agent_id]=version
+            self.fingerprints[config.agent_id]=initial
         self.records: dict[str, AgentExecutionRecord] = {}
         self._processes: set[str] = set()
         self._cancelled: set[str] = set()
@@ -110,6 +169,8 @@ class CodingAgentRunner:
             "agent_id": config.agent_id,
             "executable": Path(config.executable).name,
             "timeout_seconds": config.timeout_seconds,
+            "launch_kind":self.launches[config.agent_id].kind,
+            "verified_version":self.verified[config.agent_id],
         } for config in self.configs.values()]
 
     def run(self, *, agent_id: str, workspace_id: str, tenant_id: str,
@@ -119,7 +180,7 @@ class CodingAgentRunner:
         config = self.configs.get(agent_id)
         if config is None:
             raise PermissionError("agent is not registered")
-        if not isinstance(prompt, str) or not prompt.strip():
+        if not isinstance(prompt, str) or not prompt.strip() or "\x00" in prompt:
             raise ValueError("prompt is required")
         if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
             raise ValueError("prompt exceeds size limit")
@@ -127,26 +188,31 @@ class CodingAgentRunner:
         worktree = Path(workspace.worktree_path).resolve(strict=True)
         if not worktree.is_dir() or workspace.status != "active":
             raise PermissionError("workspace is not active")
-        executable = config.validate()
-        argv = [executable] + [
+        launch = config.resolve()
+        if (launch!=self.launches[agent_id] or launch.fingerprint()!=self.fingerprints[agent_id]):
+            raise RuntimeLaunchError("configured runtime entry changed; restart and verify before execution")
+        if config.expected_version is not None and not (cancel_event is not None and cancel_event.is_set()):
+            verify_launch(launch,config.expected_version)
+            if launch.fingerprint()!=self.fingerprints[agent_id]:
+                raise RuntimeLaunchError("runtime entry changed during execution verification")
+        executable = launch.argv_prefix[0]
+        argv = [*launch.argv_prefix] + [
             item.format(workspace=str(worktree), prompt=prompt)
             for item in config.argv_template
         ]
         if not any("{prompt}" in item for item in config.argv_template):
             raise ValueError("argv_template must explicitly pass the task prompt")
+        if os.name=="nt" and len(subprocess.list2cmdline(argv).encode("utf-16-le"))//2>=32760:
+            raise ValueError("runtime command exceeds Windows command-line length")
         # The process receives a minimal environment. In particular, API keys and
         # host credentials are not inherited from the parent application.
         env = {
             "PATH": os.environ.get("PATH", os.path.dirname(executable)),
-            "HOME": str(worktree),
-            "USERPROFILE": str(worktree),
-            "TMPDIR": str(worktree),
-            "TEMP": str(worktree),
-            "TMP": str(worktree),
+            "OPENCODE_DISABLE_AUTOUPDATE":"true",
+            "OPENCODE_DISABLE_TELEMETRY":"true",
             "GIT_TERMINAL_PROMPT": "0",
             "NO_COLOR": "1",
         }
-        env.update(config.extra_env)
         if execution_id is None:
             execution_id = uuid.uuid4().hex
         elif not isinstance(execution_id, str) or not re.fullmatch(r"[a-f0-9]{32}", execution_id):
@@ -171,11 +237,25 @@ class CodingAgentRunner:
         with self._lock:
             self._processes.add(execution_id)
         try:
-            scope = spawn_scope(argv, cwd=str(worktree), env=env)
-            result = execute_scope(
-                scope, kind="coding_agent", timeout=config.timeout_seconds,
-                max_output=config.max_output_bytes, success_status="succeeded",
-                cancelled=cancelled, process_observer=process_observer, on_output=on_output)
+            values=[config.extra_env[name] for name in config.secret_env_names]
+            redactor=_SecretStream(values,on_output)
+            # Keep default runtime configuration and temporary files outside
+            # the Git worktree. Explicit admin-configured homes remain trusted.
+            with tempfile.TemporaryDirectory(prefix="lab005-agent-home-") as home:
+                if Path(home).resolve().is_relative_to(worktree):
+                    raise RuntimeLaunchError("runtime temp home cannot be inside the worktree")
+                env.update({key:home for key in ("HOME","USERPROFILE","APPDATA","LOCALAPPDATA",
+                    "TMPDIR","TEMP","TMP","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","XDG_STATE_HOME","CODEX_HOME")})
+                env.update(config.extra_env)
+                scope = spawn_scope(argv, cwd=str(worktree), env=env)
+                result = execute_scope(
+                    scope, kind="coding_agent", timeout=config.timeout_seconds,
+                    max_output=config.max_output_bytes, success_status="succeeded",
+                    cancelled=cancelled, process_observer=process_observer, on_output=redactor.feed)
+            redactor.feed("",final=True)
+            result["output"]="".join(redactor.parts)
+            result["runtime_version_verified"]=self.verified[agent_id]
+            result["runtime_launch_kind"]=launch.kind
             record.status, record.exit_code, record.output = (
                 result["status"], result["exit_code"], result["output"])
             if record.status != "succeeded":

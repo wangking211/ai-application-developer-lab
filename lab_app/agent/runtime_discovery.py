@@ -1,21 +1,12 @@
-"""LAB-005I-05: discover installed coding runtimes without auto-enabling them.
-
-Discovery is informational only. It never installs, authenticates, launches a
-task, modifies the Node config, or infers trusted argv flags.
-"""
+"""Read-only, bounded, uncredentialed runtime discovery; never enables tasks."""
 from __future__ import annotations
 
-import os
-import shutil
-import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict,dataclass
 from typing import Iterable
 
+from lab_app.agent.runtime_launch import resolve_launch,probe_launch,RuntimeLaunchError,PACKAGES
 
-SUPPORTED_RUNTIMES = {
-    "codex": ("codex",),
-    "opencode": ("opencode",),
-}
+SUPPORTED_RUNTIMES = {key:(key,) for key in PACKAGES}
 
 
 @dataclass(frozen=True)
@@ -26,73 +17,33 @@ class RuntimeDiscoveryResult:
     version: str | None
     status: str
     detail: str | None = None
+    launch_kind: str | None = None
+    package_version: str | None = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self):
         return asdict(self)
 
 
-def _minimal_probe_env() -> dict[str, str]:
-    return {
-        "PATH": os.environ.get("PATH", os.defpath),
-        "NO_COLOR": "1",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
-
-
-def discover_runtime(runtime_id: str, *, timeout_seconds: float = 5.0) -> RuntimeDiscoveryResult:
+def discover_runtime(runtime_id, *, timeout_seconds=10.0,executable=None,npm_package_root=None,node_executable=None):
     if runtime_id not in SUPPORTED_RUNTIMES:
         raise ValueError("unsupported Runtime; supported values are codex and opencode")
-    if timeout_seconds <= 0 or timeout_seconds > 15:
-        raise ValueError("probe timeout must be between 0 and 15 seconds")
-
-    executable = None
-    for candidate in SUPPORTED_RUNTIMES[runtime_id]:
-        executable = shutil.which(candidate)
-        if executable:
-            break
-    if not executable:
-        return RuntimeDiscoveryResult(
-            runtime_id, False, None, None, "not_found",
-            "Install the Runtime using its official distribution channel.",
-        )
-
+    if not 0<timeout_seconds<=30:
+        raise ValueError("invalid probe timeout")
     try:
-        completed = subprocess.run(
-            [executable, "--version"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=_minimal_probe_env(),
-            shell=False,
-            check=False,
-            timeout=timeout_seconds,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except subprocess.TimeoutExpired:
-        return RuntimeDiscoveryResult(
-            runtime_id, True, executable, None, "probe_timeout",
-            "Executable exists but did not return --version before timeout.",
-        )
-    except OSError as exc:
-        return RuntimeDiscoveryResult(
-            runtime_id, True, executable, None, "probe_error",
-            type(exc).__name__,
-        )
-
-    output = (completed.stdout or "").strip()
-    version = output.splitlines()[0][:160] if output else None
-    if completed.returncode != 0:
-        return RuntimeDiscoveryResult(
-            runtime_id, True, executable, version, "probe_failed",
-            f"--version exited with code {completed.returncode}.",
-        )
-    return RuntimeDiscoveryResult(
-        runtime_id, True, executable, version, "detected",
-        "Executable detected. Runtime arguments and authentication still require administrator validation.",
-    )
+        launch=resolve_launch(runtime_id,executable or runtime_id,
+                              npm_package_root=npm_package_root,node_executable=node_executable)
+    except FileNotFoundError:
+        return RuntimeDiscoveryResult(runtime_id,False,None,None,"not_found")
+    except (RuntimeLaunchError,OSError,ValueError):
+        return RuntimeDiscoveryResult(runtime_id,False,None,None,"unsupported_entry")
+    try:
+        result=probe_launch(launch,timeout_seconds=timeout_seconds)
+    except (RuntimeLaunchError,OSError,ValueError):
+        result={"status":"probe_error","version":None}
+    return RuntimeDiscoveryResult(runtime_id,True,launch.entry,result["version"],result["status"],
+        "No model request, credential validation, task authorization or sandbox verification was performed.",
+        launch.kind,launch.package_version)
 
 
-def discover_all(runtime_ids: Iterable[str] = ("codex", "opencode")) -> list[dict]:
+def discover_all(runtime_ids: Iterable[str] = ("codex","opencode")):
     return [discover_runtime(runtime_id).to_dict() for runtime_id in runtime_ids]

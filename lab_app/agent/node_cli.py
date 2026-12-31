@@ -22,7 +22,8 @@ from lab_app.agent.coding_agent import AgentCommandConfig, CodingAgentRunner
 from lab_app.agent.sandbox import ContainerTestRunner, TestProfile
 from lab_app.agent.state_store import SQLiteStateStore
 from lab_app.agent.workspace import WorkspaceManager
-from lab_app.agent.runtime_discovery import discover_all
+from lab_app.agent.runtime_discovery import discover_all, discover_runtime
+from lab_app.agent.runtime_launch import normalize_version
 
 from lab_app.agent.node_credentials import OSSecretStore, SERVICE_NAME
 from lab_app.agent.node_diagnostics import diagnose, process_identity, service_identity_status, startup_evidence
@@ -114,6 +115,33 @@ def enroll(config_path: str) -> dict:
             "credential_store": "OS keyring", "secret_written_to_config": False}
 
 
+def _runtime_template(runtime_id,coding):
+    if "argv_template" in coding:
+        if not isinstance(coding["argv_template"],list):
+            raise ValueError("coding_agent.argv_template must be an array")
+        return tuple(coding["argv_template"])
+    defaults={"codex":("exec","--json","--sandbox","workspace-write","--","{prompt}"),
+              "opencode":("run","--format","json","--","{prompt}")}
+    if runtime_id not in defaults:
+        raise ValueError("custom runtime requires an administrator-configured argv_template")
+    return defaults[runtime_id]
+
+
+def runtime_probe(config_path):
+    """Explicit version probe of the configured entry, without keyring or server."""
+    _,config=_load_config(config_path)
+    coding=config["coding_agent"]
+    runtime_id=config["runtime_id"]
+    result=discover_runtime(runtime_id,executable=coding["executable"],
+        npm_package_root=coding.get("npm_package_root"),node_executable=coding.get("node_executable")).to_dict()
+    result.pop("executable",None)
+    expected=normalize_version(runtime_id,config["runtime_version"])
+    result["configured_version_matches"]=result["status"]=="detected" and expected==result["version"]
+    result["credential_probe"]="not_requested"
+    result["task_authorization"]="not_checked"
+    return result
+
+
 def build_worker(config_path: str):
     path, config = _load_config(config_path)
     node_id = config.get("node_id")
@@ -138,11 +166,17 @@ def build_worker(config_path: str):
             default_branch=item.get("default_branch", "main"))
 
     coding = config["coding_agent"]
+    if normalize_version(config["runtime_id"],config["runtime_version"]) is None:
+        raise ValueError("runtime_version must be the exact version reported by the runtime probe")
     runtime_env = _resolve_runtime_env(coding)
     command = AgentCommandConfig(
         agent_id=config["runtime_id"],
         executable=coding["executable"],
-        argv_template=tuple(coding["argv_template"]),
+        argv_template=_runtime_template(config["runtime_id"],coding),
+        expected_version=config["runtime_version"],
+        npm_package_root=coding.get("npm_package_root"),
+        node_executable=coding.get("node_executable"),
+        secret_env_names=tuple(coding.get("secret_env",{})),
         timeout_seconds=int(coding.get("timeout_seconds", 1800)),
         max_output_bytes=int(coding.get("max_output_bytes", 512 * 1024)),
         extra_env=runtime_env,
@@ -177,7 +211,7 @@ def build_worker(config_path: str):
     worker = AgentNodeWorker(
         api_client=api, node_id=node_id, instance_id=instance_id,
         tenant_id=config["tenant_id"], runtime_id=config["runtime_id"],
-        runtime_version=config["runtime_version"],
+        runtime_version=coding_runner.verified[config["runtime_id"]],
         capabilities=capabilities, workspace_manager=manager,
         coding_runner=coding_runner, sandbox_runner=sandbox_runner,
         test_profile_id=test_profile_id,
@@ -354,6 +388,8 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     discover_parser = sub.add_parser("discover", help="detect installed Codex and OpenCode CLIs without running tasks")
     discover_parser.add_argument("--runtime", choices=("codex", "opencode", "all"), default="all")
+    probe_parser=sub.add_parser("runtime-probe",help="verify configured CLI version without credentials or tasks")
+    probe_parser.add_argument("--config",required=True)
     enroll_parser = sub.add_parser("enroll", help="enroll this machine using a one-time code")
     enroll_parser.add_argument("--config", required=True)
     secret_set_parser = sub.add_parser("secret-set", help="store a Runtime secret in the OS credential store")
@@ -392,6 +428,10 @@ def main(argv=None) -> int:
         if args.command == "discover":
             runtime_ids = ("codex", "opencode") if args.runtime == "all" else (args.runtime,)
             print(json.dumps(discover_all(runtime_ids), ensure_ascii=False, indent=2))
+        elif args.command == "runtime-probe":
+            report=runtime_probe(args.config)
+            print(json.dumps(report,ensure_ascii=False,indent=2))
+            return 0 if report["configured_version_matches"] else 2
         elif args.command == "enroll":
             print(json.dumps(enroll(args.config), ensure_ascii=False, indent=2))
         elif args.command == "secret-set":
@@ -442,7 +482,7 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        if args.command in ("run", "diagnose", "maintenance-status",
+        if args.command in ("run", "diagnose", "maintenance-status","runtime-probe",
                             "execution-journal-status","execution-journal-resolve","execution-container-status"):
             # Exceptions from OS backends or Runtime config may include sensitive data.
             print(f"Agent Node {args.command} failed: {type(exc).__name__}", file=sys.stderr)

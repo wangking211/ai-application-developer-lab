@@ -43,6 +43,32 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Run demo
         run: python demos/run_all.py
+  runtime-cli-smoke:
+    name: Real runtime CLI smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install known pinned CLI smoke fixtures in disposable prefix
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/lab005-runtime-cli"
+          npm install --prefix "$prefix" --no-audit --no-fund --save-exact @openai/codex@0.77.0 opencode-ai@1.15.4
+          echo "LAB_RUNTIME_NPM_ROOT=$prefix" >> "$GITHUB_ENV"
+      - name: Exercise real CLI version and noninteractive command help (no credentials)
+        run: python -m unittest discover -s tests -p 'test_real_runtime_cli.py' -v
+      - name: Exercise npm wrapper resolution, prompt boundary and runtime drift
+        run: python -m unittest discover -s tests -p 'test_runtime_launch.py' -v
   docker-lifecycle-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 8

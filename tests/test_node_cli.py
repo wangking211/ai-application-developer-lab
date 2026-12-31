@@ -43,6 +43,26 @@ class AgentNodeCliConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing required fields"):
                 _load_config(path)
 
+    def test_runtime_probe_reports_match_without_keyring_or_worker(self):
+        from lab_app.agent.node_cli import runtime_probe,_runtime_template
+        from lab_app.agent.runtime_discovery import RuntimeDiscoveryResult
+        config={"runtime_id":"codex","runtime_version":"0.77.0",
+                "coding_agent":{"executable":"codex","npm_package_root":"trusted-package"}}
+        result=RuntimeDiscoveryResult("codex",True,"private-local-path","0.77.0","detected",
+                                      launch_kind="npm_node",package_version="0.77.0")
+        with patch("lab_app.agent.node_cli._load_config",return_value=(None,config)), \
+             patch("lab_app.agent.node_cli.discover_runtime",return_value=result) as discover, \
+             patch("lab_app.agent.node_cli.OSSecretStore") as store, \
+             patch("lab_app.agent.node_cli.build_worker") as worker:
+            report=runtime_probe("unused")
+            self.assertTrue(report["configured_version_matches"])
+            self.assertNotIn("private-local-path",json.dumps(report))
+            store.assert_not_called();worker.assert_not_called()
+            discover.assert_called_once_with("codex",executable="codex",
+                npm_package_root="trusted-package",node_executable=None)
+        self.assertEqual(_runtime_template("codex",{})[-2:],("--","{prompt}"))
+        self.assertEqual(_runtime_template("opencode",{})[0],"run")
+
     def test_runtime_secrets_are_resolved_from_keyring_provider(self):
         class FakeStore:
             def get(self, account):
