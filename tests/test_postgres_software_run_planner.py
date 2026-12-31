@@ -110,13 +110,14 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
         tasks = self.queue.list_tasks(tenant_id=run["tenant_id"], run_id=run["run_id"])
         self.assertTrue(all(x["payload"]["base_commit"] == BASE for x in tasks))
         self.assertEqual(scheduled["plan_json"]["baseline"]["base_commit"], BASE)
-        self.assertEqual(len(tasks), 5)  # 2 coding + 2 tests + 1 quality review
+        self.assertEqual(len(tasks), 4)  # 2 coding + 2 tests; human review is server-side
         coding = [x for x in tasks if x["task_type"] == "coding"]
         tests = [x for x in tasks if x["task_type"] == "test"]
         review = [x for x in tasks if x["task_type"] == "review"]
         self.assertEqual(len(coding), 2)
         self.assertEqual(len(tests), 2)
-        self.assertEqual(len(review), 1)
+        self.assertEqual(len(review), 0)
+        self.assertEqual(scheduled["plan_json"]["review_gate"], "independent_human_review")
         self.assertTrue(all(x["workspace_id"] is None for x in coding + tests))
         self.assertEqual(len(manager.created), 0)
 
@@ -167,19 +168,10 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
                 tenant_id=run["tenant_id"], task_id=task["task_id"],
                 node_id="node-code", lease_owner_id=task["lease_owner_id"],
                 fencing_token=task["fencing_token"], result={"tests_passed": True, "base_commit_verified": BASE, "workspace_id": workspace_id})
-        final_review = self.queue.claim_next(
+        self.assertIsNone(self.queue.claim_next(
             tenant_id=run["tenant_id"], node_id="node-review",
             lease_owner_id="owner-review", capabilities=["review"],
-            agent_runtime_ids=["codex"])
-        self.assertIsNotNone(final_review)
-        self.queue.start(
-            tenant_id=run["tenant_id"], task_id=final_review["task_id"],
-            node_id="node-review", lease_owner_id=final_review["lease_owner_id"],
-            fencing_token=final_review["fencing_token"])
-        self.queue.complete(
-            tenant_id=run["tenant_id"], task_id=final_review["task_id"],
-            node_id="node-review", lease_owner_id=final_review["lease_owner_id"],
-            fencing_token=final_review["fencing_token"], result={"quality": "passed"})
+            agent_runtime_ids=["codex"]))
         refreshed = self.planner.refresh_run_status(
             tenant_id=run["tenant_id"], run_id=run["run_id"])
         self.assertEqual(refreshed["status"], "awaiting_change_review")

@@ -106,6 +106,20 @@ class PostgresSoftwareRunDelivery:
         with self.store._connect() as conn:
             with conn.transaction():
                 run = self._run(conn, tenant_id, run_id, lock=True)
+                existing = conn.execute("""
+                    SELECT * FROM software_run_integrations
+                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                """, (tenant_id, run_id)).fetchone()
+                if existing:
+                    current = dict(existing)
+                    if current["repository_id"] != repository_id:
+                        raise PermissionError("integration repository cannot change after creation")
+                    if current["status"] in (
+                            "ready_for_test", "conflict", "testing", "test_failed",
+                            "awaiting_review", "approved_for_publish", "rejected",
+                            "needs_reconciliation"):
+                        return self.get_integration(tenant_id=tenant_id, run_id=run_id)
+                    raise RuntimeError("integration attempt is in progress or needs operator reconciliation")
                 if run["status"] != "awaiting_change_review":
                     raise PermissionError("SoftwareRun must have all execution tasks succeeded")
                 plan = run["plan_json"]
@@ -114,17 +128,6 @@ class PostgresSoftwareRunDelivery:
                         or baseline.get("repository_id") != repository_id
                         or baseline.get("approval", {}).get("status") != "approved"):
                     raise PermissionError("explicit Change Package exchange approval is required")
-                existing = conn.execute("""
-                    SELECT * FROM software_run_integrations
-                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
-                """, (tenant_id, run_id)).fetchone()
-                if existing:
-                    current = dict(existing)
-                    if current["status"] in ("ready_for_test", "conflict", "testing",
-                                              "test_failed", "awaiting_review",
-                                              "approved_for_publish", "rejected"):
-                        return self.get_integration(tenant_id=tenant_id, run_id=run_id)
-                    raise RuntimeError("integration attempt is in progress or needs operator reconciliation")
                 coding_keys = plan.get("coding_task_keys", [])
                 task_map = plan.get("tasks", {})
                 coding_ids = [task_map.get(key) for key in coding_keys]
