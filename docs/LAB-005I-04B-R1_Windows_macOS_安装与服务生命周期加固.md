@@ -686,3 +686,31 @@ python -m lab_app.agent.node_cli execution-journal-resolve --config node.json \
 - 跨平台 CI 使用真实 Python 根进程与子进程验证正常根退出残留、取消、超时；
   Windows 额外验证另一个进程拥有 Job 时被强制终止，Job 关闭阻止后续载荷副作用。
   真实 Codex/OpenCode 安装入口与生产服务账户上的验证仍需独立环境。
+
+## 24. LAB-005I-04B-R1-04B-02B-02B-03B-02C：Docker 容器独立生命周期与孤儿恢复
+
+- 上一阶段 03B-02B 修正版 e84ff48 已通过 Linux/PostgreSQL、Windows、macOS、MCP 四项 CI。
+- Test runner 不再直接 `docker run --rm`。受信管理员配置生成固定 create 参数，
+  保留 digest pin、禁止拉取、network=none、read-only、cap-drop、pids/cpu/memory 等约束，
+  显式 restart=no；先记 create intent，再 create、inspect、start --attach。
+- 名称由 tenant hash + execution_id 派生；labels 包含管理标志、租户 hash、完整 execution_id。
+  创建响应必须是完整 64 位十六进制 ID，且 inspect 的 Name、ID、labels、created 状态一致。
+  每个控制步骤重新核验 daemon ID 指纹；使用独立空 Docker config，禁止继承外部 context/host/凭据。
+  信任本地 daemon 管理员；daemon 查询与变更不是跨 API 调用原子事务。
+- CLI root/进程收容退出不是 container exit：独立 inspect 必须确认 inactive/exited，
+  daemon ExitCode 等于 CLI exit code，且没有 OOM/error；正常流程按完整 ID 非强制 rm --volumes，
+  再用成功的 ps 查询验证 ID 与名称均不存在。仅清理该容器关联的匿名卷，不承诺卷级审计。
+  超时、取消、残留、状态异常时尝试按同一完整 ID stop，再 inspect 后删除；
+  cleanup 成功仍不允许异常任务自动释放、重试或标记成功。任何身份冲突/响应不明确阻断。
+- SQLite 无 schema 变化，history 记录 create intent、已核验 ID、inactive 证据、removed 证据。
+  正常 test complete/fail 同时要求 clean CLI scope、匹配退出码及已核验正常 container removal。
+- `python -m lab_app.agent.node_cli execution-container-status --config <config> --operation-id <id>`
+  按唯一日志 attempt 在原 daemon 上只读检测孤儿，未返回完整 create ID 则只按精确名称
+  定位并核验完整 ID/labels，不停止或删除。状态未知不可作为释放授权。
+  `execution-journal-resolve` 对已留 container create intent 的任务还要求同 daemon
+  实时 absence 观测，与 drained maintenance generation、服务停用与副作用人工审查共同生效。
+  该观测是时间点证据，不证明未来不会发生延迟 create；处理丢失请求时管理员必须确认 daemon/
+  相关控制请求已静止。无历史 intent 的旧版本任务仍遵循原人工审查流程。
+- 新增真实 Ubuntu Docker CI：准备 Alpine 实际 RepoDigest 后运行正常/非零退出、
+  超时清理、owner 强杀后孤儿查询。其他平台跑无 daemon 故障注入；不宣称 Windows/macOS
+  Docker Desktop、特殊远程 context、实际 Codex/OpenCode 工作进程、生产服务账户已通过上线验收。

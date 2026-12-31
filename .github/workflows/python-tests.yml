@@ -43,6 +43,23 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Run demo
         run: python demos/run_all.py
+  docker-lifecycle-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare real disposable Docker test image by digest
+        run: |
+          docker info
+          docker pull alpine:3.20
+          image="$(docker image inspect alpine:3.20 --format '{{index .RepoDigests 0}}')"
+          test -n "$image"
+          echo "LAB_DOCKER_TEST_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Run real Docker lifecycle and orphan tests
+        run: python -m unittest discover -s tests -p 'test_docker_lifecycle_integration.py' -v
   mcp-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -84,6 +101,8 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_agent_execution_identity.py' -v
       - name: Exercise native process scope and real child cleanup
         run: python -m unittest discover -s tests -p 'test_process_scope.py' -v
+      - name: Exercise container lifecycle fault injection without Docker daemon
+        run: python -m unittest discover -s tests -p 'test_container_lifecycle.py' -v
       - name: Validate macOS shell syntax and plist
         if: runner.os == 'macOS'
         run: |

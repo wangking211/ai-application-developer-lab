@@ -42,21 +42,42 @@ class SandboxTests(unittest.TestCase):
         self.registry = {self.workspace["workspace_id"]: self.workspace}
         self.fake_engine = self.root / "fake-container-engine"
         self.args_file = self.root / "engine-args.json"
-        self.fake_engine.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, os, sys, time\n"
-            f"open({str(self.args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
-            "if os.getenv('FAKE_ENGINE_SLEEP'): time.sleep(10)\n"
-            "print('sandbox test output')\n"
-            "sys.exit(int(os.getenv('FAKE_ENGINE_EXIT', '0')))\n",
-            encoding="utf-8",
-        )
+        state_file = self.root / "engine-state.json"
+        engine_script = """#!/usr/bin/env python3
+import json,sys,time,pathlib
+state_file=pathlib.Path(%r)
+args_file=pathlib.Path(%r)
+cid='a'*64
+args=sys.argv[1:]
+cmd=args[0]
+def save(data): state_file.write_text(json.dumps(data))
+def load(): return json.loads(state_file.read_text())
+def state(status,code=0):
+    return dict(Status=status,Running=status=='running',Paused=False,Restarting=False,
+                Dead=False,OOMKilled=False,ExitCode=code,Error='')
+if cmd=='info': print('fixture-daemon-01')
+elif cmd=='ps':
+    if state_file.exists(): print(cid)
+elif cmd=='create':
+    args_file.write_text(json.dumps(args))
+    labels=dict(a.split('=',1) for i,a in enumerate(args) if i and args[i-1]=='--label')
+    save(dict(id=cid,name='/'+args[args.index('--name')+1],labels=labels,state=state('created')))
+    print(cid)
+elif cmd=='inspect': print(json.dumps(load()))
+elif cmd=='start':
+    data=load(); data['state']=state('running'); save(data)
+    if 'slow' in sys.argv[0]: time.sleep(10)
+    data['state']=state('exited'); save(data)
+    print('sandbox test output')
+elif cmd=='stop':
+    data=load(); data['state']=state('exited',143); save(data); print(cid)
+elif cmd=='rm': state_file.unlink(); print(cid)
+else: sys.exit(2)
+""" % (str(state_file),str(self.args_file))
+        self.fake_engine.write_text(engine_script,encoding="utf-8")
         self.fake_engine.chmod(0o755)
         self.slow_engine = self.root / "slow-container-engine"
-        self.slow_engine.write_text(
-            "#!/usr/bin/env python3\nimport time\ntime.sleep(10)\n",
-            encoding="utf-8",
-        )
+        self.slow_engine.write_text(engine_script,encoding="utf-8")
         self.slow_engine.chmod(0o755)
 
     def tearDown(self):
@@ -102,6 +123,8 @@ class SandboxTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "passed")
         self.assertIn("sandbox test output", result["output"])
+        self.assertTrue(result["container_exit_verified"])
+        self.assertTrue(result["container_removed_verified"])
         args = json.loads(self.args_file.read_text(encoding="utf-8"))
         self.assertIn("--network=none", args)
         self.assertIn("--read-only", args)
@@ -134,6 +157,8 @@ class SandboxTests(unittest.TestCase):
             tenant_id="tenant-a",
         )
         self.assertEqual(result["status"], "timed_out")
+        self.assertTrue(result["container_removed_verified"])
+        self.assertFalse(result["container_normal_exit_verified"])
 
     def test_tool_router_requires_independent_approval(self):
         runner = self.runner()
@@ -164,3 +189,4 @@ class SandboxTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

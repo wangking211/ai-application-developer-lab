@@ -241,6 +241,34 @@ def execution_journal_status(config_path, *, operation_id=None):
     return _journal_for_config(config).status(operation_id=operation_id)
 
 
+def _execution_container_probe(config, detail, evidence):
+    from lab_app.agent.container_lifecycle import DockerLifecycle
+    import shutil
+    if not evidence.get("daemon"):
+        return {"status":"create_intent_unrecorded"}
+    sandbox = config.get("sandbox")
+    if not isinstance(sandbox,dict):
+        raise ValueError("sandbox configuration required")
+    engine = shutil.which(sandbox.get("engine","docker"))
+    if not engine:
+        raise FileNotFoundError("configured engine not present")
+    with DockerLifecycle(engine,tenant_id=config["tenant_id"],
+                         execution_id=detail["execution_id"]) as life:
+        observed = life.orphan_status(daemon=evidence["daemon"],known_id=evidence.get("container_id"))
+        return {**observed,"daemon":life.daemon}
+
+
+def execution_container_status(config_path, *, operation_id):
+    """Read only one journal-bound execution on the recorded Docker daemon."""
+    _,config = _load_config(config_path)
+    detail = _journal_for_config(config).status(operation_id=operation_id)["operation"]
+    if not detail or detail["task_type"] != "test":
+        raise ValueError("operation is not a bound test attempt")
+    result = {"kind":"agent_node_execution_container_status","operation_id":operation_id,
+              "read_only":True,"release_authorized":False,"container_mutated":False}
+    return {**result,**_execution_container_probe(config,detail,detail.get("container",{}))}
+
+
 def execution_journal_resolve(config_path, *, operation_id, maintenance_id, evidence_ref,
                               confirm_service_disabled_and_stopped,
                               confirm_all_processes_quiesced, confirm_side_effects_reviewed):
@@ -250,7 +278,8 @@ def execution_journal_resolve(config_path, *, operation_id, maintenance_id, evid
         confirm_service_disabled_and_stopped=confirm_service_disabled_and_stopped,
         confirm_all_processes_quiesced=confirm_all_processes_quiesced,
         confirm_side_effects_reviewed=confirm_side_effects_reviewed,
-        read_server_status=lambda:_maintenance_status_for_config(config,require_ledger=True))
+        read_server_status=lambda:_maintenance_status_for_config(config,require_ledger=True),
+        read_container_status=lambda row,evidence:_execution_container_probe(config,row,evidence))
 
 
 def preflight_report(worker, manager) -> dict:
@@ -345,6 +374,10 @@ def main(argv=None) -> int:
         help="inspect local persistent execution journal without credentials")
     journal_status_parser.add_argument("--config",required=True)
     journal_status_parser.add_argument("--operation-id")
+    container_status_parser = sub.add_parser("execution-container-status",
+        help="read-only Docker orphan lookup for a journal-bound test")
+    container_status_parser.add_argument("--config",required=True)
+    container_status_parser.add_argument("--operation-id",required=True)
     journal_resolve_parser = sub.add_parser("execution-journal-resolve",
         help="explicitly close a local execution latch after verified maintenance")
     journal_resolve_parser.add_argument("--config",required=True)
@@ -387,6 +420,10 @@ def main(argv=None) -> int:
             report = execution_journal_status(args.config,operation_id=args.operation_id)
             print(json.dumps(report,ensure_ascii=False,indent=2))
             return 0 if report["initialized"] and report["pending_count"] == 0 else 2
+        elif args.command == "execution-container-status":
+            report = execution_container_status(args.config,operation_id=args.operation_id)
+            print(json.dumps(report,ensure_ascii=False,indent=2))
+            return 0 if report["status"]=="absent_observed" else 2
         elif args.command == "execution-journal-resolve":
             report = execution_journal_resolve(args.config,operation_id=args.operation_id,
                 maintenance_id=args.maintenance_id,evidence_ref=args.evidence_ref,
@@ -406,7 +443,7 @@ def main(argv=None) -> int:
         return 130
     except Exception as exc:
         if args.command in ("run", "diagnose", "maintenance-status",
-                            "execution-journal-status","execution-journal-resolve"):
+                            "execution-journal-status","execution-journal-resolve","execution-container-status"):
             # Exceptions from OS backends or Runtime config may include sensitive data.
             print(f"Agent Node {args.command} failed: {type(exc).__name__}", file=sys.stderr)
         else:

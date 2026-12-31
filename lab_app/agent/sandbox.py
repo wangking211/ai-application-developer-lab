@@ -8,14 +8,14 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-import os
 import re
 import shutil
 import threading
 import uuid
 
 from lab_app.agent.workspace import WorkspaceManager
-from lab_app.agent.process_scope import spawn_scope, execute_scope
+from lab_app.agent.process_scope import execute_scope
+from lab_app.agent.container_lifecycle import DockerLifecycle, ContainerEvidenceError
 
 MAX_SANDBOX_OUTPUT_BYTES = 512 * 1024
 
@@ -101,9 +101,10 @@ class ContainerTestRunner:
         if "," in str(path):
             raise ValueError("workspace path cannot contain commas for container mount syntax")
         return [
-            self.engine, "run", "--rm",
+            self.engine, "create",
             "--network=none",
             "--pull=never",
+            "--restart=no",
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
@@ -139,35 +140,51 @@ class ContainerTestRunner:
             if test_id in self.records:
                 raise PermissionError("execution identity already used by this runner")
             self.records[test_id] = record
+        result = {"root_exit_observed":False,"container_exit_verified":False,
+                  "container_removed_verified":False,"container_normal_exit_verified":False}
+        cancelled = lambda: cancel_event is not None and cancel_event.is_set()
+        observe = process_observer or (lambda *_:None)
         try:
-            env = {
-                "PATH": os.environ.get("PATH", ""),
-                "HOME": os.environ.get("HOME", "/tmp"),
-                "DOCKER_CONFIG": os.devnull,
-                "DOCKER_CONTENT_TRUST": "0",
-            }
-            if cancel_event is not None and cancel_event.is_set():
+            if cancelled():
                 record.status = "cancelled"
                 record.error = "execution cancelled before spawn"
                 record.finished_at = _now()
-                return {**asdict(record), "root_exit_observed": False}
-            scope = spawn_scope(command, env=env)
-            result = execute_scope(
-                scope, kind="container_cli", timeout=profile.timeout_seconds,
-                max_output=MAX_SANDBOX_OUTPUT_BYTES, success_status="passed",
-                cancelled=lambda: cancel_event is not None and cancel_event.is_set(),
-                process_observer=process_observer, on_output=on_output)
-            record.status, record.exit_code, record.output = (
-                result["status"], result["exit_code"], result["output"])
+                return {**asdict(record), **result}
+            with DockerLifecycle(self.engine,tenant_id=tenant_id,execution_id=test_id,
+                                 command_timeout=self.command_timeout) as life:
+                try:
+                    life.create(command[2:],observe,cancelled)
+                    if cancelled():
+                        record.status = "cancelled"
+                    else:
+                        scope = life.attach(cancelled)
+                        result.update(execute_scope(
+                            scope, kind="container_cli", timeout=profile.timeout_seconds,
+                            max_output=MAX_SANDBOX_OUTPUT_BYTES, success_status="passed",
+                            cancelled=cancelled, process_observer=process_observer,on_output=on_output))
+                        record.status, record.exit_code, record.output = (
+                            result["status"],result["exit_code"],result["output"])
+                except (ContainerEvidenceError, OSError):
+                    record.status = "cancelled" if cancelled() else "execution_uncertain"
+                finally:
+                    if life.container_id is not None:
+                        try:
+                            result.update(life.cleanup(result,observe))
+                        except (ContainerEvidenceError,OSError):
+                            record.status = "execution_uncertain"
+                if (record.status in ("passed","failed") and
+                        result.get("container_normal_exit_verified") is not True):
+                    record.status = "execution_uncertain"
             if record.status != "passed":
-                record.error = "sandbox test did not pass"
+                record.error = "sandbox test or container lifecycle did not complete cleanly"
         except BaseException as exc:
             record.status = "failed"
             record.error = type(exc).__name__
             raise
         finally:
             record.finished_at = _now()
-        return {**asdict(record), **result, "container_exit_verified":False}
+        result.pop("status",None)
+        return {**asdict(record), **result}
 
 
 def build_sandbox_test_tool_router(runner: ContainerTestRunner,

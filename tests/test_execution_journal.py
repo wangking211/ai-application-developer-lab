@@ -90,6 +90,66 @@ class ExecutionJournalTests(unittest.TestCase):
         self.assertIn("windows_job_object:residual_processes_observed",
                       [entry["event"] for entry in detail["history"]])
 
+    def test_test_task_requires_bound_container_and_verified_removal(self):
+        from lab_app.agent.container_lifecycle import container_identity
+        with self.journal.worker_session():
+            op=self.journal.begin_claim()
+            self.journal.bind_claim(op,{**task_identity(),"task_type":"test"})
+            for phase in ("workspace_intent","start_intent","runner_intent"):
+                self.journal.advance(op,phase)
+            event={"kind":"container_cli","pid":123}
+            with self.assertRaises(ExecutionJournalBlocked):
+                self.journal.observe(op,"process_root_spawned",event)
+            name,_=container_identity("tenant-a","b"*32)
+            intent={"name":name,"daemon":"d"*64}
+            self.journal.observe(op,"container_create_intent",intent)
+            with self.assertRaises(ExecutionJournalBlocked):
+                self.journal.observe(op,"container_created",{**intent,"container_id":"bad"})
+            cid={"container_id":"e"*64,"daemon":"d"*64}
+            self.journal.observe(op,"container_created",{**intent,**cid})
+            self.journal.observe(op,"process_root_spawned",event)
+            self.journal.observe(op,"process_root_exited",{**event,"exit_code":0,
+                "process_tree_verified":False,"containment_kind":"posix_process_group",
+                "contained_scope_empty_observed":True,"scope_had_residual_processes":False,"output_stream_closed":True})
+            with self.assertRaises(ExecutionJournalBlocked):
+                self.journal.advance(op,"terminal_pending",terminal_action="complete")
+            with self.assertRaises(ExecutionJournalBlocked):
+                self.journal.observe(op,"container_inactive_observed",{**cid,"exited":True,"exit_code":1,"normal":True})
+            self.journal.observe(op,"container_inactive_observed",{**cid,"exited":True,"exit_code":0,"normal":True})
+            with self.assertRaises(ExecutionJournalBlocked):
+                self.journal.advance(op,"terminal_pending",terminal_action="complete")
+            with self.assertRaises(ExecutionJournalBlocked):
+                self.journal.observe(op,"container_removed",{**cid,"normal":False})
+            self.journal.observe(op,"container_removed",{**cid,"normal":True})
+            self.journal.advance(op,"terminal_pending",terminal_action="complete")
+            self.journal.settle(op,{**task_identity(),"status":"succeeded"})
+        detail=self.journal.status(operation_id=op)["operation"]
+        self.assertTrue(detail["container"]["removed"])
+        self.assertTrue(detail["container"]["normal"])
+        self.assertEqual(detail["container"]["container_id"],"e"*64)
+
+    def test_operator_close_test_requires_same_daemon_absence(self):
+        from lab_app.agent.container_lifecycle import container_identity
+        with self.journal.worker_session():
+            op=self.journal.begin_claim()
+            self.journal.bind_claim(op,{**task_identity(),"task_type":"test"})
+            for phase in ("workspace_intent","start_intent","runner_intent"):
+                self.journal.advance(op,phase)
+            name,_=container_identity("tenant-a","b"*32)
+            self.journal.observe(op,"container_create_intent",{"name":name,"daemon":"d"*64})
+        kwargs=dict(operation_id=op,maintenance_id="c"*32,evidence_ref="INC-42",
+            confirm_service_disabled_and_stopped=True,confirm_all_processes_quiesced=True,
+            confirm_side_effects_reviewed=True,read_server_status=drained)
+        with self.assertRaises(ExecutionJournalBlocked):
+            self.journal.operator_close(**kwargs)
+        for status,daemon in (("container_observed","d"*64),("absent_observed","f"*64)):
+            with self.assertRaises(ExecutionJournalBlocked):
+                self.journal.operator_close(**kwargs,read_container_status=lambda *_:
+                    {"status":status,"daemon":daemon,"container_id":None})
+        result=self.journal.operator_close(**kwargs,read_container_status=lambda *_:
+            {"status":"absent_observed","daemon":"d"*64,"container_id":None})
+        self.assertEqual(result["phase"],"operator_closed")
+
     def test_process_crash_preserves_claim_and_lock_is_exclusive(self):
         ready = Path(self.temp.name)/"ready"
         script = """

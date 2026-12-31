@@ -404,6 +404,9 @@ class AgentNodeWorker:
                     or result.get("contained_scope_empty_observed") is not True
                     or result.get("scope_had_residual_processes") is not False
                     or result.get("output_stream_closed") is not True
+                    or (task_type == "test" and (result.get("container_normal_exit_verified") is not True
+                        or result.get("container_exit_verified") is not True
+                        or result.get("container_removed_verified") is not True))
                     or result.get("status") in ("cancelled", "timed_out", "output_limited", "execution_uncertain")
                     or cancel_requested.is_set()):
                 # A root exit alone does not establish descendant/container

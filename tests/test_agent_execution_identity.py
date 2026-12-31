@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from lab_app.agent.coding_agent import AgentCommandConfig, CodingAgentRunner
 from lab_app.agent.sandbox import ContainerTestRunner, TestProfile
+from lab_app.agent.process_scope import spawn_scope,execute_scope
 
 
 class WorkspaceFixture:
@@ -65,7 +66,7 @@ class ExecutionIdentityTests(unittest.TestCase):
         stop = threading.Event()
         stop.set()
         evidence = []
-        with patch("lab_app.agent.sandbox.spawn_scope") as spawn:
+        with patch("lab_app.agent.sandbox.DockerLifecycle") as spawn:
             result = runner.run(profile_id="fixture",workspace_id="ws",tenant_id="tenant",
                 execution_id="d"*32,cancel_event=stop,
                 process_observer=lambda *args:evidence.append(args))
@@ -75,16 +76,14 @@ class ExecutionIdentityTests(unittest.TestCase):
         self.assertEqual(evidence,[])
 
     def test_container_cli_observation_does_not_claim_container_exit(self):
-        runner = ContainerTestRunner(self.manager,[TestProfile(
-            "fixture","example.invalid/test@sha256:"+"a"*64,("check",))],engine=sys.executable)
         evidence = []
-        # Execute a real Python subprocess as a CLI fixture, not a real container.
-        with patch.object(runner,"build_command",return_value=[sys.executable,"-c","print('fixture')"]):
-            result = runner.run(profile_id="fixture",workspace_id="ws",tenant_id="tenant",
-                execution_id="c"*32,process_observer=lambda kind,payload:evidence.append((kind,payload)))
-        self.assertEqual(result["test_id"],"c"*32)
+        # Execute a real Python subprocess as a CLI fixture, not a Docker daemon.
+        result=execute_scope(spawn_scope([sys.executable,"-c","print('fixture')"]),
+            kind="container_cli",timeout=5,max_output=4096,success_status="passed",
+            cancelled=lambda:False,process_observer=lambda kind,payload:evidence.append((kind,payload)))
         self.assertTrue(result["root_exit_observed"])
         self.assertEqual(result["status"],"passed")
+        self.assertNotIn("container_exit_verified",result)
         self.assertEqual([e[0] for e in evidence],["process_root_spawned","process_root_exited"])
         self.assertEqual(evidence[1][1]["kind"],"container_cli")
         self.assertFalse(evidence[1][1]["process_tree_verified"])

@@ -15,6 +15,8 @@ import sqlite3
 import stat
 import uuid
 
+from lab_app.agent.container_lifecycle import container_identity, HEX64
+
 
 _CLOSED = ("no_task", "settled", "operator_closed")
 _HEX = re.compile(r"[a-f0-9]{32}")
@@ -287,13 +289,82 @@ class ExecutionJournal:
                         (op,)).fetchone()
                     if row["phase"] != "runner_intent" or not row["root_exit_observed"] or not evidence:
                         raise ExecutionJournalBlocked("clean scoped process exit observation required before normal submission")
+                    if row["task_type"] == "test":
+                        container = self._container_history(db,op)
+                        if not container.get("removed") or container.get("normal") is not True:
+                            raise ExecutionJournalBlocked("verified normal container exit and removal required")
             elif terminal_action is not None:
                 raise ValueError("unexpected terminal action")
             db.execute("UPDATE execution_attempts SET phase=?,terminal_action=?,updated_at=? WHERE operation_id=?",
                        (phase,terminal_action,_now(),op))
             self._history(db,op,phase)
 
+    @staticmethod
+    def _container_history(db, op):
+        """Closed, bounded evidence fields stored in existing append-only history."""
+        data = {}
+        for entry in db.execute("SELECT event FROM execution_history WHERE operation_id=? ORDER BY sequence",(op,)):
+            fields = entry["event"].split("|")
+            if fields[0] == "container_create_intent":
+                data.update(name=fields[1],daemon=fields[2])
+            elif fields[0] == "container_created":
+                data["container_id"] = fields[1]
+            elif fields[0] == "container_inactive_observed":
+                data.update(inactive=True,exited=fields[2]=="exited",
+                            exit_code=None if fields[3]=="none" else int(fields[3]),
+                            normal=fields[4]=="normal")
+            elif fields[0] == "container_removed":
+                data["removed"] = True
+        return data
+
+    def _observe_container(self, op, event, payload):
+        with self._write() as db:
+            row = self._owned_pending(db,op)
+            if row["phase"] != "runner_intent" or row["task_type"] != "test":
+                raise ExecutionJournalBlocked("container observation does not match test attempt")
+            state = self._container_history(db,op)
+            expected_name,_ = container_identity(self.tenant_id,row["execution_id"])
+            daemon = payload.get("daemon")
+            cid = payload.get("container_id")
+            if not isinstance(daemon,str) or not HEX64.fullmatch(daemon):
+                raise ExecutionJournalBlocked("invalid container daemon fingerprint")
+            if event == "container_create_intent":
+                if state or payload.get("name") != expected_name:
+                    raise ExecutionJournalBlocked("container create intent conflicts with attempt")
+                self._history(db,op,f"{event}|{expected_name}|{daemon}")
+                return
+            if (state.get("daemon") != daemon or not isinstance(cid,str) or not HEX64.fullmatch(cid)):
+                raise ExecutionJournalBlocked("container observation lacks bound create intent")
+            if event == "container_created":
+                if state.get("container_id") or payload.get("name") != expected_name:
+                    raise ExecutionJournalBlocked("container creation identity conflicts")
+                self._history(db,op,f"{event}|{cid}")
+                return
+            if state.get("container_id") != cid or state.get("removed"):
+                raise ExecutionJournalBlocked("container observation ID conflicts")
+            normal = payload.get("normal")
+            if type(normal) is not bool:
+                raise ExecutionJournalBlocked("invalid container outcome")
+            if event == "container_inactive_observed":
+                exited, code = payload.get("exited"),payload.get("exit_code")
+                if (state.get("inactive") or type(exited) is not bool
+                        or (exited and (type(code) is not int or not 0<=code<=255))
+                        or (not exited and code is not None)):
+                    raise ExecutionJournalBlocked("invalid container inactive evidence")
+                if normal:
+                    clean = db.execute("""SELECT 1 FROM execution_history WHERE operation_id=?
+                        AND event IN ('windows_job_object:clean_scope_observed','posix_process_group:clean_scope_observed')""",(op,)).fetchone()
+                    if not (exited and row["root_exit_observed"] and row["root_exit_code"]==code and clean):
+                        raise ExecutionJournalBlocked("normal container exit does not match clean CLI exit")
+                self._history(db,op,f"{event}|{cid}|{'exited' if exited else 'created'}|{code if exited else 'none'}|{'normal' if normal else 'cleanup'}")
+            elif event == "container_removed":
+                if state.get("inactive") is not True or state.get("normal") is not normal:
+                    raise ExecutionJournalBlocked("container remove lacks matching inactive evidence")
+                self._history(db,op,f"{event}|{cid}")
+
     def observe(self, op, event, payload):
+        if event in ("container_create_intent","container_created","container_inactive_observed","container_removed"):
+            return self._observe_container(op,event,payload)
         if event not in ("process_root_spawned","process_root_exited","process_root_exit_unobserved"):
             return
         pid, kind = payload.get("pid"), payload.get("kind")
@@ -305,6 +376,8 @@ class ExecutionJournal:
             if row["phase"] != "runner_intent" or kind != expected_kind:
                 raise ExecutionJournalBlocked("process observation does not match attempt")
             if event == "process_root_spawned":
+                if row["task_type"] == "test" and not self._container_history(db,op).get("container_id"):
+                    raise ExecutionJournalBlocked("test CLI spawn requires observed container identity")
                 if row["root_pid"] is not None:
                     raise ExecutionJournalBlocked("duplicate process spawn observation")
                 db.execute("UPDATE execution_attempts SET root_pid=?,root_kind=?,updated_at=? WHERE operation_id=?",
@@ -369,6 +442,8 @@ class ExecutionJournal:
                 if row is None:
                     raise KeyError("execution journal operation not found")
                 detail = dict(row)
+                if row["task_type"] == "test":
+                    detail["container"] = self._container_history(db,operation_id)
                 detail["history"] = [dict(r) for r in db.execute(
                     "SELECT sequence,event,occurred_at FROM execution_history WHERE operation_id=? ORDER BY sequence",
                     (operation_id,)).fetchall()]
@@ -377,7 +452,7 @@ class ExecutionJournal:
 
     def operator_close(self, *, operation_id, maintenance_id, evidence_ref,
                        confirm_service_disabled_and_stopped, confirm_all_processes_quiesced,
-                       confirm_side_effects_reviewed, read_server_status):
+                       confirm_side_effects_reviewed, read_server_status, read_container_status=None):
         """Clear only a local latch after externally attested quiescence and
         exact drained maintenance. Never mutate the server or start a process.
         """
@@ -409,6 +484,16 @@ class ExecutionJournal:
                         or any(type(remote.get(k)) is not int or remote[k] != 0
                                for k in ("active_tasks","reserved_slots","held_reservations"))):
                     raise ExecutionJournalBlocked("exact drained server maintenance required")
+                if row["task_type"] == "test":
+                    container = self._container_history(db,operation_id)
+                    if container.get("daemon"):
+                        if read_container_status is None:
+                            raise ExecutionJournalBlocked("same-daemon container absence probe required")
+                        observed = read_container_status(dict(row),container)
+                        if (not isinstance(observed,dict) or observed.get("status")!="absent_observed"
+                                or observed.get("daemon")!=container["daemon"]
+                                or observed.get("container_id")!=container.get("container_id")):
+                            raise ExecutionJournalBlocked("container absence not observed for exact attempt")
                 db.execute("""UPDATE execution_attempts SET phase='operator_closed',maintenance_id=?,
                     evidence_ref=?,updated_at=? WHERE operation_id=?""",
                     (maintenance_id,evidence_ref,_now(),operation_id))

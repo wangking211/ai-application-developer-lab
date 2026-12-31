@@ -71,15 +71,10 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(self.run_scope("wait",timeout=1.5)["status"],"timed_out")
 
     def test_container_cli_residual_is_uncertain_not_container_exit(self):
-        root=self.root.resolve()
-        manager=SimpleNamespace(root=root,_workspace=lambda *_:SimpleNamespace(
-            worktree_path=str(root),status="active"))
-        runner=ContainerTestRunner(manager,[TestProfile("fixture",
-            "example.invalid/test@sha256:"+"a"*64,("check",))],engine=sys.executable)
-        with patch.object(runner,"build_command",return_value=self.command("exit")):
-            result=runner.run(profile_id="fixture",workspace_id="ws",tenant_id="tenant")
+        result=execute_scope(spawn_scope(self.command("exit")),kind="container_cli",
+            timeout=10,max_output=4096,success_status="passed",cancelled=lambda:False)
         self.assertEqual(result["status"],"execution_uncertain")
-        self.assertFalse(result["container_exit_verified"])
+        self.assertNotIn("container_exit_verified",result)
         self.assertTrue(result["contained_scope_empty_observed"])
         self.assertTrue(result["scope_had_residual_processes"])
 

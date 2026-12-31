@@ -91,7 +91,7 @@ class FakeSandboxRunner:
         self.calls.append(kwargs)
         if kwargs.get("on_output"):
             kwargs["on_output"]("test output")
-        return {"status": "passed", "exit_code": 0, "root_exit_observed":True, "contained_scope_empty_observed":True, "scope_had_residual_processes":False, "output_stream_closed":True}
+        return {"status": "passed", "exit_code": 0, "container_exit_verified":True, "container_removed_verified":True, "container_normal_exit_verified":True, "root_exit_observed":True, "contained_scope_empty_observed":True, "scope_had_residual_processes":False, "output_stream_closed":True}
 
 
 class AgentNodeWorkerTests(unittest.TestCase):
@@ -146,6 +146,15 @@ class AgentNodeWorkerTests(unittest.TestCase):
         self.assertEqual(self.worker.sandbox_runner.calls[0]["workspace_id"],
                          "local-parent-workspace")
         self.assertEqual(self.api.calls[-1][0], "complete")
+
+    def test_test_cli_success_without_container_evidence_never_completes(self):
+        self.workspace_manager.known.add("local-parent-workspace")
+        self.api.task.update(task_type="test",workspace_id="local-parent-workspace")
+        self.worker.sandbox_runner.run=lambda **kwargs: {
+            "status":"passed","root_exit_observed":True,"contained_scope_empty_observed":True,
+            "scope_had_residual_processes":False,"output_stream_closed":True}
+        self.assertEqual(self.worker.run_once()["status"],"execution_uncertain")
+        self.assertFalse(any(name in ("complete","fail") for name,_ in self.api.calls))
 
     def test_failed_coding_agent_reports_failure(self):
         self.worker.coding_runner = FakeCodingRunner(status="failed")
