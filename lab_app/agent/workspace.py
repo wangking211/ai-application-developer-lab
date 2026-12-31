@@ -373,7 +373,7 @@ class WorkspaceManager:
             base_entry = next((x for x in base_entries if x), "")
             base_mode = None
             if base_entry:
-                header, listed_path = base_entry.split("\\t", 1)
+                header, listed_path = base_entry.split("\t", 1)
                 mode, kind, _oid = header.split(" ")
                 if listed_path != path_text or kind != "blob" or mode not in ("100644", "100755"):
                     raise ValueError("unsupported Git object in publication change")
