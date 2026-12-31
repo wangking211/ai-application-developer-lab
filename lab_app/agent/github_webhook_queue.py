@@ -34,6 +34,14 @@ class GitHubWebhookQueue:
     def claim_next(self, *, tenant_id: str, worker_id: str) -> dict | None:
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise ValueError("worker_id is required")
+        # PostgreSQL-backed stores provide an atomic SKIP LOCKED claim
+        # and fenced completion. Keep the in-memory/SQLite path for local
+        # development and single-process tests only.
+        claim = getattr(self.state_store, "claim_webhook_event", None)
+        if callable(claim):
+            return claim(
+                tenant_id=tenant_id, worker_id=worker_id,
+                lease_seconds=self.lease_seconds, max_attempts=self.max_attempts)
         now = _utcnow()
         with self._lock:
             rows = self.state_store.list(
@@ -83,6 +91,13 @@ class GitHubWebhookQueue:
             worker_id=worker_id, status="retry", error=error[:1000])
 
     def _finish(self, *, tenant_id, delivery_id, worker_id, status, error):
+        finish = getattr(self.state_store, "finish_webhook_event", None)
+        if callable(finish):
+            return finish(
+                tenant_id=tenant_id, delivery_id=delivery_id,
+                worker_id=worker_id, status=status, error=error,
+                max_attempts=self.max_attempts,
+                max_backoff_seconds=self.max_backoff_seconds)
         with self._lock:
             event = self.state_store.get(
                 tenant_id=tenant_id, namespace="github_webhook_events",

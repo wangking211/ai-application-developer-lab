@@ -73,7 +73,34 @@ class GitHubWebhookIngress:
         if not isinstance(tenant_id, str) or not tenant_id.strip():
             raise PermissionError("webhook repository is not mapped to a tenant")
         pr = payload.get("pull_request") or {}
-        head = pr.get("head") or {} if isinstance(pr, dict) else {}
+        if not isinstance(pr, dict):
+            pr = {}
+        head = pr.get("head") or {}
+        if not isinstance(head, dict):
+            head = {}
+        check_run = payload.get("check_run") or {}
+        check_suite = payload.get("check_suite") or {}
+        if not isinstance(check_run, dict):
+            check_run = {}
+        if not isinstance(check_suite, dict):
+            check_suite = {}
+        check_prs = check_run.get("pull_requests") or check_suite.get("pull_requests") or []
+        issue = payload.get("issue") or {}
+        if not isinstance(issue, dict):
+            issue = {}
+        pr_number = payload.get("number") or pr.get("number") or (
+            issue.get("number") if isinstance(issue.get("pull_request"), dict) else None)
+        if pr_number is None and check_prs and isinstance(check_prs, list):
+            first = check_prs[0]
+            if isinstance(first, dict):
+                pr_number = first.get("number")
+        raw_head_sha = (head.get("sha") or check_run.get("head_sha")
+                        or check_suite.get("head_sha") or payload.get("sha") or "")
+        if raw_head_sha and (not isinstance(raw_head_sha, str)
+                             or not re.fullmatch(r"[0-9a-f]{40}", raw_head_sha)):
+            raise ValueError("webhook commit SHA is invalid")
+        if pr_number is not None and (type(pr_number) is not int or pr_number < 1):
+            raise ValueError("webhook PR number is invalid")
         sender = payload.get("sender") or {}
         envelope = {
             "delivery_id": delivery_id,
@@ -82,8 +109,9 @@ class GitHubWebhookIngress:
             "action": str(payload.get("action") or ""),
             "repository": repository,
             "sender_login": str(sender.get("login") or "") if isinstance(sender, dict) else "",
-            "pr_number": payload.get("number"),
-            "head_sha": str(head.get("sha") or "") if isinstance(head, dict) else "",
+            "pr_number": pr_number,
+            "head_sha": raw_head_sha,
+            "is_pull_request": bool(issue.get("pull_request")) or bool(pr),
             "payload_sha256": sha256(raw_body).hexdigest(),
             "received_at": _now(),
             "status": "queued",

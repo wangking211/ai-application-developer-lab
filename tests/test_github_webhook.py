@@ -83,6 +83,36 @@ class GitHubWebhookTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.accept(delivery="not-a-uuid")
 
+    def test_check_run_event_extracts_pr_number_and_head_sha(self):
+        body = json.dumps({
+            "repository": {"full_name": "acme/project"},
+            "check_run": {
+                "head_sha": "b" * 40,
+                "pull_requests": [{"number": 23}],
+            },
+            "sender": {"login": "github-actions[bot]"},
+        }).encode()
+        result = self.accept(
+            body=body, delivery=str(uuid.uuid4()), event="check_run")
+        stored = self.store.get(
+            tenant_id="tenant-a", namespace="github_webhook_events",
+            record_id=result["record_id"])
+        self.assertEqual(stored["pr_number"], 23)
+        self.assertEqual(stored["head_sha"], "b" * 40)
+
+    def test_status_event_extracts_commit_sha_without_pr_number(self):
+        body = json.dumps({
+            "repository": {"full_name": "acme/project"},
+            "sha": "c" * 40, "state": "success",
+        }).encode()
+        result = self.accept(
+            body=body, delivery=str(uuid.uuid4()), event="status")
+        stored = self.store.get(
+            tenant_id="tenant-a", namespace="github_webhook_events",
+            record_id=result["record_id"])
+        self.assertIsNone(stored["pr_number"])
+        self.assertEqual(stored["head_sha"], "c" * 40)
+
     def test_invalid_json_is_rejected(self):
         with self.assertRaises(ValueError):
             self.accept(body=b"{broken", delivery=str(uuid.uuid4()))

@@ -28,7 +28,8 @@ class ReleaseRequest(_ScopedRequest):
 
 
 def install_software_run_delivery_api(app: FastAPI, *, delivery,
-                                      admin_authorizer, prefix: str = "/api") -> None:
+                                      admin_authorizer, pr_lifecycle=None,
+                                      prefix: str = "/api") -> None:
     """Mount operator actions; no Agent Node credential can invoke these routes."""
     router = APIRouter(prefix=prefix)
 
@@ -94,6 +95,23 @@ def install_software_run_delivery_api(app: FastAPI, *, delivery,
         authorize(principal, request.tenant_id)
         return invoke(lambda: delivery.publish_approved_run(
             tenant_id=request.tenant_id, run_id=run_id))
+
+    @router.post("/admin/software-runs/{run_id}/delivery/pr-sync")
+    def sync_pr(run_id: str, request: _ScopedRequest,
+                principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if pr_lifecycle is None:
+            raise HTTPException(status_code=503, detail="PR lifecycle synchronization is not configured")
+        return invoke(lambda: pr_lifecycle.sync_run(
+            tenant_id=request.tenant_id, run_id=run_id))
+
+    @router.get("/admin/software-runs/{run_id}/delivery/pr-status")
+    def get_pr_status(run_id: str, tenant_id: str,
+                      principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        if pr_lifecycle is None:
+            raise HTTPException(status_code=503, detail="PR lifecycle synchronization is not configured")
+        return invoke(lambda: pr_lifecycle.get(tenant_id=tenant_id, run_id=run_id))
 
     @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")
     def release(run_id: str, request: ReleaseRequest,
