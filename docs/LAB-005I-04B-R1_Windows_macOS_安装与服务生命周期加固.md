@@ -714,3 +714,7 @@ python -m lab_app.agent.node_cli execution-journal-resolve --config node.json \
 - 新增真实 Ubuntu Docker CI：准备 Alpine 实际 RepoDigest 后运行正常/非零退出、
   超时清理、owner 强杀后孤儿查询。其他平台跑无 daemon 故障注入；不宣称 Windows/macOS
   Docker Desktop、特殊远程 context、实际 Codex/OpenCode 工作进程、生产服务账户已通过上线验收。
+
+- 首轮真实 Docker CI 揭示原有 `--mount ...,rw` 非法参数：去掉独立 rw 字段（bind 默认读写），
+  保持根文件系统 read-only；真实测试同时检查工作区写入。控制命令 stdout 严格解析，
+  stderr 不混入机器可读证据；CI 专用固定夹具允许显示参数拒绝原因。

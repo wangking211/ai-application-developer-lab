@@ -112,7 +112,7 @@ class ContainerTestRunner:
             f"--memory={profile.memory_limit}",
             f"--cpus={profile.cpu_limit}",
             f"--tmpfs=/tmp:rw,noexec,nosuid,size={profile.tmpfs_size}",
-            "--mount", f"type=bind,src={path},dst=/workspace,rw",
+            "--mount", f"type=bind,src={path},dst=/workspace",
             "--workdir=/workspace",
             "--env=CI=1",
             "--env=HOME=/tmp",

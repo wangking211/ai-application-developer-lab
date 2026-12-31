@@ -71,12 +71,13 @@ class RealDockerLifecycleTests(unittest.TestCase):
     def test_real_zero_and_nonzero_exit(self):
         for code in (0,7):
             with self.subTest(code=code):
-                result=self.execute(f"echo real-docker; exit {code}")
+                result=self.execute(f"echo real-docker; echo {code} > /workspace/fixture-output; exit {code}")
                 self.assertEqual(result["status"],"passed" if code==0 else "failed",result)
                 self.assertEqual(result["container_exit_code"],code)
                 self.assertTrue(result["container_normal_exit_verified"])
                 self.assertTrue(result["container_removed_verified"])
                 self.assertIn("real-docker",result["output"])
+                self.assertEqual((self.root/"fixture-output").read_text().strip(),str(code))
 
     def test_real_timeout_stops_and_removes_but_never_normal(self):
         result=self.execute("echo ready; sleep 30",timeout=2)
