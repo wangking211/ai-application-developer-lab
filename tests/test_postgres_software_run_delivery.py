@@ -141,6 +141,9 @@ class SoftwareRunDeliveryTests(unittest.TestCase):
             tenant_id=self.tenant, run_id=self.run_id)
         self.assertEqual(publication["status"], "pull_request_open")
         self.assertEqual(publication["pull_request_number"], 42)
+        self.assertEqual(
+            self.delivery.publish_approved_run(tenant_id=self.tenant, run_id=self.run_id)["publication_id"],
+            publication["publication_id"])
         released = self.delivery.release_integration_workspace(
             tenant_id=self.tenant, run_id=self.run_id)
         self.assertTrue(released["workspace_json"]["released"])
@@ -148,7 +151,7 @@ class SoftwareRunDeliveryTests(unittest.TestCase):
         with self.store._connect() as conn:
             run = conn.execute("SELECT status FROM software_runs WHERE tenant_id=%s AND run_id=%s",
                                (self.tenant, self.run_id)).fetchone()
-        self.assertEqual(run["status"], "approved_for_publish")
+        self.assertEqual(run["status"], "pull_request_open")
 
     def test_conflict_is_durable_and_blocks_quality_gate(self):
         self.outcome = {"status": "conflict", "conflicts": [{"paths": ["a.py", "a.py"]}],

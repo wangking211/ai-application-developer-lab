@@ -69,6 +69,35 @@ class WorkspaceTests(unittest.TestCase):
                          "VALUE = 2\n")
         self.assertEqual((self.repo / "src/app.py").read_text(), "VALUE = 1\n")
 
+    def test_export_publication_changes_is_bounded_and_preserves_deletions(self):
+        root = Path(self.record["worktree_path"])
+        (root / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        (root / "src" / "new.py").write_text("NEW = True\n", encoding="utf-8")
+        (root / "README.md").unlink()
+        changes = self.manager.export_publication_changes(
+            workspace_id=self.record["workspace_id"], tenant_id="tenant-a",
+            project_id="project-a", repository_id="repo-1",
+            expected_base_commit=self.record["base_commit"])
+        by_path = {item["path"]: item for item in changes}
+        self.assertEqual(by_path["src/app.py"]["content"], "VALUE = 2\n")
+        self.assertEqual(by_path["src/new.py"]["content"], "NEW = True\n")
+        self.assertIsNone(by_path["README.md"]["content"])
+        self.assertEqual(by_path["README.md"]["mode"], "100644")
+
+    def test_export_publication_changes_rejects_binary_and_cross_tenant(self):
+        root = Path(self.record["worktree_path"])
+        (root / "src" / "binary.bin").write_bytes(b"\xff\xfe")
+        with self.assertRaises(ValueError):
+            self.manager.export_publication_changes(
+                workspace_id=self.record["workspace_id"], tenant_id="tenant-a",
+                project_id="project-a", repository_id="repo-1",
+                expected_base_commit=self.record["base_commit"])
+        with self.assertRaises(PermissionError):
+            self.manager.export_publication_changes(
+                workspace_id=self.record["workspace_id"], tenant_id="tenant-b",
+                project_id="project-a", repository_id="repo-1",
+                expected_base_commit=self.record["base_commit"])
+
     def test_cross_tenant_and_wrong_project_are_rejected(self):
         with self.assertRaises(PermissionError):
             self.manager.read_file(workspace_id=self.record["workspace_id"],

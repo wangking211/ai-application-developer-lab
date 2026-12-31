@@ -122,6 +122,12 @@ class PostgresSoftwareRunDelivery:
             """, (tenant_id, run_id)).fetchone()
         result = dict(row)
         result["review"] = dict(review) if review else None
+        with self.store._connect() as conn:
+            publication = conn.execute("""
+                SELECT * FROM software_run_publications
+                WHERE tenant_id=%s AND run_id=%s
+            """, (tenant_id, run_id)).fetchone()
+        result["publication"] = dict(publication) if publication else None
         return result
 
     def prepare_integration(self, *, tenant_id: str, run_id: str,
@@ -142,7 +148,7 @@ class PostgresSoftwareRunDelivery:
                     if current["status"] in (
                             "ready_for_test", "conflict", "testing", "test_failed",
                             "awaiting_review", "approved_for_publish", "rejected",
-                            "needs_reconciliation"):
+                            "needs_reconciliation", "pull_request_open"):
                         return self.get_integration(tenant_id=tenant_id, run_id=run_id)
                     raise RuntimeError("integration attempt is in progress or needs operator reconciliation")
                 if run["status"] != "awaiting_change_review":
@@ -255,7 +261,7 @@ class PostgresSoftwareRunDelivery:
                 if row is None:
                     raise KeyError("SoftwareRun integration not found")
                 item = dict(row)
-                if item["status"] in ("awaiting_review", "approved_for_publish"):
+                if item["status"] in ("awaiting_review", "approved_for_publish", "pull_request_open"):
                     return self.get_integration(tenant_id=tenant_id, run_id=run_id)
                 if item["status"] != "ready_for_test":
                     raise PermissionError("integration must be ready_for_test before quality gate")
@@ -424,6 +430,10 @@ class PostgresSoftwareRunDelivery:
                 """, (publication_id, tenant_id, run["project_id"], run_id,
                       integration["integration_id"],
                       "mindos/software-run/" + run_id.lower().replace("_", "-")[:72]))
+                conn.execute("""
+                    UPDATE software_runs SET status='publishing',updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s AND status='approved_for_publish'
+                """, (tenant_id, run_id))
         try:
             changes = self.workspace_manager.export_publication_changes(
                 workspace_id=workspace["workspace_id"], tenant_id=tenant_id,
@@ -434,6 +444,7 @@ class PostgresSoftwareRunDelivery:
             result = self.git_provider.publish_pull_request(
                 tenant_id=tenant_id, repository_id=integration["repository_id"],
                 run_id=run_id, base_commit=integration["base_commit"],
+                base_branch=run["target_branch"],
                 changes=changes, title="SoftwareRun: " + run["title"],
                 body=("## MindOS SoftwareRun delivery\n\n"
                       + run["goal"] + "\n\n"
@@ -451,11 +462,11 @@ class PostgresSoftwareRunDelivery:
                 with conn.transaction():
                     conn.execute("""
                         UPDATE software_run_publications SET status='pull_request_open',
-                          commit_sha=%s,pull_request_number=%s,pull_request_url=%s,
+                          branch_name=%s,commit_sha=%s,pull_request_number=%s,pull_request_url=%s,
                           result_json=%s::jsonb,updated_at=now()
                         WHERE tenant_id=%s AND run_id=%s AND publication_id=%s
                           AND status='publishing'
-                    """, (result["commit_sha"], result["pull_request_number"],
+                    """, (result["branch"], result["commit_sha"], result["pull_request_number"],
                           result["pull_request_url"], self._json(result),
                           tenant_id, run_id, publication_id))
                     conn.execute("""

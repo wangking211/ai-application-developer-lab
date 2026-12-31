@@ -21,7 +21,7 @@ RUN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 class GitProvider(Protocol):
     def publish_pull_request(self, *, tenant_id: str, repository_id: str,
-                             run_id: str, base_commit: str,
+                             run_id: str, base_commit: str, base_branch: str | None = None,
                              changes: list[dict], title: str,
                              body: str) -> dict: ...
 
@@ -122,7 +122,7 @@ class GitHubGitProvider:
         return "mindos/software-run/" + slug
 
     def publish_pull_request(self, *, tenant_id: str, repository_id: str,
-                             run_id: str, base_commit: str,
+                             run_id: str, base_commit: str, base_branch: str | None = None,
                              changes: list[dict], title: str,
                              body: str) -> dict:
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(base_commit)):
@@ -135,8 +135,10 @@ class GitHubGitProvider:
         if not isinstance(repo, dict):
             raise PermissionError("repository is not registered for this tenant")
         full_name = repo.get("full_name")
-        base_branch = repo.get("default_branch")
+        registered_default = repo.get("default_branch")
+        base_branch = base_branch or registered_default
         if (not isinstance(full_name, str) or not REPO_RE.fullmatch(full_name)
+                or not isinstance(registered_default, str)
                 or not isinstance(base_branch, str)
                 or not re.fullmatch(r"[A-Za-z0-9_./-]{1,128}", base_branch)
                 or base_branch.startswith("-") or ".." in base_branch):

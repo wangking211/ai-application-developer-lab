@@ -376,8 +376,8 @@ class PostgresSoftwareRunPlanner:
                         "awaiting_plan_review", "approved_for_workspace", "rejected",
                         "integrating", "integration_conflict", "integration_needs_reconciliation",
                         "awaiting_quality_gate", "testing", "quality_failed",
-                        "awaiting_code_review", "approved_for_publish",
-                        "delivery_rejected", "delivery_needs_reconciliation"):
+                        "awaiting_code_review", "approved_for_publish", "publishing",
+                        "pull_request_open", "delivery_rejected", "delivery_needs_reconciliation"):
                     return self.get_run(tenant_id=tenant_id, run_id=run_id)
                 conn.execute("""
                     UPDATE agent_tasks t SET status='failed',
