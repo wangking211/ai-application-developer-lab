@@ -188,7 +188,8 @@ def probe_launch(launch, *, timeout_seconds=10):
             kind="runtime_probe",timeout=timeout_seconds,max_output=8192,success_status="succeeded",
             cancelled=lambda:False)
     if result["status"]!="succeeded":
-        return {"status":"probe_"+result["status"],"version":None}
+        status="probe_timeout" if result["status"]=="timed_out" else "probe_"+result["status"]
+        return {"status":status,"version":None}
     version=normalize_version(launch.runtime_id,result["output"])
     if version is None:
         return {"status":"version_unrecognized","version":None}
