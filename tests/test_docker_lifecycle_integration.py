@@ -47,6 +47,27 @@ class RealDockerLifecycleTests(unittest.TestCase):
                 subprocess.run(["docker","rm","--force","--volumes",ids[0]],
                                check=True,capture_output=True,timeout=15)
 
+    def test_real_hardened_create_command_contract(self):
+        # Test fixture only: diagnostic stderr is safe here because the args,
+        # image and workspace are generated entirely by the disposable CI test.
+        execution=uuid.uuid4().hex
+        self.addCleanup(self.remove_fixture,execution)
+        profile=TestProfile("fixture",IMAGE,("sh","-c","true"))
+        runner=ContainerTestRunner(self.manager,[profile])
+        with DockerLifecycle("docker",tenant_id="integration",execution_id=execution) as life:
+            command=runner.build_command(str(self.root),profile)
+            options=["--name",life.name]
+            for key,value in life.labels.items():
+                options.extend(["--label",key+"="+value])
+            check=subprocess.run([*command[:2],*options,*command[2:]],env=life.env,
+                capture_output=True,text=True,timeout=20)
+            self.assertEqual(check.returncode,0,
+                f"fixed test fixture create rejected: {check.stderr[:2048]}")
+            cid=check.stdout.strip()
+            self.assertEqual(len(cid),64)
+            life.connect()
+            self.assertEqual(life.inspect(cid)["Status"],"created")
+
     def test_real_zero_and_nonzero_exit(self):
         for code in (0,7):
             with self.subTest(code=code):
