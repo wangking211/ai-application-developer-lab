@@ -19,9 +19,10 @@ IMAGE=os.getenv("LAB_DOCKER_TEST_IMAGE")
 @unittest.skipUnless(IMAGE,"real Docker requires an explicitly prepared digest-pinned image")
 class RealDockerLifecycleTests(unittest.TestCase):
     def setUp(self):
-        tmp=tempfile.TemporaryDirectory()
+        tmp=tempfile.TemporaryDirectory(prefix="lab005-docker-fixture-",dir=Path.cwd())
         self.addCleanup(tmp.cleanup)
         self.root=Path(tmp.name).resolve()
+        (self.root/"fixture-input").write_text("lab005\n",encoding="utf-8")
         self.manager=SimpleNamespace(root=self.root,_workspace=lambda *_:SimpleNamespace(
             worktree_path=str(self.root),status="active"))
 
@@ -71,7 +72,9 @@ class RealDockerLifecycleTests(unittest.TestCase):
     def test_real_zero_and_nonzero_exit(self):
         for code in (0,7):
             with self.subTest(code=code):
-                result=self.execute(f"echo real-docker; echo {code} > /workspace/fixture-output; exit {code}")
+                result=self.execute("set -eu; test \"$(cat /workspace/fixture-input)\" = lab005; "
+                                    f"echo real-docker; echo {code} > /workspace/fixture-output; "
+                                    f"cat /workspace/fixture-output; exit {code}")
                 self.assertEqual(result["status"],"passed" if code==0 else "failed",result)
                 self.assertEqual(result["container_exit_code"],code)
                 self.assertTrue(result["container_normal_exit_verified"])
