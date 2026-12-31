@@ -67,7 +67,9 @@ a *new* SoftwareRun through the existing PostgresSoftwareRunPlanner. It must:
 
 The resulting state is remediation_run_created, not tasks_created: this service creates a new plan-review SoftwareRun but does not schedule Agent tasks. The returned run is not scheduled by this service. The normal SoftwareRun
 workflow then requires independent plan review, explicit approval of the exact
-branch baseline, workspace provisioning and task scheduling. This prevents
+branch baseline with allow_change_exchange=true, workspace provisioning and
+task scheduling. This makes the resulting coding tasks emit fresh Change
+Packages against the pinned PR-head baseline. This prevents
 stale feedback or a moved PR head from silently authorizing code changes.
 
 ## Factory contract
@@ -87,8 +89,10 @@ remediation_run_factory(
 
 The built-in adapter loads the source SoftwareRun's repository URL and uses
 PostgresSoftwareRunPlanner.create_run with a SoftwareProjectRequest. It persists
-the feedback snapshot reference, source run, repository ID, PR source branch
-and expected head SHA under plan_json.pr_remediation. It does not call
+the feedback snapshot reference, source run, repository ID, PR source branch,
+expected head SHA and change_exchange_required=true under
+plan_json.pr_remediation. The PR source branch must exist in the trusted local
+repository registry; missing branches fail closed. It does not call
 schedule_approved_run here.
 
 ## API and state

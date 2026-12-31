@@ -173,6 +173,7 @@ class PostgresPlannerRemediationRunFactory:
                 "expected_base_commit": kwargs["base_commit"],
                 "source_branch": kwargs["target_branch"],
                 "base_branch": kwargs["base_branch"],
+                "change_exchange_required": True,
                 "created_by": requester_id,
                 "idempotency_key": idempotency_key,
             }
@@ -385,9 +386,13 @@ class PRReviewRemediationService:
         return record
 
     def get(self, *, tenant_id: str, feedback_id: str) -> dict:
-        record = self.state_store.get(
-            tenant_id=tenant_id, namespace="pr_review_feedback",
-            record_id=feedback_id)
+        try:
+            record = self.state_store.get(
+                tenant_id=tenant_id, namespace="pr_review_feedback",
+                record_id=feedback_id)
+        except KeyError as exc:
+            # Do not disclose whether another tenant owns this feedback ID.
+            raise PermissionError("PR feedback is not available to this tenant") from exc
         if record.get("tenant_id") != tenant_id:
             raise PermissionError("PR feedback is not available to this tenant")
         return record
