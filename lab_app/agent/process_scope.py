@@ -80,6 +80,12 @@ class PosixScope:
             os.killpg(self.pid, sig)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # Darwin can return EPERM for a group containing only its
+            # unreaped zombie leader. Accept only a fresh empty live-member
+            # observation; permission errors with live members remain errors.
+            if self._members():
+                raise
 
     def finish(self, *, abnormal):
         if self.finished:
