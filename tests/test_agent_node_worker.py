@@ -132,6 +132,51 @@ class AgentNodeWorkerTests(unittest.TestCase):
         self.assertIsNotNone(call["cancel_event"])
         self.assertEqual(call["execution_id"],"a"*32)
 
+    def test_pinned_task_uses_sha_and_verifies_before_and_after(self):
+        base = "a" * 40
+        self.api.task["payload"].update(base_commit=base, baseline_required=True)
+        observed = []
+        def verify(workspace_id, **scope):
+            observed.append((workspace_id, scope))
+            return scope["expected_base_commit"]
+        self.workspace_manager.verify_workspace_baseline = verify
+        result = self.worker.run_once()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.workspace_manager.created[0]["base_ref"], base)
+        self.assertEqual(self.workspace_manager.created[0]["expected_base_commit"], base)
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(result["result"]["base_commit_verified"], base)
+
+    def test_legacy_planner_task_without_base_does_not_start(self):
+        self.api.task["payload"]["artifact_refs"] = ["old-plan"]
+        self.assertEqual(self.worker.run_once()["status"], "execution_uncertain")
+        self.assertEqual(self.workspace_manager.created, [])
+        self.assertEqual(self.coding_runner.calls, [])
+        self.assertNotIn("start", [name for name, _ in self.api.calls])
+
+    def test_reused_workspace_base_mismatch_does_not_start(self):
+        self.api.task["payload"].update(base_commit="a"*40, baseline_required=True)
+        self.api.task["workspace_id"] = "existing"
+        def reject(*args, **kwargs):
+            raise PermissionError("HEAD mismatch")
+        self.workspace_manager.verify_workspace_baseline = reject
+        self.assertEqual(self.worker.run_once()["status"], "execution_uncertain")
+        self.assertEqual(self.coding_runner.calls, [])
+        self.assertNotIn("start", [name for name, _ in self.api.calls])
+
+    def test_post_execution_base_mismatch_never_completes(self):
+        self.api.task["payload"].update(base_commit="a"*40, baseline_required=True)
+        attempt = [0]
+        def verify(*args, **kwargs):
+            attempt[0] += 1
+            if attempt[0] > 1:
+                raise PermissionError("HEAD diverged")
+            return "a"*40
+        self.workspace_manager.verify_workspace_baseline = verify
+        self.assertEqual(self.worker.run_once()["status"], "execution_uncertain")
+        self.assertEqual(len(self.coding_runner.calls), 1)
+        self.assertFalse(any(name in ("complete", "fail") for name, _ in self.api.calls))
+
     def test_dependent_test_task_reuses_existing_local_workspace(self):
         self.workspace_manager.known.add("local-parent-workspace")
         self.api.task = {

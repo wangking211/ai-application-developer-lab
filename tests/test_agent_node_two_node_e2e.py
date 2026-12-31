@@ -13,6 +13,7 @@ from lab_app.agent.postgres_software_run_planner import PostgresSoftwareRunPlann
 
 
 DSN = os.getenv("LAB_TEST_POSTGRES_DSN")
+BASE = "a" * 40
 
 
 class RepoRegistry:
@@ -21,6 +22,11 @@ class RepoRegistry:
 
     def inspect_repository(self, repository_id, *, tenant_id):
         return {"repository_id": repository_id, "project_id": self.project_id}
+
+
+    def resolve_repository_baseline(self, repository_id, *, tenant_id, target_branch):
+        return {**self.inspect_repository(repository_id, tenant_id=tenant_id),
+                "target_branch": target_branch, "base_commit": BASE}
 
 
 class NodeLocalWorkspaceManager:
@@ -92,7 +98,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
         response = self.api(node_key, "POST", "/agent-nodes/tasks/claim", {
             "instance_id": node["node"]["instance_id"],
             "runtime_id": runtime_id or node["runtime"],
-            "wait_seconds": 0, "execution_protocol": 1,
+            "wait_seconds": 0, "execution_protocol": 2,
         })
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["task"]
@@ -104,7 +110,7 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             workspace = self.workspaces[node_key].create_worktree(
                 repository_id=task["payload"]["repository_id"],
                 tenant_id=self.tenant, project_id=self.project,
-                task_id=task["task_id"], base_ref=task["payload"]["target_branch"])
+                task_id=task["task_id"], base_ref=task["payload"].get("base_commit", task["payload"]["target_branch"]))
             workspace_id = workspace["workspace_id"]
             assigned = self.api(node_key, "POST",
                 f"/agent-nodes/tasks/{task['task_id']}/workspace", {
@@ -131,7 +137,8 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
             f"/agent-nodes/tasks/{task['task_id']}/complete", {
                 "instance_id": node["node"]["instance_id"],
                 "fencing_token": task["fencing_token"], "execution_id": task["execution_id"],
-                "result": {"status": "passed", "workspace_id": workspace_id},
+                "result": {"status": "passed", "workspace_id": workspace_id,
+                           "base_commit_verified": task["payload"].get("base_commit")},
             })
         self.assertEqual(completed.status_code, 200, completed.text)
 
@@ -152,10 +159,14 @@ class TwoNodeAgentPilotE2ETests(unittest.TestCase):
                       "roles": ["engineering_lead"]},
             approved=True, comment="Approved for two-node pilot")
         self.assertEqual(approved["status"], "approved_for_workspace")
+        manager = RepoRegistry(self.project)
+        self.planner.approve_execution_baseline(tenant_id=self.tenant, run_id=run["run_id"],
+            repository_id="repo-pilot", expected_base_commit=BASE,
+            reviewer={"user_id": "reviewer-1", "tenant_id": self.tenant,
+                      "roles": ["engineering_lead"]}, workspace_manager=manager)
         scheduled = self.planner.schedule_approved_run(
             tenant_id=self.tenant, run_id=run["run_id"],
-            repository_id="repo-pilot",
-            workspace_manager=RepoRegistry(self.project))
+            repository_id="repo-pilot", workspace_manager=manager)
         self.assertEqual(scheduled["status"], "queued")
 
         coding_a = self.claim("node-a")

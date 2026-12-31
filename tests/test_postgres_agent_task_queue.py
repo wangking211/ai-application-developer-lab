@@ -68,6 +68,77 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
             capabilities=["coding", "test"], agent_runtime_ids=["codex"])
         self.assertEqual(next_task["task_id"], test_task["task_id"])
 
+    def test_workspace_fan_in_override_and_cross_run_are_rejected(self):
+        a = self.enqueue(payload={"instruction": "one"})
+        b = self.enqueue(payload={"instruction": "two"})
+        with self.assertRaises(ValueError):
+            self.enqueue(depends_on=[a["task_id"], b["task_id"]])
+        with self.assertRaises(ValueError):
+            self.enqueue(depends_on=[a["task_id"]], workspace_id="wrong-worktree")
+        with self.assertRaises(ValueError):
+            self.enqueue(run_id="another-run", depends_on=[a["task_id"]])
+        review = self.enqueue(task_type="review", depends_on=[a["task_id"], b["task_id"]],
+                              required_capabilities=["review"])
+        self.assertEqual(review["status"], "queued")
+        with self.assertRaises(ValueError):
+            self.queue.enqueue_batch(tenant_id=self.tenant, project_id=self.project, run_id="batch",
+                tasks=[{"task_key": "a", "task_type": "coding", "payload": {}},
+                       {"task_key": "b", "task_type": "coding", "payload": {}},
+                       {"task_key": "c", "task_type": "test", "payload": {}, "depends_on": ["a", "b"]}])
+
+    def test_late_child_inherits_completed_parent_and_cannot_be_stolen(self):
+        parent = self.enqueue()
+        claimed = self.claim(node="node-a", owner="owner-a")
+        self.queue.assign_claimed_workspace(tenant_id=self.tenant, task_id=parent["task_id"],
+            node_id="node-a", lease_owner_id="owner-a", fencing_token=claimed["fencing_token"],
+            workspace_id="late-worktree")
+        self.queue.complete(tenant_id=self.tenant, task_id=parent["task_id"],
+            node_id="node-a", lease_owner_id="owner-a", fencing_token=claimed["fencing_token"],
+            result={"ok": True})
+        child = self.enqueue(depends_on=[parent["task_id"]])
+        self.assertEqual(child["workspace_id"], "late-worktree")
+        self.assertEqual(child["affinity_node_id"], "node-a")
+        self.assertIsNone(self.claim(node="node-b"))
+        next_child = self.claim(node="node-a")
+        self.assertEqual(next_child["task_id"], child["task_id"])
+
+    def test_historical_conflicting_workspace_never_claimed(self):
+        parent = self.enqueue()
+        child = self.enqueue(depends_on=[parent["task_id"]])
+        c = self.claim(node="node-a", owner="owner-a")
+        self.queue.assign_claimed_workspace(tenant_id=self.tenant, task_id=parent["task_id"],
+            node_id="node-a", lease_owner_id="owner-a", fencing_token=c["fencing_token"],
+            workspace_id="correct-worktree")
+        # Reproduce a pre-upgrade inconsistent row bypassing the new API.
+        with self.store._connect() as conn:
+            conn.execute("UPDATE agent_tasks SET workspace_id='wrong-worktree' WHERE task_id=%s",
+                         (child["task_id"],))
+        self.queue.complete(tenant_id=self.tenant, task_id=parent["task_id"], node_id="node-a",
+            lease_owner_id="owner-a", fencing_token=c["fencing_token"], result={"ok": True})
+        self.assertIsNone(self.claim(node="node-a"))
+        self.assertIsNone(self.claim(node="node-b"))
+
+    def test_protocol_and_terminal_baseline_evidence(self):
+        base = "a" * 40
+        payload = {"baseline_required": True, "base_commit": base, "repository_id": "repo"}
+        task = self.enqueue(payload=payload)
+        claim = dict(tenant_id=self.tenant, node_id="node-a", lease_owner_id="owner-a",
+                     capabilities=["coding"], agent_runtime_ids=["codex"])
+        self.assertIsNone(self.queue.claim_next(**claim, execution_protocol=1))
+        c = self.queue.claim_next(**claim, execution_protocol=2)
+        self.assertEqual(c["task_id"], task["task_id"])
+        scope = dict(tenant_id=self.tenant, task_id=task["task_id"], node_id="node-a",
+                     lease_owner_id="owner-a", fencing_token=c["fencing_token"])
+        self.queue.assign_claimed_workspace(**scope, workspace_id="pinned-ws")
+        with self.assertRaises(ValueError):
+            self.queue.complete(**scope, result={"workspace_id": "pinned-ws", "base_commit_verified": "b"*40})
+        self.assertEqual(self.queue.get_task(tenant_id=self.tenant, task_id=task["task_id"])["status"], "claimed")
+        self.queue.complete(**scope, result={"workspace_id": "pinned-ws", "base_commit_verified": base})
+        with self.assertRaises(ValueError):
+            self.enqueue(payload={**payload, "base_commit": "b"*40}, depends_on=[task["task_id"]])
+        child = self.enqueue(payload=payload, depends_on=[task["task_id"]])
+        self.assertEqual(child["workspace_id"], "pinned-ws")
+
     def test_enqueue_batch_rejects_cycles_without_partial_rows(self):
         with self.assertRaises(ValueError):
             self.queue.enqueue_batch(
@@ -324,3 +395,4 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

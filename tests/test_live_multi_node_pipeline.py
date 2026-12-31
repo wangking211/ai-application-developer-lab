@@ -357,6 +357,21 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
         self.planner.approve_plan(tenant_id=self.tenant, run_id=run["run_id"],
             reviewer={"user_id": "fixture-reviewer", "tenant_id": self.tenant,
                       "roles": ["engineering_lead"]}, approved=True, comment="Approved CI fixture")
+        self.planner.approve_execution_baseline(tenant_id=self.tenant, run_id=run["run_id"],
+            repository_id=self.repo_id, expected_base_commit=self.base,
+            reviewer={"user_id": "fixture-reviewer", "tenant_id": self.tenant,
+                      "roles": ["engineering_lead"]}, workspace_manager=self.server_manager)
+        # Both checkout branches drift away from the approved baseline, in
+        # different directions; real Workers must ignore their mutable main.
+        for runtime, node in (("codex", a), ("opencode", b)):
+            checkout = node["checkout"]
+            git(checkout, "config", "user.name", "LAB fixture")
+            git(checkout, "config", "user.email", "fixture@example.invalid")
+            (checkout / "base.txt").write_text(runtime + " branch drift\n")
+            git(checkout, "commit", "-am", runtime + " branch drift")
+            node["checkout_head"] = git(checkout, "rev-parse", "HEAD")
+            self.assertNotEqual(node["checkout_head"], self.base)
+        self.assertNotEqual(a["checkout_head"], b["checkout_head"])
         scheduled = self.planner.schedule_approved_run(tenant_id=self.tenant, run_id=run["run_id"],
             repository_id=self.repo_id, workspace_manager=self.server_manager)
         plan = scheduled["plan_json"]
@@ -370,6 +385,11 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
         self.assertEqual(denied.exception.status_code, 403)
         self.approve("codex")
         self.approve("opencode")
+        old = a["api"]._request("POST", "/api/agent-nodes/tasks/claim", body={
+            "instance_id": a["instance"], "runtime_id": "codex", "wait_seconds": 0,
+            "execution_protocol": 1})
+        self.assertIsNone(old["task"])
+        self.assertEqual(plan["baseline"]["base_commit"], self.base)
         # Dispatch concurrent independent claims; each process executes exactly
         # one iteration, so scheduling order cannot turn this into one-worker CI.
         for node in (a, b):
@@ -441,6 +461,7 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
             self.assertTrue(result["output_stream_closed"])
             self.assertFalse(result["scope_had_residual_processes"])
             self.assertEqual(result["workspace_id"], row["workspace_id"])
+            self.assertEqual(result["base_commit_verified"], self.base)
             if row["task_type"] == "coding":
                 self.assertEqual(result["runtime_version_verified"], "0.0.1-fixture")
                 self.assertIn("generated value", result["output"])
@@ -460,7 +481,7 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
         self.assertEqual(final["status"], "queued")
         for node, work in ((a, wa), (b, wb)):
             self.assertEqual(self.journal_pending(node), 0)
-            self.assertEqual(git(node["checkout"], "rev-parse", "HEAD"), self.base)
+            self.assertEqual(git(node["checkout"], "rev-parse", "HEAD"), node["checkout_head"])
             self.assertEqual(git(node["checkout"], "status", "--porcelain"), "")
             self.assertIn("generated.txt", git(work, "status", "--porcelain"))
             node["child"].stop_clean()
@@ -490,7 +511,8 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
         self.assertEqual(by_id[a["id"]]["current_concurrency"], 0)
         self.assertEqual(by_id[b["id"]]["current_concurrency"], 0)
         print("LIVE_TWO_NODE_EVIDENCE workers=2 coding_attempts=3 docker_passed=2 "
-              "retry_recovered=1 reservations_released=5 review_pending=1 model_calls=0")
+              "retry_recovered=1 reservations_released=5 review_pending=1 model_calls=0 "
+              "divergent_branches=2 approved_base_verified=4 protocol1_blocked=1")
 
 
 if __name__ == "__main__":

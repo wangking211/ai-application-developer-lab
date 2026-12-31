@@ -12,6 +12,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from lab_app.agent.workspace import require_commit_sha
+
 
 def _now():
     return datetime.now(timezone.utc)
@@ -211,6 +213,28 @@ class PostgresAgentTaskQueue:
             return None
         return dict(row)
 
+    @staticmethod
+    def _planned_workspace(task_type, payload):
+        return task_type in ("coding", "test") and any(
+            k in payload for k in ("baseline_required", "base_commit", "artifact_refs"))
+
+    @classmethod
+    def _validate_plan_payload(cls, task_type, payload):
+        if cls._planned_workspace(task_type, payload):
+            if payload.get("baseline_required") is not True:
+                raise ValueError("approved execution baseline required for planned workspace task")
+            require_commit_sha(payload.get("base_commit"))
+            cls._required(payload.get("repository_id"), "repository_id")
+
+    @classmethod
+    def _validate_parent_lineage(cls, task_type, payload, parent_type, parent_payload):
+        if cls._planned_workspace(task_type, payload):
+            if (parent_type not in ("coding", "test")
+                    or parent_payload.get("baseline_required") is not True
+                    or parent_payload.get("base_commit") != payload.get("base_commit")
+                    or parent_payload.get("repository_id") != payload.get("repository_id")):
+                raise ValueError("planned workspace predecessor must share repository and baseline")
+
     def enqueue(self, *, tenant_id: str, project_id: str, run_id: str,
                 task_type: str, payload: dict, workspace_id: str | None = None,
                 agent_runtime_id: str | None = None,
@@ -228,6 +252,7 @@ class PostgresAgentTaskQueue:
             agent_runtime_id = self._required(agent_runtime_id, "agent_runtime_id")
         if not isinstance(payload, dict):
             raise ValueError("payload must be an object")
+        self._validate_plan_payload(task_type, payload)
         payload_json = self._json(payload, "payload", self.max_payload_bytes)
         capabilities = required_capabilities or []
         if (not isinstance(capabilities, list)
@@ -241,9 +266,14 @@ class PostgresAgentTaskQueue:
                 or any(not isinstance(x, str) or not x.strip() for x in dependencies)
                 or len(dependencies) > 100):
             raise ValueError("depends_on must be a list of up to 100 task IDs")
-        dependencies = list(dict.fromkeys(x.strip() for x in dependencies))
+        dependencies = [x.strip() for x in dependencies]
         if len(dependencies) != len(set(dependencies)):
             raise ValueError("duplicate dependencies are not allowed")
+        workspace_task = task_type in ("coding", "test")
+        if workspace_task and len(dependencies) > 1:
+            raise ValueError("coding/test tasks may have at most one workspace predecessor")
+        if workspace_task and dependencies and workspace_id is not None:
+            raise ValueError("dependent tasks inherit workspace; explicit workspace is not allowed")
         if not isinstance(priority, int) or not -100 <= priority <= 100:
             raise ValueError("priority must be between -100 and 100")
         if not isinstance(max_attempts, int) or not 1 <= max_attempts <= 20:
@@ -265,24 +295,40 @@ class PostgresAgentTaskQueue:
                                 or prior["payload"] != json.loads(payload_json)):
                             raise ValueError("idempotency key is already bound to another task")
                         return self._row(prior)
+                affinity = None
                 if dependencies:
+                    # Serialize with parent completion. A late child must
+                    # inherit an already-completed parent's local Worktree.
                     rows = conn.execute("""
-                        SELECT task_id,status FROM agent_tasks
+                        SELECT * FROM agent_tasks
                         WHERE tenant_id=%s AND task_id = ANY(%s)
-                        FOR KEY SHARE
+                        ORDER BY task_id FOR UPDATE
                     """, (tenant_id, dependencies)).fetchall()
                     found = {r["task_id"] for r in rows}
                     if found != set(dependencies):
                         raise ValueError("every dependency must exist in the same tenant")
+                    if workspace_task:
+                        parent = rows[0]
+                        if parent["project_id"] != project_id or parent["run_id"] != run_id:
+                            raise ValueError("workspace predecessor must belong to the same project/run")
+                        self._validate_parent_lineage(task_type, payload, parent["task_type"], parent["payload"])
+                        if parent["status"] == "succeeded" and parent["task_type"] in ("coding", "test"):
+                            if parent["workspace_id"] is not None:
+                                if not parent["assigned_node_id"]:
+                                    raise ValueError("completed predecessor workspace lacks Node identity")
+                                workspace_id = parent["workspace_id"]
+                                affinity = parent["assigned_node_id"]
+                            elif self._planned_workspace(task_type, payload):
+                                raise ValueError("completed predecessor lacks its approved Worktree")
                 conn.execute("""
                     INSERT INTO agent_tasks
                     (task_id,tenant_id,project_id,run_id,workspace_id,task_type,
                      agent_runtime_id,required_capabilities,payload,priority,
-                     max_attempts,available_at,idempotency_key)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s)
+                     max_attempts,available_at,idempotency_key,affinity_node_id)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s)
                 """, (task_id, tenant_id, project_id, run_id, workspace_id, task_type,
                       agent_runtime_id, capabilities_json, payload_json, priority,
-                      max_attempts, available_at, idempotency_key))
+                      max_attempts, available_at, idempotency_key, affinity))
                 for parent in dependencies:
                     conn.execute("""
                         INSERT INTO agent_task_dependencies
@@ -311,6 +357,7 @@ class PostgresAgentTaskQueue:
             payload = item.get("payload")
             if not isinstance(payload, dict):
                 raise ValueError("task payload must be an object")
+            self._validate_plan_payload(task_type, payload)
             payload_json = self._json(payload, "payload", self.max_payload_bytes)
             caps = item.get("required_capabilities", [])
             if (not isinstance(caps, list) or len(caps) > 50
@@ -322,7 +369,9 @@ class PostgresAgentTaskQueue:
             if (not isinstance(deps, list) or len(deps) > 100
                     or any(not isinstance(x, str) or not x.strip() for x in deps)):
                 raise ValueError("depends_on must contain up to 100 task keys")
-            deps = list(dict.fromkeys(x.strip() for x in deps))
+            deps = [x.strip() for x in deps]
+            if len(deps) != len(set(deps)):
+                raise ValueError("duplicate dependencies are not allowed")
             if key in deps:
                 raise ValueError("task cannot depend on itself")
             if task_type in ("coding", "test") and len(deps) > 1:
@@ -337,6 +386,8 @@ class PostgresAgentTaskQueue:
             runtime_id = item.get("agent_runtime_id")
             if workspace_id is not None:
                 workspace_id = self._required(workspace_id, "workspace_id")
+                if task_type in ("coding", "test") and deps:
+                    raise ValueError("dependent tasks inherit workspace; explicit workspace is not allowed")
             if runtime_id is not None:
                 runtime_id = self._required(runtime_id, "agent_runtime_id", 120)
             available_at = item.get("available_at")
@@ -360,6 +411,10 @@ class PostgresAgentTaskQueue:
             unknown = set(item["depends_on"]) - set(prepared)
             if unknown:
                 raise ValueError(f"unknown dependency task_key(s) for {key}: {sorted(unknown)}")
+            for parent_key in item["depends_on"]:
+                parent = prepared[parent_key]
+                self._validate_parent_lineage(item["task_type"], json.loads(item["payload_json"]),
+                                              parent["task_type"], json.loads(parent["payload_json"]))
         # Validate the DAG before any write.
         remaining = {key: set(item["depends_on"]) for key, item in prepared.items()}
         completed = set()
@@ -415,10 +470,10 @@ class PostgresAgentTaskQueue:
                         return self._row(current)
                     raise ValueError("task already has a different workspace")
                 row = conn.execute("""
-                    UPDATE agent_tasks SET workspace_id=%s,updated_at=now()
+                    UPDATE agent_tasks SET workspace_id=%s,affinity_node_id=%s,updated_at=now()
                     WHERE tenant_id=%s AND task_id=%s AND status='claimed'
                       AND workspace_id IS NULL RETURNING *
-                """, (workspace_id, tenant_id, task_id)).fetchone()
+                """, (workspace_id, node_id, tenant_id, task_id)).fetchone()
                 if row is None:
                     raise ValueError("task workspace assignment conflicted")
         return self._row(row)
@@ -428,9 +483,13 @@ class PostgresAgentTaskQueue:
         workspace_id = self._required(workspace_id, "workspace_id")
         with self.store._connect() as conn:
             row = conn.execute("""
-                UPDATE agent_tasks SET workspace_id=%s,updated_at=now()
+                UPDATE agent_tasks t SET workspace_id=%s,updated_at=now()
                 WHERE tenant_id=%s AND task_id=%s AND status='queued'
-                  AND workspace_id IS NULL RETURNING *
+                  AND workspace_id IS NULL
+                  AND (t.task_type NOT IN ('coding','test') OR NOT EXISTS (
+                    SELECT 1 FROM agent_task_dependencies d WHERE d.tenant_id=t.tenant_id
+                      AND d.task_id=t.task_id))
+                  RETURNING *
             """, (workspace_id, tenant_id, task_id)).fetchone()
         if row is None:
             raise ValueError("task is not queued or already has a workspace")
@@ -447,7 +506,10 @@ class PostgresAgentTaskQueue:
 
     def claim_next(self, *, tenant_id: str, node_id: str, lease_owner_id: str,
                    capabilities: list[str], agent_runtime_ids: list[str],
-                   lease_seconds: int = 60, admitted_instance_id: str | None = None) -> dict | None:
+                   lease_seconds: int = 60, admitted_instance_id: str | None = None,
+                   execution_protocol: int = 2) -> dict | None:
+        if type(execution_protocol) is not int or execution_protocol not in (1, 2):
+            raise ValueError("unsupported execution protocol")
         tenant_id = self._required(tenant_id, "tenant_id")
         node_id = self._required(node_id, "node_id")
         lease_owner_id = self._required(lease_owner_id, "lease_owner_id")
@@ -499,6 +561,42 @@ class PostgresAgentTaskQueue:
                       AND t.available_at <= %s
                       AND (t.agent_runtime_id IS NULL OR t.agent_runtime_id = ANY(%s))
                       AND t.required_capabilities <@ %s::jsonb
+                      -- Protocol 1 Workers cannot check approved immutable Git bases.
+                      AND (t.task_type NOT IN ('coding','test')
+                        OR NOT (t.payload ?| ARRAY['baseline_required','base_commit','artifact_refs'])
+                        OR (%s=2 AND t.payload->'baseline_required' = 'true'::jsonb
+                            AND t.payload->>'base_commit' ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'
+                            AND NULLIF(t.payload->>'repository_id','') IS NOT NULL))
+                      -- Defense in depth for historical rows: never inherit
+                      -- one parent's workspace from an ambiguous fan-in.
+                      AND (t.task_type NOT IN ('coding','test') OR (
+                        (SELECT count(*) FROM agent_task_dependencies d
+                          WHERE d.tenant_id=t.tenant_id AND d.task_id=t.task_id) <= 1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM agent_task_dependencies d
+                          JOIN agent_tasks p ON p.task_id=d.depends_on_task_id
+                          WHERE d.tenant_id=t.tenant_id AND d.task_id=t.task_id
+                            AND (p.tenant_id IS DISTINCT FROM t.tenant_id
+                              OR p.project_id IS DISTINCT FROM t.project_id
+                              OR p.run_id IS DISTINCT FROM t.run_id
+                              OR (p.task_type IN ('coding','test') AND p.workspace_id IS NOT NULL
+                                  AND (p.assigned_node_id IS NULL
+                                    OR t.workspace_id IS DISTINCT FROM p.workspace_id
+                                    OR t.affinity_node_id IS DISTINCT FROM p.assigned_node_id))
+                              OR (t.payload ?| ARRAY['baseline_required','base_commit','artifact_refs']
+                                  AND (p.task_type NOT IN ('coding','test')
+                                    OR p.workspace_id IS NULL OR p.assigned_node_id IS NULL
+                                    OR p.payload->'baseline_required' IS DISTINCT FROM 'true'::jsonb
+                                    OR p.payload->>'base_commit' IS DISTINCT FROM t.payload->>'base_commit'
+                                    OR p.payload->>'repository_id' IS DISTINCT FROM t.payload->>'repository_id'))
+                            ))
+                        -- On enrolled Nodes, registry-row admission serializes
+                        -- claims so two active tasks cannot share a Worktree.
+                        AND (t.workspace_id IS NULL OR NOT EXISTS (
+                          SELECT 1 FROM agent_tasks active WHERE active.tenant_id=t.tenant_id
+                            AND active.task_id<>t.task_id AND active.workspace_id=t.workspace_id
+                            AND active.status IN ('claimed','running','cancel_requested')))
+                      ))
                       AND NOT EXISTS (
                         SELECT 1 FROM agent_task_dependencies d
                         JOIN agent_tasks p ON p.task_id=d.depends_on_task_id
@@ -508,7 +606,7 @@ class PostgresAgentTaskQueue:
                     ORDER BY t.priority DESC,t.created_at ASC
                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
                 """, (tenant_id, node_id, now, agent_runtime_ids,
-                      json.dumps(sorted(set(capabilities))))).fetchone()
+                      json.dumps(sorted(set(capabilities))), execution_protocol)).fetchone()
                 if row is None:
                     return None
                 fencing = int(row["fencing_token"]) + 1
@@ -719,6 +817,12 @@ class PostgresAgentTaskQueue:
                                            fencing_token=fencing_token, execution_id=execution_id)
                 if current["status"] == "cancel_requested":
                     raise PermissionError("task cancellation has been requested")
+                if self._planned_workspace(current["task_type"], current["payload"]):
+                    self._validate_plan_payload(current["task_type"], current["payload"])
+                    if (not current["workspace_id"]
+                            or result.get("workspace_id") != current["workspace_id"]
+                            or result.get("base_commit_verified") != current["payload"]["base_commit"]):
+                        raise ValueError("terminal result lacks approved Worktree baseline evidence")
                 row = conn.execute("""
                     UPDATE agent_tasks SET status='succeeded',result=%s::jsonb,
                       lease_until=NULL,lease_owner_id=NULL,finished_at=now(),updated_at=now()
@@ -735,6 +839,11 @@ class PostgresAgentTaskQueue:
                           updated_at=now()
                         WHERE child.tenant_id=%s AND child.status='queued'
                           AND child.task_type IN ('coding','test')
+                          AND child.project_id=%s AND child.run_id=%s
+                          AND (child.workspace_id IS NULL OR child.workspace_id=%s)
+                          AND (child.affinity_node_id IS NULL OR child.affinity_node_id=%s)
+                          AND (SELECT count(*) FROM agent_task_dependencies d
+                              WHERE d.tenant_id=child.tenant_id AND d.task_id=child.task_id)=1
                           AND EXISTS (
                             SELECT 1 FROM agent_task_dependencies d
                             WHERE d.tenant_id=child.tenant_id
@@ -742,7 +851,8 @@ class PostgresAgentTaskQueue:
                               AND d.depends_on_task_id=%s
                           )
                     """, (current["workspace_id"], current["assigned_node_id"],
-                          tenant_id, task_id))
+                          tenant_id, current["project_id"], current["run_id"],
+                          current["workspace_id"], current["assigned_node_id"], task_id))
                 self._release_terminal_reservation(conn, current, node, 'succeeded')
         return self._row(row)
 

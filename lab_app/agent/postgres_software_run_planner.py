@@ -11,8 +11,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from lab_app.agent.software_team import (
-    SoftwareProjectRequest, decide_software_delivery, run_software_team,
+    SoftwareProjectRequest, SoftwareReviewGate, decide_software_delivery, run_software_team,
 )
+
+from lab_app.agent.workspace import require_commit_sha
 
 
 def _now():
@@ -172,6 +174,51 @@ class PostgresSoftwareRunPlanner:
                 """, (decision["artifact_status"], tenant_id, run_id))
         return self.get_run(tenant_id=tenant_id, run_id=run_id)
 
+    def approve_execution_baseline(self, *, tenant_id: str, run_id: str, repository_id: str,
+                                   expected_base_commit: str, reviewer: dict,
+                                   comment: str = "", workspace_manager=None) -> dict:
+        """Record a separate independent approval of the exact Git commit.
+
+        Callers must show the trusted registry's resolved SHA to the reviewer.
+        No branch drift, missing approval, or second decision can silently replace it.
+        """
+        expected = require_commit_sha(expected_base_commit)
+        manager = workspace_manager or self.workspace_manager
+        if manager is None:
+            raise ValueError("trusted repository registry is required")
+        with self.store._connect() as conn:
+            with conn.transaction():
+                run = conn.execute("""
+                    SELECT * FROM software_runs
+                    WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                """, (tenant_id, run_id)).fetchone()
+                if run is None:
+                    raise KeyError("SoftwareRun not found")
+                if (run["status"] != "approved_for_workspace"
+                        or run["review_gate_json"].get("status") != "approved"):
+                    raise PermissionError("approve the plan before reviewing its Git baseline")
+                if run["plan_json"].get("baseline") is not None:
+                    raise ValueError("execution baseline is already approved; create a new run to change it")
+                decision = SoftwareReviewGate(run_id=run_id, tenant_id=tenant_id,
+                    requester_id=run["requester_id"]).decide(reviewer, approved=True, comment=comment)
+                observed = manager.resolve_repository_baseline(repository_id, tenant_id=tenant_id,
+                                                              target_branch=run["target_branch"])
+                if (observed.get("repository_id") != repository_id
+                        or observed.get("project_id") != run["project_id"]
+                        or observed.get("target_branch") != run["target_branch"]):
+                    raise PermissionError("repository/branch is not registered to this project")
+                if observed.get("base_commit") != expected:
+                    raise ValueError("reviewed commit does not match the trusted branch snapshot")
+                baseline = {"schema_version": 1, "repository_id": repository_id,
+                            "target_branch": run["target_branch"], "base_commit": expected,
+                            "approval": decision}
+                plan = {**run["plan_json"], "baseline": baseline}
+                conn.execute("""
+                    UPDATE software_runs SET plan_json=%s::jsonb,updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
+                """, (self._json(plan), tenant_id, run_id))
+        return self.get_run(tenant_id=tenant_id, run_id=run_id)
+
     @staticmethod
     def _build_dag(run: dict, artifacts: list[dict]) -> tuple[list[dict], dict]:
         by_type = {item["artifact_type"]: item for item in artifacts}
@@ -258,10 +305,23 @@ class PostgresSoftwareRunPlanner:
         repo = manager.inspect_repository(repository_id, tenant_id=tenant_id)
         if repo["project_id"] != run["project_id"]:
             raise PermissionError("repository is not registered to this project")
+        baseline = run["plan_json"].get("baseline")
+        if (not isinstance(baseline, dict) or baseline.get("schema_version") != 1
+                or baseline.get("repository_id") != repository_id
+                or baseline.get("target_branch") != run["target_branch"]
+                or baseline.get("approval", {}).get("status") != "approved"):
+            raise PermissionError("independent approval of this repository's immutable Git baseline is required")
+        base_commit = require_commit_sha(baseline.get("base_commit"))
         artifacts = run["artifacts"]
+        from lab_app.agent.software_team import verify_artifact_integrity
+        if (not artifacts or any(a["status"] != "approved"
+                                  or not verify_artifact_integrity(a) for a in artifacts)):
+            raise ValueError("approved plan artifacts failed integrity verification")
         specs, mapping = self._build_dag(run, artifacts)
         for spec in specs:
-            spec["payload"]["repository_id"] = repository_id
+            spec["payload"].update(repository_id=repository_id,
+                                   target_branch=baseline["target_branch"],
+                                   base_commit=base_commit, baseline_required=True)
             spec["available_at"] = _now() + timedelta(days=30)
         batch = self.queue.enqueue_batch(
             tenant_id=tenant_id, project_id=run["project_id"],
@@ -270,6 +330,7 @@ class PostgresSoftwareRunPlanner:
             **mapping,
             "tasks": {item["task_key"]: item["task_id"] for item in batch},
             "repository_id": repository_id,
+            "baseline": baseline,
             "workspace_provisioning": "agent_node_local",
         }
         # Activate only after the entire DAG has been persisted. The same
@@ -280,9 +341,9 @@ class PostgresSoftwareRunPlanner:
                     UPDATE software_runs SET status='queued',plan_json=%s::jsonb,
                       updated_at=now()
                     WHERE tenant_id=%s AND run_id=%s
-                      AND status='approved_for_workspace'
+                      AND status='approved_for_workspace' AND plan_json->'baseline'=%s::jsonb
                     RETURNING run_id
-                """, (self._json(plan), tenant_id, run_id)).fetchone()
+                """, (self._json(plan), tenant_id, run_id, self._json(baseline))).fetchone()
                 if updated is None:
                     raise ValueError("SoftwareRun changed before task activation")
                 conn.execute("""
@@ -308,6 +369,43 @@ class PostgresSoftwareRunPlanner:
                 """, (tenant_id, run_id)).fetchone()
                 if run is None:
                     raise KeyError("SoftwareRun not found")
+                # Historical planned runs created before baseline approval was
+                # introduced must not silently appear runnable. Do not touch
+                # active reservations; operators reconcile those separately.
+                if run["status"] in ("awaiting_plan_review", "approved_for_workspace", "rejected"):
+                    return self.get_run(tenant_id=tenant_id, run_id=run_id)
+                conn.execute("""
+                    UPDATE agent_tasks t SET status='failed',
+                      last_error_code='WORKSPACE_BASELINE_OR_LINEAGE_INVALID',
+                      last_error='Execution requires an approved Git baseline and unambiguous Worktree lineage',
+                      finished_at=now(),updated_at=now()
+                    WHERE t.tenant_id=%s AND t.run_id=%s AND t.status IN ('queued','retry_wait')
+                      AND t.task_type IN ('coding','test')
+                      AND NOT EXISTS (SELECT 1 FROM agent_task_reservations r
+                        WHERE r.task_id=t.task_id AND r.released_at IS NULL)
+                      AND (
+                        t.payload->'baseline_required' IS DISTINCT FROM 'true'::jsonb
+                        OR COALESCE(t.payload->>'base_commit','') !~ '^[0-9a-f]{40}([0-9a-f]{24})?$'
+                        OR NULLIF(t.payload->>'repository_id','') IS NULL
+                        OR (SELECT count(*) FROM agent_task_dependencies d
+                            WHERE d.tenant_id=t.tenant_id AND d.task_id=t.task_id)>1
+                        OR EXISTS (
+                            SELECT 1 FROM agent_task_dependencies d
+                            JOIN agent_tasks p ON p.task_id=d.depends_on_task_id
+                            WHERE d.tenant_id=t.tenant_id AND d.task_id=t.task_id AND p.status='succeeded'
+                              AND (p.tenant_id IS DISTINCT FROM t.tenant_id
+                                OR p.project_id IS DISTINCT FROM t.project_id
+                                OR p.run_id IS DISTINCT FROM t.run_id
+                                OR p.task_type NOT IN ('coding','test')
+                                OR p.workspace_id IS NULL OR p.assigned_node_id IS NULL
+                                OR t.workspace_id IS DISTINCT FROM p.workspace_id
+                                OR t.affinity_node_id IS DISTINCT FROM p.assigned_node_id
+                                OR p.payload->>'base_commit' IS DISTINCT FROM t.payload->>'base_commit'
+                                OR p.payload->>'repository_id' IS DISTINCT FROM t.payload->>'repository_id'
+                              )
+                        )
+                      )
+                """, (tenant_id, run_id))
                 # Fail downstream tasks whose prerequisites can never succeed.
                 while True:
                     blocked = conn.execute("""

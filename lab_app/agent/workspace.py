@@ -36,6 +36,13 @@ def _required(value: Any, name: str) -> str:
     return value.strip()
 
 
+def require_commit_sha(value: str) -> str:
+    """Only full lowercase Git object IDs (SHA-1 or SHA-256), never refs."""
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
+        raise ValueError("a full immutable Git commit SHA is required")
+    return value
+
+
 def _safe_slug(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9-]+", "-", value.strip()).strip("-").lower()
     if not slug:
@@ -113,6 +120,7 @@ class WorkspaceManager:
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_OPTIONAL_LOCKS"] = "0"
+        env["GIT_NO_REPLACE_OBJECTS"] = "1"
         try:
             result = subprocess.run(
                 [self.git, "-C", str(repo_path), *args],
@@ -148,6 +156,46 @@ class WorkspaceManager:
             "working_tree_status": status[:MAX_GIT_OUTPUT_BYTES],
         }
 
+    def resolve_repository_baseline(self, repository_id: str, *, tenant_id: str,
+                                    target_branch: str) -> dict:
+        """Resolve the exact registered local branch, not HEAD or a tag/ref expression."""
+        registration = self._get_repository(repository_id, tenant_id)
+        branch = _required(target_branch, "target_branch")
+        if branch.startswith(("-", "refs/")):
+            raise ValueError("target_branch must be a local branch name")
+        ref = "refs/heads/" + branch
+        repo = Path(registration.local_path)
+        self._git(repo, ["check-ref-format", ref])
+        sha = require_commit_sha(self._git(repo, ["rev-parse", "--verify", ref + "^{commit}"]).strip())
+        return {"repository_id": repository_id, "project_id": registration.project_id,
+                "target_branch": branch, "base_commit": sha}
+
+    def verify_workspace_baseline(self, workspace_id: str, *, tenant_id: str,
+                                  project_id: str, repository_id: str,
+                                  expected_base_commit: str) -> str:
+        """Verify stored ownership, original base and actual HEAD before/after execution.
+
+        Uncommitted edits are expected; moving HEAD is not authorized.
+        """
+        expected = require_commit_sha(expected_base_commit)
+        repo = self._get_repository(repository_id, tenant_id)
+        record = self._workspace(workspace_id, tenant_id)
+        if (repo.project_id != project_id or record.project_id != project_id
+                or record.repository_id != repository_id or record.status != "active"
+                or record.base_commit != expected):
+            raise PermissionError("workspace lineage does not match approved baseline")
+        path = Path(record.worktree_path).resolve(strict=True)
+        if not path.is_relative_to(self.root) or path == self.root:
+            raise PermissionError("workspace is outside managed root")
+        if Path(self._git(path, ["rev-parse", "--show-toplevel"]).strip()).resolve() != path:
+            raise PermissionError("workspace is not the expected Git root")
+        common = Path(self._git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()).resolve()
+        registered = Path(self._git(Path(repo.local_path), ["rev-parse", "--path-format=absolute",
+                               "--git-common-dir"]).strip()).resolve()
+        if common != registered or self._git(path, ["rev-parse", "HEAD"]).strip() != expected:
+            raise PermissionError("workspace Git identity or HEAD differs from approved baseline")
+        return expected
+
     def _get_repository(self, repository_id: str, tenant_id: str) -> RepositoryRegistration:
         registration = self.repositories.get(repository_id)
         if registration is None and self.state_store is not None:
@@ -178,7 +226,7 @@ class WorkspaceManager:
 
     def create_worktree(self, *, repository_id: str, tenant_id: str,
                         project_id: str, task_id: str,
-                        base_ref: str | None = None) -> dict:
+                        base_ref: str | None = None, expected_base_commit: str | None = None) -> dict:
         registration = self._get_repository(repository_id, tenant_id)
         if registration.project_id != project_id:
             raise PermissionError("project does not own this repository")
@@ -188,7 +236,13 @@ class WorkspaceManager:
         ref = _required(ref, "base_ref")
         if ref.startswith("-") or any(ch in ref for ch in ("\x00", "\n", "\r")):
             raise ValueError("invalid base ref")
+        if expected_base_commit is not None:
+            expected = require_commit_sha(expected_base_commit)
+            if ref != expected:
+                raise PermissionError("pinned Worktree must use the exact approved commit")
         commit = self._git(repo, ["rev-parse", "--verify", f"{ref}^{{commit}}"]).strip()
+        if expected_base_commit is not None and commit != expected:
+            raise PermissionError("approved object is not the expected commit")
         workspace_id = uuid.uuid4().hex
         branch = f"lab/{_safe_slug(task_id)}-{workspace_id[:10]}"
         tenant_dir = self.root / _safe_slug(tenant_id)
@@ -400,3 +454,4 @@ def create_workspace_for_approved_delivery(manager: WorkspaceManager,
         task_id=task_id,
         base_ref=base_ref,
     )
+

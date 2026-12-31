@@ -120,7 +120,7 @@ class AgentNodeApiClient:
     def claim(self, *, instance_id: str, runtime_id: str, wait_seconds: int = 10):
         response = self._request("POST", "/api/agent-nodes/tasks/claim", body={
             "instance_id": instance_id, "runtime_id": runtime_id,
-            "wait_seconds": wait_seconds, "execution_protocol": 1,
+            "wait_seconds": wait_seconds, "execution_protocol": 2,
         })
         if (not isinstance(response, dict) or "task" not in response
                 or (response["task"] is not None and not isinstance(response["task"], dict))):
@@ -345,22 +345,40 @@ class AgentNodeWorker:
         renewer = threading.Thread(target=renew_loop, daemon=True)
         renewer.start()
         try:
+            expected_base = None
             if task_type in ("coding", "test"):
                 phase("workspace_intent")
+                payload = task["payload"]
+                # Existing planner rows without an approved baseline must not
+                # fall back to a mutable branch on a newer worker.
+                if any(key in payload for key in ("baseline_required", "base_commit", "artifact_refs")):
+                    from lab_app.agent.workspace import require_commit_sha
+                    if payload.get("baseline_required") is not True:
+                        raise PermissionError("SoftwareRun execution baseline approval is missing")
+                    expected_base = require_commit_sha(payload.get("base_commit"))
+                def verify_base():
+                    return self.workspace_manager.verify_workspace_baseline(
+                        workspace_id, tenant_id=self.tenant_id, project_id=task["project_id"],
+                        repository_id=payload["repository_id"], expected_base_commit=expected_base)
                 if workspace_id is None:
-                    payload = task["payload"]
+                    pinned = {"expected_base_commit": expected_base} if expected_base is not None else {}
                     workspace = self.workspace_manager.create_worktree(
                         repository_id=payload["repository_id"],
                         tenant_id=self.tenant_id, project_id=task["project_id"],
-                        task_id=task_id, base_ref=payload["target_branch"])
+                        task_id=task_id, base_ref=expected_base or payload["target_branch"], **pinned)
                     workspace_id = workspace["workspace_id"]
+                    if expected_base is not None:
+                        verify_base()
                     if cancel_requested.is_set() or lease_lost.is_set():
                         raise PermissionError("task lease or cancellation changed during workspace setup")
                     self.api.assign_workspace(
                         task_id=task_id, instance_id=self.instance_id,
                         fencing_token=fencing, execution_id=execution_id, workspace_id=workspace_id)
                 else:
-                    self.workspace_manager._workspace(workspace_id, self.tenant_id)
+                    if expected_base is not None:
+                        verify_base()
+                    else:
+                        self.workspace_manager._workspace(workspace_id, self.tenant_id)
             if lease_lost.is_set():
                 return {"task_id": task_id, "status": "lease_lost"}
             if cancel_requested.is_set():
@@ -417,6 +435,11 @@ class AgentNodeWorker:
                     task_id=task_id, instance_id=self.instance_id,
                     fencing_token=fencing, execution_id=execution_id)
                 return {"task_id": task_id, "status": "cancelled"}
+            if expected_base is not None:
+                # If the agent moved HEAD or the Worktree identity changed, do
+                # not release/retry as an ordinary success or ordinary failure.
+                result["base_commit_verified"] = verify_base()
+                result["workspace_id"] = workspace_id
             successful = result.get("status") in ("succeeded", "passed", "approved")
             if successful:
                 completed = terminal("complete",self.api.complete,

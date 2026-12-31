@@ -70,7 +70,7 @@ class RuntimeReportRequest(BaseModel):
 
 
 class ClaimRequest(BaseModel):
-    execution_protocol: int = Field(strict=True, ge=1, le=1)
+    execution_protocol: int = Field(strict=True, ge=1, le=2)
     instance_id: str = Field(min_length=1, max_length=256)
     runtime_id: str = Field(min_length=1, max_length=120)
     wait_seconds: int = Field(default=0, ge=0, le=20)
@@ -369,7 +369,7 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
                     tenant_id=node["tenant_id"], node_id=node["node_id"],
                     lease_owner_id=owner, capabilities=sorted(approved_caps),
                     agent_runtime_ids=[request.runtime_id], lease_seconds=60,
-                    admitted_instance_id=request.instance_id)
+                    admitted_instance_id=request.instance_id, execution_protocol=request.execution_protocol)
                 if task is not None:
                     return {"task": task, "maintenance": False}
                 if gate_active():

@@ -9,6 +9,7 @@ from lab_app.agent.postgres_software_run_planner import PostgresSoftwareRunPlann
 
 
 DSN = os.getenv("LAB_TEST_POSTGRES_DSN")
+BASE = "a" * 40
 
 
 class FakeWorkspaceManager:
@@ -16,9 +17,14 @@ class FakeWorkspaceManager:
         self.project_id = project_id
         self.created = []
         self.removed = []
+        self.base = BASE
 
     def inspect_repository(self, repository_id, *, tenant_id):
         return {"repository_id": repository_id, "project_id": self.project_id}
+
+    def resolve_repository_baseline(self, repository_id, *, tenant_id, target_branch):
+        return {**self.inspect_repository(repository_id, tenant_id=tenant_id),
+                "target_branch": target_branch, "base_commit": self.base}
 
     def create_worktree(self, *, repository_id, tenant_id, project_id, task_id,
                         base_ref=None):
@@ -71,6 +77,14 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
             },
             approved=True, comment="Plan reviewed and approved for workspace setup")
 
+    def approve_baseline(self, run, manager, **overrides):
+        kwargs = dict(tenant_id=run["tenant_id"], run_id=run["run_id"],
+                      repository_id="repo-1", expected_base_commit=BASE,
+                      reviewer={"user_id": "independent-reviewer", "tenant_id": run["tenant_id"],
+                                "roles": ["engineering_lead"]}, workspace_manager=manager)
+        kwargs.update(overrides)
+        return self.planner.approve_execution_baseline(**kwargs)
+
     def test_persist_plan_require_independent_approval_and_schedule_dag(self):
         run = self.planner.create_run(self.make_request())
         self.assertEqual(run["status"], "awaiting_plan_review")
@@ -83,11 +97,19 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
         self.assertEqual(approved["status"], "approved_for_workspace")
 
         manager = FakeWorkspaceManager(run["project_id"])
+        with self.assertRaises(PermissionError):
+            self.planner.schedule_approved_run(tenant_id=run["tenant_id"], run_id=run["run_id"],
+                repository_id="repo-1", workspace_manager=manager)
+        approved_base = self.approve_baseline(run, manager)
+        self.assertEqual(approved_base["plan_json"]["baseline"]["base_commit"], BASE)
+        manager.base = "b" * 40  # scheduling retains the reviewed snapshot after branch drift
         scheduled = self.planner.schedule_approved_run(
             tenant_id=run["tenant_id"], run_id=run["run_id"],
             repository_id="repo-1", workspace_manager=manager)
         self.assertEqual(scheduled["status"], "queued")
         tasks = self.queue.list_tasks(tenant_id=run["tenant_id"], run_id=run["run_id"])
+        self.assertTrue(all(x["payload"]["base_commit"] == BASE for x in tasks))
+        self.assertEqual(scheduled["plan_json"]["baseline"]["base_commit"], BASE)
         self.assertEqual(len(tasks), 5)  # 2 coding + 2 tests + 1 quality review
         coding = [x for x in tasks if x["task_type"] == "coding"]
         tests = [x for x in tasks if x["task_type"] == "test"]
@@ -108,7 +130,7 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
             workspace = manager.create_worktree(
                 repository_id="repo-1", tenant_id=run["tenant_id"],
                 project_id=run["project_id"], task_id=task["task_id"],
-                base_ref="main")
+                base_ref=BASE)
             workspace_by_coding_task[task["task_id"]] = workspace["workspace_id"]
             self.queue.assign_claimed_workspace(
                 tenant_id=run["tenant_id"], task_id=task["task_id"],
@@ -122,7 +144,7 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
             self.queue.complete(
                 tenant_id=run["tenant_id"], task_id=task["task_id"],
                 node_id="node-code", lease_owner_id=task["lease_owner_id"],
-                fencing_token=task["fencing_token"], result={"diff": "ready"})
+                fencing_token=task["fencing_token"], result={"diff": "ready", "base_commit_verified": BASE, "workspace_id": workspace["workspace_id"]})
         self.assertEqual(len(manager.created), 2)
         for index in range(2):
             task = self.queue.claim_next(
@@ -144,7 +166,7 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
             self.queue.complete(
                 tenant_id=run["tenant_id"], task_id=task["task_id"],
                 node_id="node-code", lease_owner_id=task["lease_owner_id"],
-                fencing_token=task["fencing_token"], result={"tests_passed": True})
+                fencing_token=task["fencing_token"], result={"tests_passed": True, "base_commit_verified": BASE, "workspace_id": workspace_id})
         final_review = self.queue.claim_next(
             tenant_id=run["tenant_id"], node_id="node-review",
             lease_owner_id="owner-review", capabilities=["review"],
@@ -161,6 +183,29 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
         refreshed = self.planner.refresh_run_status(
             tenant_id=run["tenant_id"], run_id=run["run_id"])
         self.assertEqual(refreshed["status"], "awaiting_change_review")
+
+    def test_baseline_approval_scope_and_stale_branch_rejected(self):
+        run = self.planner.create_run(self.make_request())
+        manager = FakeWorkspaceManager(run["project_id"])
+        with self.assertRaises(PermissionError):
+            self.approve_baseline(run, manager)
+        self.approve(run)
+        with self.assertRaises(PermissionError):
+            self.approve_baseline(run, manager, reviewer={"user_id": "requester-1",
+                "tenant_id": run["tenant_id"], "roles": ["engineering_lead"]})
+        with self.assertRaises(PermissionError):
+            self.approve_baseline(run, FakeWorkspaceManager("different-project"))
+        with self.assertRaises(ValueError):
+            self.approve_baseline(run, manager, expected_base_commit="b" * 40)
+        with self.assertRaises(ValueError):
+            self.approve_baseline(run, manager, expected_base_commit="main")
+        self.approve_baseline(run, manager)
+        with self.assertRaises(ValueError):
+            self.approve_baseline(run, manager)
+        with self.assertRaises(PermissionError):
+            self.planner.schedule_approved_run(tenant_id=run["tenant_id"], run_id=run["run_id"],
+                repository_id="different-repo", workspace_manager=manager)
+        self.assertEqual(self.queue.list_tasks(tenant_id=run["tenant_id"], run_id=run["run_id"]), [])
 
     def test_plan_review_rejects_self_approval_and_cross_tenant(self):
         run = self.planner.create_run(self.make_request())
@@ -192,6 +237,7 @@ class PostgresSoftwareRunPlannerTests(unittest.TestCase):
         run = self.planner.create_run(request)
         self.approve(run)
         manager = FakeWorkspaceManager(run["project_id"])
+        self.approve_baseline(run, manager)
         self.planner.schedule_approved_run(
             tenant_id=run["tenant_id"], run_id=run["run_id"],
             repository_id="repo-1", workspace_manager=manager)

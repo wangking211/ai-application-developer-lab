@@ -187,7 +187,14 @@ class AgentNodeApiTests(unittest.TestCase):
         self.assertEqual(self.queue.claim_args["capabilities"], ["coding", "python"])
         self.assertEqual(self.queue.claim_args["lease_owner_id"], "node-1:instance-1")
         self.assertEqual(self.queue.claim_args["admitted_instance_id"], "instance-1")
+        self.assertEqual(self.queue.claim_args["execution_protocol"], 1)
         self.assertEqual(self.registry.reserved, 1)
+
+    def test_protocol_two_passes_through_admission(self):
+        response = self.client.post("/api/agent-nodes/tasks/claim", headers=self.headers,
+            json={"instance_id":"instance-1","runtime_id":"codex","execution_protocol":2})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(self.queue.claim_args["execution_protocol"], 2)
 
     def test_old_claim_protocol_rejected_before_reservation(self):
         response = self.client.post("/api/agent-nodes/tasks/claim",headers=self.headers,
