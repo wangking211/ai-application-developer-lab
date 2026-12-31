@@ -373,10 +373,15 @@ class WorkspaceManager:
             base_entry = next((x for x in base_entries if x), "")
             base_mode = None
             if base_entry:
-                header, listed_path = base_entry.split("\t", 1)
-                mode, kind, _oid = header.split(" ")
-                if listed_path != path_text or kind != "blob" or mode not in ("100644", "100755"):
+                # The ls-tree command is scoped to one exact path, so only
+                # its object header is needed here. Avoid depending on tab
+                # escaping or path quoting for unusual filenames.
+                header = base_entry.split("\t", 1)[0]
+                match = re.match(r"^(100644|100755) blob ([0-9a-f]{40,64})$", header)
+                if match is None:
                     raise ValueError("unsupported Git object in publication change")
+                mode = match.group(1)
+                kind = "blob"
                 base_mode = mode
             if target.exists():
                 info = target.lstat()
