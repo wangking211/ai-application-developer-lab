@@ -475,7 +475,7 @@ class PostgresSoftwareRunDelivery:
                     """, (tenant_id, run_id))
                     conn.execute("""
                         UPDATE software_runs SET status='pull_request_open',updated_at=now()
-                        WHERE tenant_id=%s AND run_id=%s AND status='approved_for_publish'
+                        WHERE tenant_id=%s AND run_id=%s AND status='publishing'
                     """, (tenant_id, run_id))
         except Exception as exc:
             with self.store._connect() as conn:

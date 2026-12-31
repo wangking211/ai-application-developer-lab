@@ -354,11 +354,11 @@ class WorkspaceManager:
             part for part in self._git(root, [
                 "diff", "--name-only", "-z", "--no-renames",
                 "--no-ext-diff", "--no-textconv", expected, "--"
-            ]).split("\\0") if part)
+            ]).split("\0") if part)
         candidates.update(
             part for part in self._git(root, [
                 "ls-files", "--others", "--exclude-standard", "-z"
-            ]).split("\\0") if part)
+            ]).split("\0") if part)
         if not candidates or len(candidates) > 256:
             raise ValueError("publication requires between 1 and 256 changed files")
         changes, total = [], 0
@@ -369,7 +369,7 @@ class WorkspaceManager:
                 workspace_id, tenant_id, path_text, for_write=False)
             base_entries = self._git(root, [
                 "ls-tree", "-z", expected, "--", path_text
-            ]).split("\\0")
+            ]).split("\0")
             base_entry = next((x for x in base_entries if x), "")
             base_mode = None
             if base_entry:
