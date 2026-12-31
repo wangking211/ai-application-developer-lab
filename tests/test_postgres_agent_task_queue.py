@@ -139,6 +139,68 @@ class PostgresAgentTaskQueueTests(unittest.TestCase):
         child = self.enqueue(payload=payload, depends_on=[task["task_id"]])
         self.assertEqual(child["workspace_id"], "pinned-ws")
 
+    def test_change_package_atomic_terminal_and_scope_binding(self):
+        import hashlib
+        import json
+        from unittest.mock import patch
+        from lab_app.agent.postgres_agent_node_registry import PostgresAgentNodeRegistry
+        registry = PostgresAgentNodeRegistry(self.store)
+        enrollment = registry.create_enrollment(tenant_id=self.tenant,
+                        display_name="exchange", created_by="admin")
+        registered = registry.consume_enrollment(enrollment_code=enrollment["enrollment_code"],
+                                                instance_id="exchange-instance")
+        node = registered["node"]
+        registry.heartbeat(node_id=node["node_id"], node_secret=registered["node_secret"],
+                           instance_id=node["instance_id"])
+        base = "a" * 40
+        task = self.enqueue(payload={"baseline_required": True, "base_commit": base,
+                                     "repository_id": "repo", "change_package_required": True})
+        claim = dict(tenant_id=self.tenant, node_id=node["node_id"],
+                     lease_owner_id=f'{node["node_id"]}:{node["instance_id"]}',
+                     capabilities=["coding"], agent_runtime_ids=["codex"],
+                     admitted_instance_id=node["instance_id"])
+        self.assertIsNone(self.queue.claim_next(**claim, execution_protocol=2))
+        c = self.queue.claim_next(**claim, execution_protocol=3)
+        self.assertEqual(c["task_id"], task["task_id"])
+        bind = {k: claim[k] for k in ("tenant_id", "node_id", "lease_owner_id")}
+        bind.update(task_id=task["task_id"], fencing_token=c["fencing_token"],
+                    execution_id=c["execution_id"])
+        self.queue.assign_claimed_workspace(**bind, workspace_id="exchange-worktree")
+        self.queue.start(**bind)
+        result = {"status": "succeeded", "workspace_id": "exchange-worktree", "base_commit_verified": base,
+                  "root_exit_observed": True, "contained_scope_empty_observed": True,
+                  "output_stream_closed": True, "scope_had_residual_processes": False}
+        manifest = {"schema_version": 1, "changes": [], "identity": {
+            "tenant_id": self.tenant, "project_id": self.project, "run_id": self.run,
+            "repository_id": "repo", "base_commit": base, "task_id": task["task_id"],
+            "node_id": node["node_id"], "instance_id": node["instance_id"],
+            "workspace_id": "exchange-worktree", "execution_id": c["execution_id"],
+            "fencing_token": c["fencing_token"]}}
+        def seal(body):
+            return {**body, "package_id": hashlib.sha256(json.dumps(body, ensure_ascii=True,
+                sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()}
+        package = seal(manifest)
+        with self.assertRaises(ValueError):
+            self.queue.complete(**bind, result=result)
+        with self.assertRaises(PermissionError):
+            self.queue.complete(**bind, result=result, change_package=seal({
+                **manifest, "identity": {**manifest["identity"], "run_id": "wrong"}}))
+        with patch.object(self.queue, "_release_terminal_reservation", side_effect=RuntimeError("forced rollback")):
+            with self.assertRaises(RuntimeError):
+                self.queue.complete(**bind, result=result, change_package=package)
+        self.assertEqual(self.queue.get_task(tenant_id=self.tenant, task_id=task["task_id"])["status"], "running")
+        lookup = dict(tenant_id=self.tenant, project_id=self.project, run_id=self.run, task_id=task["task_id"])
+        with self.assertRaises(KeyError):
+            self.queue.get_change_package(**lookup)
+        with self.store._connect() as conn:
+            self.assertIsNone(conn.execute("SELECT package_id FROM agent_change_packages WHERE task_id=%s",
+                                           (task["task_id"],)).fetchone())
+        completed = self.queue.complete(**bind, result=result, change_package=package)
+        self.assertEqual(completed["result"]["change_package_id"], package["package_id"])
+        self.assertEqual(self.queue.get_change_package(**lookup), package)
+        with self.assertRaises(KeyError):
+            self.queue.get_change_package(**{**lookup, "tenant_id": "wrong"})
+
     def test_enqueue_batch_rejects_cycles_without_partial_rows(self):
         with self.assertRaises(ValueError):
             self.queue.enqueue_batch(

@@ -176,12 +176,14 @@ class PostgresSoftwareRunPlanner:
 
     def approve_execution_baseline(self, *, tenant_id: str, run_id: str, repository_id: str,
                                    expected_base_commit: str, reviewer: dict,
-                                   comment: str = "", workspace_manager=None) -> dict:
+                                   comment: str = "", workspace_manager=None, allow_change_exchange: bool = False) -> dict:
         """Record a separate independent approval of the exact Git commit.
 
         Callers must show the trusted registry's resolved SHA to the reviewer.
         No branch drift, missing approval, or second decision can silently replace it.
         """
+        if type(allow_change_exchange) is not bool:
+            raise ValueError("change exchange approval must be boolean")
         expected = require_commit_sha(expected_base_commit)
         manager = workspace_manager or self.workspace_manager
         if manager is None:
@@ -211,7 +213,7 @@ class PostgresSoftwareRunPlanner:
                     raise ValueError("reviewed commit does not match the trusted branch snapshot")
                 baseline = {"schema_version": 1, "repository_id": repository_id,
                             "target_branch": run["target_branch"], "base_commit": expected,
-                            "approval": decision}
+                            "approval": decision, "change_exchange_approved": allow_change_exchange}
                 plan = {**run["plan_json"], "baseline": baseline}
                 conn.execute("""
                     UPDATE software_runs SET plan_json=%s::jsonb,updated_at=now()
@@ -318,10 +320,15 @@ class PostgresSoftwareRunPlanner:
                                   or not verify_artifact_integrity(a) for a in artifacts)):
             raise ValueError("approved plan artifacts failed integrity verification")
         specs, mapping = self._build_dag(run, artifacts)
+        if baseline.get("change_exchange_approved") is True and any(
+                spec["task_type"] == "coding" and spec["depends_on"] for spec in specs):
+            raise ValueError("change exchange currently requires independent coding work items")
         for spec in specs:
             spec["payload"].update(repository_id=repository_id,
                                    target_branch=baseline["target_branch"],
                                    base_commit=base_commit, baseline_required=True)
+            if baseline.get("change_exchange_approved") is True and spec["task_type"] == "coding":
+                spec["payload"]["change_package_required"] = True
             spec["available_at"] = _now() + timedelta(days=30)
         batch = self.queue.enqueue_batch(
             tenant_id=tenant_id, project_id=run["project_id"],

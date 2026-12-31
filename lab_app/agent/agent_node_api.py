@@ -70,7 +70,7 @@ class RuntimeReportRequest(BaseModel):
 
 
 class ClaimRequest(BaseModel):
-    execution_protocol: int = Field(strict=True, ge=1, le=2)
+    execution_protocol: int = Field(strict=True, ge=1, le=3)
     instance_id: str = Field(min_length=1, max_length=256)
     runtime_id: str = Field(min_length=1, max_length=120)
     wait_seconds: int = Field(default=0, ge=0, le=20)
@@ -104,6 +104,7 @@ class TaskCompleteRequest(BaseModel):
     instance_id: str = Field(min_length=1, max_length=256)
     fencing_token: int = Field(ge=1)
     result: dict = Field(default_factory=dict)
+    change_package: dict | None = None
 
 
 class TaskFailRequest(BaseModel):
@@ -451,7 +452,8 @@ def install_agent_node_api(app: FastAPI, *, registry, task_queue,
             result = task_queue.complete(
                 tenant_id=node["tenant_id"], task_id=task_id, node_id=node["node_id"],
                 lease_owner_id=owner, fencing_token=request.fencing_token, execution_id=request.execution_id,
-                result=request.result)
+                result=request.result, **({"change_package": request.change_package}
+                                          if request.change_package is not None else {}))
             return result
         except Exception as exc:
             _http_error(exc)

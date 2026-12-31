@@ -60,7 +60,7 @@ if "{runtime}" == "opencode" and not Path("retry-marker").exists():
     Path("retry-marker").write_text("first-attempt")
     print("fixture retryable failure", flush=True)
     sys.exit(7)
-Path("generated.txt").write_text("{runtime} generated value\\n")
+Path("generated-{runtime}.txt").write_text("{runtime} generated value\\n")
 print("fixture {runtime} generated value", flush=True)
 """
     path.write_text(source, encoding="utf-8")
@@ -200,7 +200,7 @@ class FixtureRuntimeContractTests(unittest.TestCase):
             self.assertEqual(second["status"], "succeeded")
             self.assertEqual(second["runtime_version_verified"], "0.0.1-fixture")
             path = Path(workspace["worktree_path"])
-            self.assertEqual((path / "generated.txt").read_text(), "opencode generated value\n")
+            self.assertEqual((path / "generated-opencode.txt").read_text(), "opencode generated value\n")
             self.assertEqual(git(origin, "status", "--porcelain"), "")
 
 
@@ -297,7 +297,7 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
             "coding_agent": {"executable": str(runtime_path), "timeout_seconds": 20,
                              "max_output_bytes": 8192},
             "sandbox": {"profile_id": "fixture-check", "image": IMAGE,
-                        "argv": ["sh", "-ec", f'test "$(cat generated.txt)" = "{runtime} generated value"; '
+                        "argv": ["sh", "-ec", f'test "$(cat generated-{runtime}.txt)" = "{runtime} generated value"; '
                                  'test "$(cat base.txt)" = "shared-baseline"; echo fixture-docker-pass'],
                         "timeout_seconds": 45}
         }
@@ -360,7 +360,7 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
         self.planner.approve_execution_baseline(tenant_id=self.tenant, run_id=run["run_id"],
             repository_id=self.repo_id, expected_base_commit=self.base,
             reviewer={"user_id": "fixture-reviewer", "tenant_id": self.tenant,
-                      "roles": ["engineering_lead"]}, workspace_manager=self.server_manager)
+                      "roles": ["engineering_lead"]}, workspace_manager=self.server_manager, allow_change_exchange=True)
         # Both checkout branches drift away from the approved baseline, in
         # different directions; real Workers must ignore their mutable main.
         for runtime, node in (("codex", a), ("opencode", b)):
@@ -389,6 +389,10 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
             "instance_id": a["instance"], "runtime_id": "codex", "wait_seconds": 0,
             "execution_protocol": 1})
         self.assertIsNone(old["task"])
+        old_v2 = a["api"]._request("POST", "/api/agent-nodes/tasks/claim", body={
+            "instance_id": a["instance"], "runtime_id": "codex", "wait_seconds": 0,
+            "execution_protocol": 2})
+        self.assertIsNone(old_v2["task"])
         self.assertEqual(plan["baseline"]["base_commit"], self.base)
         # Dispatch concurrent independent claims; each process executes exactly
         # one iteration, so scheduling order cannot turn this into one-worker CI.
@@ -406,10 +410,10 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
         wa = self.workspace(a, done_a["workspace_id"])
         wb = self.workspace(b, failed_b["workspace_id"])
         self.assertNotEqual(wa, wb)
-        self.assertEqual((wa / "generated.txt").read_text(), "codex generated value\n")
+        self.assertEqual((wa / "generated-codex.txt").read_text(), "codex generated value\n")
         self.assertTrue((wb / "retry-marker").is_file())
         self.assertFalse((wa / "retry-marker").exists())
-        self.assertFalse((wb / "generated.txt").exists())
+        self.assertFalse((wb / "generated-opencode.txt").exists())
         self.assertEqual(self.journal_pending(a), 0)
         self.assertEqual(self.journal_pending(b), 0)
         first_execution = failed_b["execution_id"]
@@ -445,8 +449,43 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
         self.assertGreater(done_b["fencing_token"], failed_b["fencing_token"])
         self.assertNotEqual(done_b["execution_id"], first_execution)
         self.assertNotEqual(done_b["reservation_id"], first_reservation)
-        self.assertEqual((wb / "generated.txt").read_text(), "opencode generated value\n")
+        self.assertEqual((wb / "generated-opencode.txt").read_text(), "opencode generated value\n")
         self.assertTrue((wb / "retry-marker").is_file())
+
+        # Server-side trusted integration reads only committed terminal packages.
+        from lab_app.agent.change_package import integrate_packages
+        from lab_app.agent.sandbox import ContainerTestRunner, TestProfile
+        scope = {"tenant_id": self.tenant, "project_id": self.project, "run_id": run["run_id"],
+                 "repository_id": self.repo_id, "base_commit": self.base}
+        def read(row, project=None):
+            return self.queue.get_change_package(tenant_id=self.tenant, project_id=project or self.project,
+                run_id=run["run_id"], task_id=row["task_id"])
+        with self.assertRaises(KeyError):
+            read(done_a, project="other-project")
+        packages = [read(done_a), read(done_b)]
+        self.assertEqual([p["package_id"] for p in packages],
+                         [r["result"]["change_package_id"] for r in (done_a, done_b)])
+        self.assertEqual(packages[1]["identity"]["execution_id"], done_b["execution_id"])
+        integrated = integrate_packages(self.server_manager, scope=scope, packages=packages,
+                                        task_id="fixture-integration")
+        self.assertEqual(integrated["status"], "ready_for_test")
+        merged = integrated["workspace"]
+        self.assertEqual(git(Path(merged["worktree_path"]), "rev-parse", "HEAD"), self.base)
+        self.assertFalse((wa / "generated-opencode.txt").exists())
+        self.assertFalse((wb / "generated-codex.txt").exists())
+        try:
+            profile = TestProfile("integrated-fixture", IMAGE,
+                ("sh", "-ec", 'test "$(cat generated-codex.txt)" = "codex generated value"; '
+                 'test "$(cat generated-opencode.txt)" = "opencode generated value"; '
+                 'test "$(cat base.txt)" = "shared-baseline"; echo integrated-docker-pass'),
+                timeout_seconds=45)
+            result = ContainerTestRunner(self.server_manager, [profile]).run(
+                profile_id=profile.profile_id, workspace_id=merged["workspace_id"], tenant_id=self.tenant)
+            self.assertEqual(result["status"], "passed")
+            self.assertTrue(result["container_removed_verified"])
+            self.assertIn("integrated-docker-pass", result["output"])
+        finally:
+            self.server_manager.remove_worktree(workspace_id=merged["workspace_id"], tenant_id=self.tenant)
 
         test_b = b["child"].step()
         self.assertEqual(test_b["status"], "succeeded")
@@ -483,7 +522,7 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
             self.assertEqual(self.journal_pending(node), 0)
             self.assertEqual(git(node["checkout"], "rev-parse", "HEAD"), node["checkout_head"])
             self.assertEqual(git(node["checkout"], "status", "--porcelain"), "")
-            self.assertIn("generated.txt", git(work, "status", "--porcelain"))
+            self.assertIn("generated-", git(work, "status", "--porcelain"))
             node["child"].stop_clean()
         self.assertEqual(git(self.origin, "rev-parse", "HEAD"), self.base)
         self.assertEqual(git(self.origin, "status", "--porcelain"), "")
@@ -512,7 +551,7 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
         self.assertEqual(by_id[b["id"]]["current_concurrency"], 0)
         print("LIVE_TWO_NODE_EVIDENCE workers=2 coding_attempts=3 docker_passed=2 "
               "retry_recovered=1 reservations_released=5 review_pending=1 model_calls=0 "
-              "divergent_branches=2 approved_base_verified=4 protocol1_blocked=1")
+              "divergent_branches=2 approved_base_verified=4 protocol1_blocked=1 protocol2_blocked=1 packages_verified=2 integration_docker_passed=1")
 
 
 if __name__ == "__main__":

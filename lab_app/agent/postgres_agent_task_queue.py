@@ -167,6 +167,17 @@ class PostgresAgentTaskQueue:
                 ON agent_task_dependencies(tenant_id, depends_on_task_id)
             """)
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_change_packages (
+                    package_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL UNIQUE REFERENCES agent_tasks(task_id) ON DELETE CASCADE,
+                    manifest JSONB NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_execution_events (
                     event_id TEXT PRIMARY KEY,
                     tenant_id TEXT NOT NULL,
@@ -220,6 +231,10 @@ class PostgresAgentTaskQueue:
 
     @classmethod
     def _validate_plan_payload(cls, task_type, payload):
+        if "change_package_required" in payload and (
+                task_type != "coding" or payload["change_package_required"] is not True
+                or payload.get("baseline_required") is not True):
+            raise ValueError("change exchange requires a pinned coding task")
         if cls._planned_workspace(task_type, payload):
             if payload.get("baseline_required") is not True:
                 raise ValueError("approved execution baseline required for planned workspace task")
@@ -269,6 +284,8 @@ class PostgresAgentTaskQueue:
         dependencies = [x.strip() for x in dependencies]
         if len(dependencies) != len(set(dependencies)):
             raise ValueError("duplicate dependencies are not allowed")
+        if payload.get("change_package_required") is True and (dependencies or workspace_id is not None):
+            raise ValueError("change exchange requires an independent provisioned workspace")
         workspace_task = task_type in ("coding", "test")
         if workspace_task and len(dependencies) > 1:
             raise ValueError("coding/test tasks may have at most one workspace predecessor")
@@ -384,6 +401,8 @@ class PostgresAgentTaskQueue:
                 raise ValueError("max_attempts must be between 1 and 20")
             workspace_id = item.get("workspace_id")
             runtime_id = item.get("agent_runtime_id")
+            if payload.get("change_package_required") is True and (deps or workspace_id is not None):
+                raise ValueError("change exchange requires an independent provisioned workspace")
             if workspace_id is not None:
                 workspace_id = self._required(workspace_id, "workspace_id")
                 if task_type in ("coding", "test") and deps:
@@ -508,7 +527,7 @@ class PostgresAgentTaskQueue:
                    capabilities: list[str], agent_runtime_ids: list[str],
                    lease_seconds: int = 60, admitted_instance_id: str | None = None,
                    execution_protocol: int = 2) -> dict | None:
-        if type(execution_protocol) is not int or execution_protocol not in (1, 2):
+        if type(execution_protocol) is not int or execution_protocol not in (1, 2, 3):
             raise ValueError("unsupported execution protocol")
         tenant_id = self._required(tenant_id, "tenant_id")
         node_id = self._required(node_id, "node_id")
@@ -564,9 +583,15 @@ class PostgresAgentTaskQueue:
                       -- Protocol 1 Workers cannot check approved immutable Git bases.
                       AND (t.task_type NOT IN ('coding','test')
                         OR NOT (t.payload ?| ARRAY['baseline_required','base_commit','artifact_refs'])
-                        OR (%s=2 AND t.payload->'baseline_required' = 'true'::jsonb
+                        OR (%s>=2 AND t.payload->'baseline_required' = 'true'::jsonb
                             AND t.payload->>'base_commit' ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'
                             AND NULLIF(t.payload->>'repository_id','') IS NOT NULL))
+                      AND (NOT (t.payload ? 'change_package_required')
+                           OR (%s=3 AND %s::text IS NOT NULL AND t.task_type='coding'
+                               AND t.payload->'change_package_required'='true'::jsonb
+                               AND t.payload->'baseline_required'='true'::jsonb
+                               AND NOT EXISTS (SELECT 1 FROM agent_task_dependencies d
+                                   WHERE d.tenant_id=t.tenant_id AND d.task_id=t.task_id)))
                       -- Defense in depth for historical rows: never inherit
                       -- one parent's workspace from an ambiguous fan-in.
                       AND (t.task_type NOT IN ('coding','test') OR (
@@ -606,7 +631,7 @@ class PostgresAgentTaskQueue:
                     ORDER BY t.priority DESC,t.created_at ASC
                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
                 """, (tenant_id, node_id, now, agent_runtime_ids,
-                      json.dumps(sorted(set(capabilities))), execution_protocol)).fetchone()
+                      json.dumps(sorted(set(capabilities))), execution_protocol, execution_protocol, admitted_instance_id)).fetchone()
                 if row is None:
                     return None
                 fencing = int(row["fencing_token"]) + 1
@@ -806,8 +831,9 @@ class PostgresAgentTaskQueue:
         return self._row(row)
 
     def complete(self, *, tenant_id: str, task_id: str, node_id: str,
-                 lease_owner_id: str, fencing_token: int, result: dict, execution_id: str | None = None) -> dict:
-        if not isinstance(result, dict):
+                 lease_owner_id: str, fencing_token: int, result: dict, execution_id: str | None = None,
+                 change_package: dict | None = None) -> dict:
+        if not isinstance(result, dict) or "change_package_id" in result:
             raise ValueError("result must be an object")
         result_json = self._json(result, "result", self.max_payload_bytes)
         with self.store._connect() as conn:
@@ -823,6 +849,38 @@ class PostgresAgentTaskQueue:
                             or result.get("workspace_id") != current["workspace_id"]
                             or result.get("base_commit_verified") != current["payload"]["base_commit"]):
                         raise ValueError("terminal result lacks approved Worktree baseline evidence")
+                required = current["payload"].get("change_package_required") is True
+                if required != (change_package is not None):
+                    raise ValueError("required or unexpected change package")
+                if required:
+                    from lab_app.agent.change_package import validate_package
+                    if (current["task_type"] != "coding" or node is None
+                            or current["reservation_id"] is None or not execution_id):
+                        raise PermissionError("change package requires registered coding execution")
+                    if (current["status"] != "running" or result.get("status") != "succeeded"
+                            or result.get("root_exit_observed") is not True
+                            or result.get("contained_scope_empty_observed") is not True
+                            or result.get("output_stream_closed") is not True
+                            or result.get("scope_had_residual_processes") is not False):
+                        raise ValueError("change exchange requires successful process-scope completion evidence")
+                    identity = {
+                        "tenant_id": tenant_id, "project_id": current["project_id"],
+                        "run_id": current["run_id"], "task_id": task_id,
+                        "repository_id": current["payload"]["repository_id"],
+                        "base_commit": current["payload"]["base_commit"],
+                        "workspace_id": current["workspace_id"], "node_id": node_id,
+                        "instance_id": current["lease_instance_id"], "execution_id": execution_id,
+                        "fencing_token": fencing_token,
+                    }
+                    package_id = validate_package(change_package, expected=identity)
+                    result_json = self._json({**result, "change_package_id": package_id},
+                                             "result", self.max_payload_bytes)
+                    conn.execute("""
+                        INSERT INTO agent_change_packages
+                          (package_id,tenant_id,project_id,run_id,task_id,manifest)
+                        VALUES (%s,%s,%s,%s,%s,%s::jsonb)
+                    """, (package_id, tenant_id, current["project_id"], current["run_id"],
+                          task_id, json.dumps(change_package, ensure_ascii=True, allow_nan=False)))
                 row = conn.execute("""
                     UPDATE agent_tasks SET status='succeeded',result=%s::jsonb,
                       lease_until=NULL,lease_owner_id=NULL,finished_at=now(),updated_at=now()
@@ -1271,6 +1329,31 @@ class PostgresAgentTaskQueue:
                   AND status IN ('claimed','running','cancel_requested')
             """, (tenant_id, node_id)).fetchone()
         return row["active_count"]
+
+    def get_change_package(self, *, tenant_id: str, project_id: str, run_id: str, task_id: str) -> dict:
+        """Trusted read. Callers must authorize tenant/project/run before use."""
+        from lab_app.agent.change_package import validate_package
+        with self.store._connect() as conn:
+            row = conn.execute("""
+                SELECT p.*, t.result->>'change_package_id' AS receipt,
+                       t.payload, t.workspace_id, t.assigned_node_id, t.execution_id,
+                       t.lease_instance_id, t.fencing_token
+                FROM agent_change_packages p JOIN agent_tasks t ON t.task_id=p.task_id
+                WHERE p.tenant_id=%s AND p.project_id=%s AND p.run_id=%s AND p.task_id=%s
+                  AND t.tenant_id=p.tenant_id AND t.project_id=p.project_id AND t.run_id=p.run_id
+                  AND t.status='succeeded' AND t.task_type='coding'
+            """, (tenant_id, project_id, run_id, task_id)).fetchone()
+        if row is None:
+            raise KeyError("change package not found")
+        package_id = validate_package(row["manifest"], expected={
+            "tenant_id": tenant_id, "project_id": project_id, "run_id": run_id,
+            "task_id": task_id, "repository_id": row["payload"]["repository_id"],
+            "base_commit": row["payload"]["base_commit"], "workspace_id": row["workspace_id"],
+            "node_id": row["assigned_node_id"], "execution_id": row["execution_id"],
+            "instance_id": row["lease_instance_id"], "fencing_token": row["fencing_token"]})
+        if package_id != row["package_id"] or package_id != row["receipt"]:
+            raise ValueError("change package receipt mismatch")
+        return row["manifest"]
 
     def get_task(self, *, tenant_id: str, task_id: str) -> dict:
         """Read a task by tenant; Node APIs must authorize the caller before use."""

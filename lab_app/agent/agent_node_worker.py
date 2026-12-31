@@ -7,6 +7,7 @@ credential; local filesystem paths never leave this process.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import re
@@ -120,7 +121,7 @@ class AgentNodeApiClient:
     def claim(self, *, instance_id: str, runtime_id: str, wait_seconds: int = 10):
         response = self._request("POST", "/api/agent-nodes/tasks/claim", body={
             "instance_id": instance_id, "runtime_id": runtime_id,
-            "wait_seconds": wait_seconds, "execution_protocol": 2,
+            "wait_seconds": wait_seconds, "execution_protocol": 2 if os.name == "nt" else 3,
         })
         if (not isinstance(response, dict) or "task" not in response
                 or (response["task"] is not None and not isinstance(response["task"], dict))):
@@ -161,10 +162,12 @@ class AgentNodeApiClient:
                                    "payload": payload})
 
     def complete(self, *, task_id: str, instance_id: str,
-                 fencing_token: int, result: dict, execution_id: str):
-        return self._request("POST", f"/api/agent-nodes/tasks/{task_id}/complete",
-                             body={"instance_id": instance_id,
-                                   "fencing_token": fencing_token, "execution_id": execution_id, "result": result})
+                 fencing_token: int, result: dict, execution_id: str, change_package: dict | None = None):
+        body = {"instance_id": instance_id, "fencing_token": fencing_token,
+                "execution_id": execution_id, "result": result}
+        if change_package is not None:
+            body["change_package"] = change_package
+        return self._request("POST", f"/api/agent-nodes/tasks/{task_id}/complete", body=body)
 
     def fail(self, *, task_id: str, instance_id: str, fencing_token: int,
              error_code: str, error: str, execution_id: str):
@@ -442,9 +445,18 @@ class AgentNodeWorker:
                 result["workspace_id"] = workspace_id
             successful = result.get("status") in ("succeeded", "passed", "approved")
             if successful:
+                exchange = {}
+                if task_type == "coding" and task["payload"].get("change_package_required") is True:
+                    from lab_app.agent.change_package import capture_change_package
+                    exchange["change_package"] = capture_change_package(self.workspace_manager, identity={
+                        "tenant_id": self.tenant_id, "project_id": task["project_id"],
+                        "run_id": task["run_id"], "repository_id": payload["repository_id"],
+                        "base_commit": expected_base, "task_id": task_id, "node_id": self.node_id,
+                        "instance_id": self.instance_id, "workspace_id": workspace_id,
+                        "execution_id": execution_id, "fencing_token": fencing})
                 completed = terminal("complete",self.api.complete,
                     task_id=task_id, instance_id=self.instance_id,
-                    fencing_token=fencing, execution_id=execution_id, result=result)
+                    fencing_token=fencing, execution_id=execution_id, result=result, **exchange)
                 return {"task_id": task_id, "status": completed["status"],
                         "result": result}
             status = result.get("status", "failed")
