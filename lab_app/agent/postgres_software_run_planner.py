@@ -274,21 +274,14 @@ class PostgresSoftwareRunPlanner:
                 "required_capabilities": ["test"],
                 "depends_on": [work_key],
             })
-        review_dependencies = test_keys or list(keys_by_work_id.values())
-        specs.append({
-            "task_key": "quality-review", "task_type": "review",
-            "payload": {
-                "run_id": run["run_id"], "project_id": run["project_id"],
-                "artifact_refs": [x["artifact_id"] for x in artifacts],
-                "review_policy": "human_review_required",
-            },
-            "required_capabilities": ["review"],
-            "depends_on": review_dependencies,
-        })
+        # Human code review is a durable server-side approval gate, not an
+        # Agent Task. Keeping it out of the worker DAG lets all coding/test
+        # tasks reach awaiting_change_review without waiting for a fake reviewer
+        # Node or allowing an Agent to approve its own delivery.
         mapping = {
             "coding_task_keys": list(keys_by_work_id.values()),
             "test_task_keys": test_keys,
-            "review_task_key": "quality-review",
+            "review_gate": "independent_human_review",
             "work_item_to_task_key": keys_by_work_id,
         }
         return specs, mapping

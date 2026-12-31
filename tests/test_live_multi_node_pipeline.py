@@ -510,14 +510,14 @@ class LiveMultiNodePipelineTests(unittest.TestCase):
                 self.assertTrue(result["container_removed_verified"])
                 self.assertIn("fixture-docker-pass", result["output"])
 
-        # A genuine review capability is not configured; the last gate must
-        # remain queued even after both actual worktrees have been checked.
-        review_id = plan["tasks"][plan["review_task_key"]]
-        self.assertEqual(self.row(review_id)["status"], "queued")
+        # Human review is not an Agent Task. All worker tasks are complete,
+        # so the SoftwareRun is ready for server-side integration and review.
+        self.assertEqual(plan["review_gate"], "independent_human_review")
+        self.assertNotIn("review_task_key", plan)
         self.assertIsNone(a["child"].step())
         self.assertIsNone(b["child"].step())
         final = self.planner.refresh_run_status(tenant_id=self.tenant, run_id=run["run_id"])
-        self.assertEqual(final["status"], "queued")
+        self.assertEqual(final["status"], "awaiting_change_review")
         for node, work in ((a, wa), (b, wb)):
             self.assertEqual(self.journal_pending(node), 0)
             self.assertEqual(git(node["checkout"], "rev-parse", "HEAD"), node["checkout_head"])
