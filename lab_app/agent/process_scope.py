@@ -16,11 +16,11 @@ import time
 class PosixScope:
     kind = "posix_process_group"
 
-    def __init__(self, argv, *, cwd=None, env=None):
+    def __init__(self, argv, *, cwd=None, env=None, merge_stderr=True):
         if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
             raise RuntimeError("SIGCHLD must preserve the unreaped process leader")
         self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        stdout=subprocess.PIPE, stderr=(subprocess.STDOUT if merge_stderr else subprocess.DEVNULL),
                                         shell=False, start_new_session=True)
         self.pid = self.process.pid
         self.stdout = self.process.stdout
@@ -195,7 +195,7 @@ if os.name == "nt":
     class WindowsScope:
         kind = "windows_job_object"
 
-        def __init__(self, argv, *, cwd=None, env=None):
+        def __init__(self, argv, *, cwd=None, env=None, merge_stderr=True):
             self.job = None
             self.handle = None
             self.stdout = None
@@ -215,15 +215,17 @@ if os.name == "nt":
                 read_fd, write_fd = os.pipe()
                 self.stdout = os.fdopen(read_fd, "rb")
                 try:
-                    with open(os.devnull, "rb") as stdin:
+                    with open(os.devnull, "rb") as stdin, open(os.devnull, "wb") as stderr:
                         h_in = msvcrt.get_osfhandle(stdin.fileno())
                         h_out = msvcrt.get_osfhandle(write_fd)
-                        os.set_handle_inheritable(h_in, True)
-                        os.set_handle_inheritable(h_out, True)
+                        h_err = h_out if merge_stderr else msvcrt.get_osfhandle(stderr.fileno())
+                        handles = list(dict.fromkeys([h_in,h_out,h_err]))
+                        for handle in handles:
+                            os.set_handle_inheritable(handle, True)
                         si = subprocess.STARTUPINFO()
                         si.dwFlags |= subprocess.STARTF_USESTDHANDLES
-                        si.hStdInput, si.hStdOutput, si.hStdError = h_in, h_out, h_out
-                        si.lpAttributeList = {"handle_list": [h_in, h_out]}
+                        si.hStdInput, si.hStdOutput, si.hStdError = h_in, h_out, h_err
+                        si.lpAttributeList = {"handle_list": handles}
                         self.handle, thread, self.pid, _ = _winapi.CreateProcess(
                             argv[0], subprocess.list2cmdline(argv), None, None, True,
                             0x4 | subprocess.CREATE_NEW_PROCESS_GROUP, env, cwd, si)
@@ -296,14 +298,14 @@ if os.name == "nt":
                 self.handle = None
 
 
-def spawn_scope(argv, *, cwd=None, env=None):
+def spawn_scope(argv, *, cwd=None, env=None, merge_stderr=True):
     if os.name == "nt":
         # Windows system loader and side-by-side assemblies need SystemRoot.
         env = dict(os.environ if env is None else env)
         if "SystemRoot" in os.environ:
             env.setdefault("SystemRoot", os.environ["SystemRoot"])
-        return WindowsScope(argv, cwd=cwd, env=env)
-    return PosixScope(argv, cwd=cwd, env=env)
+        return WindowsScope(argv, cwd=cwd, env=env, merge_stderr=merge_stderr)
+    return PosixScope(argv, cwd=cwd, env=env, merge_stderr=merge_stderr)
 
 
 def execute_scope(scope, *, kind, timeout, max_output, success_status, cancelled,

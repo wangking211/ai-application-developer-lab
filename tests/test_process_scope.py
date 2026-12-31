@@ -61,6 +61,14 @@ class ScopeTests(unittest.TestCase):
         self.assertFalse(self.late.exists())
         return result
 
+    def test_control_stdout_does_not_mix_stderr(self):
+        scope=spawn_scope([sys.executable,"-c","import sys;print('identity');print('warning',file=sys.stderr)"],
+                          merge_stderr=False)
+        result=execute_scope(scope,kind="container_control",timeout=5,max_output=4096,
+            success_status="succeeded",cancelled=lambda:False)
+        self.assertEqual(result["status"],"succeeded")
+        self.assertEqual(result["output"].strip(),"identity")
+
     def test_root_exit_with_residual_child_is_quarantined(self):
         self.assertEqual(self.run_scope("exit")["status"],"execution_uncertain")
 

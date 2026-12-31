@@ -55,11 +55,11 @@ class DockerLifecycle:
         self.config.cleanup()
 
     def _control(self, args):
-        result = execute_scope(spawn_scope([self.engine, *args], env=self.env),
+        result = execute_scope(spawn_scope([self.engine, *args], env=self.env, merge_stderr=False),
             kind="container_control", timeout=self.timeout, max_output=128*1024,
             success_status="succeeded", cancelled=lambda:False)
         if result["status"] != "succeeded":
-            raise ContainerEvidenceError("Docker control command did not complete cleanly")
+            raise ContainerEvidenceError(f"Docker control {args[0]} did not complete cleanly: {result['status']}")
         return result["output"].strip()
 
     def _daemon_id(self):

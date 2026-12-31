@@ -164,18 +164,20 @@ class ContainerTestRunner:
                             cancelled=cancelled, process_observer=process_observer,on_output=on_output))
                         record.status, record.exit_code, record.output = (
                             result["status"],result["exit_code"],result["output"])
-                except (ContainerEvidenceError, OSError):
+                except (ContainerEvidenceError, OSError) as exc:
                     record.status = "cancelled" if cancelled() else "execution_uncertain"
+                    record.error = str(exc) if isinstance(exc,ContainerEvidenceError) else type(exc).__name__
                 finally:
                     if life.container_id is not None:
                         try:
                             result.update(life.cleanup(result,observe))
-                        except (ContainerEvidenceError,OSError):
+                        except (ContainerEvidenceError,OSError) as exc:
                             record.status = "execution_uncertain"
+                            record.error = str(exc) if isinstance(exc,ContainerEvidenceError) else type(exc).__name__
                 if (record.status in ("passed","failed") and
                         result.get("container_normal_exit_verified") is not True):
                     record.status = "execution_uncertain"
-            if record.status != "passed":
+            if record.status != "passed" and record.error is None:
                 record.error = "sandbox test or container lifecycle did not complete cleanly"
         except BaseException as exc:
             record.status = "failed"
