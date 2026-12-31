@@ -147,6 +147,10 @@ class PostgresSoftwareRunDelivery:
                     VALUES(%s,%s,%s,%s,%s,%s,'integrating')
                 """, (integration_id, tenant_id, project_id, run_id,
                       repository_id, base_commit))
+                conn.execute("""
+                    UPDATE software_runs SET status='integrating',updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
+                """, (tenant_id, run_id))
 
         # Package retrieval is tenant/project/run/task scoped and validates the
         # terminal receipt against the immutable execution reservation.
@@ -182,6 +186,11 @@ class PostgresSoftwareRunDelivery:
                       self._json(outcome.get("conflicts", [])),
                       self._json(workspace) if workspace else None,
                       tenant_id, run_id, integration_id))
+                conn.execute("""
+                    UPDATE software_runs SET status=%s,updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
+                """, ("integration_conflict" if outcome["status"] == "conflict"
+                      else "awaiting_quality_gate", tenant_id, run_id))
         except Exception as exc:
             # Keep the durable intent and mark it failed. Do not blindly retry:
             # cleanup may have failed or a process may have stopped mid-flight.
@@ -194,6 +203,10 @@ class PostgresSoftwareRunDelivery:
                       AND status='integrating'
                 """, (self._json([{"code": type(exc).__name__}]),
                       tenant_id, run_id, integration_id))
+                conn.execute("""
+                    UPDATE software_runs SET status='delivery_needs_reconciliation',updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
+                """, (tenant_id, run_id))
             raise
         return self.get_integration(tenant_id=tenant_id, run_id=run_id)
 
@@ -225,6 +238,10 @@ class PostgresSoftwareRunDelivery:
                       test_result=NULL,updated_at=now()
                     WHERE tenant_id=%s AND run_id=%s
                 """, (profile_id, tenant_id, run_id))
+                conn.execute("""
+                    UPDATE software_runs SET status='testing',updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
+                """, (tenant_id, run_id))
         try:
             result = self.test_runner.run(
                 profile_id=profile_id, workspace_id=workspace["workspace_id"],
@@ -248,6 +265,11 @@ class PostgresSoftwareRunDelivery:
                         updated_at=now()
                     WHERE tenant_id=%s AND run_id=%s AND status='testing'
                 """, (status, self._json(safe_result), tenant_id, run_id))
+                conn.execute("""
+                    UPDATE software_runs SET status=%s,updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
+                """, ("awaiting_code_review" if passed else "quality_failed",
+                      tenant_id, run_id))
         except Exception:
             # A lost process/container observation is not a test failure or pass.
             # Leave an explicit uncertain state for operator reconciliation.
@@ -256,6 +278,10 @@ class PostgresSoftwareRunDelivery:
                     UPDATE software_run_integrations
                     SET status='needs_reconciliation',updated_at=now()
                     WHERE tenant_id=%s AND run_id=%s AND status='testing'
+                """, (tenant_id, run_id))
+                conn.execute("""
+                    UPDATE software_runs SET status='delivery_needs_reconciliation',updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
                 """, (tenant_id, run_id))
             raise
         return self.get_integration(tenant_id=tenant_id, run_id=run_id)
@@ -307,6 +333,11 @@ class PostgresSoftwareRunDelivery:
                     UPDATE software_run_integrations SET status=%s,updated_at=now()
                     WHERE tenant_id=%s AND run_id=%s AND status='awaiting_review'
                 """, ("approved_for_publish" if approved else "rejected",
+                      tenant_id, run_id))
+                conn.execute("""
+                    UPDATE software_runs SET status=%s,updated_at=now()
+                    WHERE tenant_id=%s AND run_id=%s
+                """, ("approved_for_publish" if approved else "delivery_rejected",
                       tenant_id, run_id))
         return self.get_integration(tenant_id=tenant_id, run_id=run_id)
 
