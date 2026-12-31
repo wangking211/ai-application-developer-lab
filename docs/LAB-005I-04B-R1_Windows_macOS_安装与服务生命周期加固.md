@@ -663,3 +663,26 @@ python -m lab_app.agent.node_cli execution-journal-resolve --config node.json \
 真实 SQLite + 子进程测试模拟持锁时并发拒绝、强制杀死 worker 后日志仍在且重启拒绝；精确终态回执、无进程树假证明、错误代次/缺 ledger/未确认副作用/跨 instance/损坏 DB 均保持阻塞；CLI 只读、不调用凭据、显式处置必须读取服务器现代 ledger；worker 领取响应丢失或身份不匹配不执行也不补发终态；真实 PostgreSQL 同 instance 重启必须待预约结束。Windows/macOS CI 增加真实跨进程锁与 Python 根进程观测测试。
 
 本增量未实现 Windows Job Object、不支持自动收容已逃逸的 POSIX 子进程，也未证明容器 CLI 对应容器退出、磁盘物理断电 durability 或同账号恶意代码无法篡改数据。下一增量 03B-02B：Windows Job Object（从创建阶段无竞态收容）与 POSIX 受控进程组、子进程退出及超时清理的真实平台验证；随后再补容器实例隔离、重启证据与服务实机测试。本次升级要求旧版 worker/后台/服务协调停机、维护 gate 及原持久目录保留，禁止混合版本并行运行。
+
+## 23. LAB-005I-04B-R1-04B-02B-02B-03B-02B：本地进程收容与安全退出
+
+- Coding Agent 与 Container CLI 统一采用 process_scope。Windows 原生 EXE 使用
+  `CREATE_SUSPENDED → AssignProcessToJobObject → ResumeThread`，匿名 Job 设置
+  KILL_ON_JOB_CLOSE，不开启 breakaway；Job 分配失败不启动载荷，不回退为裸进程。
+  支持的是管理员解析出的原生 EXE，CMD/BAT 包装器暂不支持，需配置可信原生入口。
+- Linux/macOS 使用独立进程组。waitid WNOWAIT 或 kqueue 观察未回收的根进程，
+  在 PID 锚点仍存在时完成组信号和固定系统 ps 成员观测，再回收根进程。
+  终止包含有界 TERM/KILL、等待和输出排空。非零退出、正常退出、超时、取消、
+  输出上限均适用。输出队列有限，长行按块读取，不因残留进程持有管道无限等待。
+- 根退出事件新增 containment_kind、contained_scope_empty_observed、
+  scope_had_residual_processes、output_stream_closed。既有 SQLite history 存储
+  白名单收容证据事件，无需变更 schema。正常提交需确有 clean_scope_observed；
+  残留或不确定证据阻断 complete/fail，保留 reservation；不得据此自动释放异常任务。
+- 安全边界：process_tree_verified 始终为 false；POSIX 的 ps 是组成员快照，
+  不能证明逃逸到其他 session/PGID 的进程，也不保证 worker 被强杀后组被清理。
+  Windows Job 不等同完整机器级沙箱；权限、外部服务、文件及网络副作用仍需外部限制。
+  Docker CLI 进程清空不等于 daemon 内容器停止，container_exit_verified=false。
+  真实 daemon 容器 ID/标签、停止/删除/inspect 证据、孤儿回收与外部服务核验留待后续。
+- 跨平台 CI 使用真实 Python 根进程与子进程验证正常根退出残留、取消、超时；
+  Windows 额外验证另一个进程拥有 Job 时被强制终止，Job 关闭阻止后续载荷副作用。
+  真实 Codex/OpenCode 安装入口与生产服务账户上的验证仍需独立环境。

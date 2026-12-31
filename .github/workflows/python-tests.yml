@@ -82,6 +82,8 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_execution_journal.py' -v
       - name: Exercise real root subprocess observations
         run: python -m unittest discover -s tests -p 'test_agent_execution_identity.py' -v
+      - name: Exercise native process scope and real child cleanup
+        run: python -m unittest discover -s tests -p 'test_process_scope.py' -v
       - name: Validate macOS shell syntax and plist
         if: runner.os == 'macOS'
         run: |

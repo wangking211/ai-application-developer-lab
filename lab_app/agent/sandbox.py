@@ -9,15 +9,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import os
-import queue
 import re
 import shutil
-import subprocess
 import threading
-import time
 import uuid
 
 from lab_app.agent.workspace import WorkspaceManager
+from lab_app.agent.process_scope import spawn_scope, execute_scope
 
 MAX_SANDBOX_OUTPUT_BYTES = 512 * 1024
 
@@ -141,10 +139,6 @@ class ContainerTestRunner:
             if test_id in self.records:
                 raise PermissionError("execution identity already used by this runner")
             self.records[test_id] = record
-        process = None
-        chunks: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
-        output_parts: list[str] = []
-        output_size = 0
         try:
             env = {
                 "PATH": os.environ.get("PATH", ""),
@@ -157,105 +151,23 @@ class ContainerTestRunner:
                 record.error = "execution cancelled before spawn"
                 record.finished_at = _now()
                 return {**asdict(record), "root_exit_observed": False}
-            process = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, shell=False, env=env,
-                start_new_session=(os.name != "nt"),
-            )
-            if process_observer is not None:
-                process_observer("process_root_spawned", {"kind":"container_cli", "pid":process.pid})
-            assert process.stdout is not None
-
-            def read_output():
-                try:
-                    for chunk in iter(lambda: process.stdout.readline(), b""):
-                        chunks.put(chunk)
-                finally:
-                    process.stdout.close()
-                    chunks.put(None)
-
-            reader = threading.Thread(target=read_output, daemon=True)
-            reader.start()
-            deadline = time.monotonic() + profile.timeout_seconds
-            stream_closed = False
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    self._terminate(process)
-                    record.status = "cancelled"
-                    break
-                if time.monotonic() >= deadline:
-                    self._terminate(process)
-                    record.status = "timed_out"
-                    break
-                try:
-                    chunk = chunks.get(timeout=0.05)
-                except queue.Empty:
-                    chunk = b""
-                if chunk is None:
-                    stream_closed = True
-                elif chunk:
-                    output_size += len(chunk)
-                    if output_size > MAX_SANDBOX_OUTPUT_BYTES:
-                        self._terminate(process)
-                        record.status = "output_limited"
-                        break
-                    decoded = chunk.decode("utf-8", errors="replace")
-                    output_parts.append(decoded)
-                    if on_output is not None:
-                        on_output(decoded)
-                if process.poll() is not None and stream_closed:
-                    break
-            if record.status == "running":
-                record.exit_code = process.wait(timeout=5)
-                record.status = "passed" if record.exit_code == 0 else "failed"
-            else:
-                record.exit_code = process.poll()
-            record.output = "".join(output_parts)
-            if record.status not in ("passed",):
+            scope = spawn_scope(command, env=env)
+            result = execute_scope(
+                scope, kind="container_cli", timeout=profile.timeout_seconds,
+                max_output=MAX_SANDBOX_OUTPUT_BYTES, success_status="passed",
+                cancelled=lambda: cancel_event is not None and cancel_event.is_set(),
+                process_observer=process_observer, on_output=on_output)
+            record.status, record.exit_code, record.output = (
+                result["status"], result["exit_code"], result["output"])
+            if record.status != "passed":
                 record.error = "sandbox test did not pass"
-            if record.status != "running":
-                drain_deadline = time.monotonic() + 1
-                while reader.is_alive() and time.monotonic() < drain_deadline:
-                    try:
-                        chunks.get(timeout=0.05)
-                    except queue.Empty:
-                        pass
-                reader.join(timeout=1)
-        except Exception as exc:
-            if process is not None:
-                self._terminate(process)
+        except BaseException as exc:
             record.status = "failed"
             record.error = type(exc).__name__
             raise
         finally:
             record.finished_at = _now()
-            root_exit_observed = process is not None and process.poll() is not None
-            if process is not None and process_observer is not None:
-                process_observer("process_root_exited" if root_exit_observed else "process_root_exit_unobserved",
-                    {"kind":"container_cli", "pid":process.pid, "exit_code":process.poll(),
-                     "process_tree_verified":False})
-        return {**asdict(record), "root_exit_observed": root_exit_observed}
-
-    @staticmethod
-    def _terminate(process: subprocess.Popen) -> None:
-        if process.poll() is not None:
-            return
-        try:
-            if os.name == "nt":
-                process.terminate()
-            else:
-                import signal
-                os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=3)
-        except Exception:
-            try:
-                process.kill()
-            except Exception:
-                pass
-        try:
-            process.wait(timeout=3)
-        except Exception:
-            pass
+        return {**asdict(record), **result, "container_exit_verified":False}
 
 
 def build_sandbox_test_tool_router(runner: ContainerTestRunner,

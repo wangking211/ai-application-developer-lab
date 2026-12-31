@@ -50,7 +50,7 @@ class ExecutionIdentityTests(unittest.TestCase):
         stop = threading.Event()
         stop.set()
         evidence = []
-        with patch("lab_app.agent.coding_agent.subprocess.Popen") as spawn:
+        with patch("lab_app.agent.coding_agent.spawn_scope") as spawn:
             result = runner.run(agent_id="fixture",workspace_id="ws",tenant_id="tenant",prompt="test",
                        execution_id="b"*32,cancel_event=stop,
                        process_observer=lambda *args:evidence.append(args))
@@ -65,7 +65,7 @@ class ExecutionIdentityTests(unittest.TestCase):
         stop = threading.Event()
         stop.set()
         evidence = []
-        with patch("lab_app.agent.sandbox.subprocess.Popen") as spawn:
+        with patch("lab_app.agent.sandbox.spawn_scope") as spawn:
             result = runner.run(profile_id="fixture",workspace_id="ws",tenant_id="tenant",
                 execution_id="d"*32,cancel_event=stop,
                 process_observer=lambda *args:evidence.append(args))

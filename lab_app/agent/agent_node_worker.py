@@ -401,7 +401,10 @@ class AgentNodeWorker:
                 return {"task_id": task_id, "status": "lease_lost"}
             if task_type in ("coding", "test") and (
                     result.get("root_exit_observed") is not True
-                    or result.get("status") in ("cancelled", "timed_out", "output_limited")
+                    or result.get("contained_scope_empty_observed") is not True
+                    or result.get("scope_had_residual_processes") is not False
+                    or result.get("output_stream_closed") is not True
+                    or result.get("status") in ("cancelled", "timed_out", "output_limited", "execution_uncertain")
                     or cancel_requested.is_set()):
                 # A root exit alone does not establish descendant/container
                 # exit after an abnormal stop. Do not auto-release/retry.

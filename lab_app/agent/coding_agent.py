@@ -12,17 +12,14 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 import os
-import queue
 import re
 import shutil
-import signal
-import subprocess
 import threading
-import time
 import uuid
 from typing import Callable
 
 from lab_app.agent.workspace import WorkspaceManager
+from lab_app.agent.process_scope import spawn_scope, execute_scope
 
 
 MAX_PROMPT_BYTES = 64 * 1024
@@ -104,7 +101,7 @@ class CodingAgentRunner:
             config.validate()
             self.configs[config.agent_id] = config
         self.records: dict[str, AgentExecutionRecord] = {}
-        self._processes: dict[str, subprocess.Popen] = {}
+        self._processes: set[str] = set()
         self._cancelled: set[str] = set()
         self._lock = threading.RLock()
 
@@ -160,127 +157,47 @@ class CodingAgentRunner:
             if execution_id in self.records:
                 raise PermissionError("execution identity already used by this runner")
             self.records[execution_id] = record
-        process = None
-        output_parts: list[str] = []
-        output_size = 0
         if cancel_event is not None and cancel_event.is_set():
             record.status = "cancelled"
             record.error = "execution cancelled before spawn"
             record.finished_at = _now()
             return {**asdict(record), "root_exit_observed": False}
-        try:
-            process = subprocess.Popen(
-                argv, cwd=str(worktree), env=env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, shell=False,
-                start_new_session=(os.name != "nt"),
-                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
-            )
+
+        def cancelled():
             with self._lock:
-                self._processes[execution_id] = process
-            if process_observer is not None:
-                process_observer("process_root_spawned", {"kind":"coding_agent", "pid":process.pid})
-            deadline = time.monotonic() + config.timeout_seconds
-            assert process.stdout is not None
-            chunks: queue.Queue[bytes | None] = queue.Queue()
-            def read_output():
-                try:
-                    for chunk in iter(lambda: process.stdout.readline(), b""):
-                        chunks.put(chunk)
-                finally:
-                    process.stdout.close()
-                    chunks.put(None)
-            reader = threading.Thread(target=read_output, daemon=True)
-            reader.start()
-            stream_closed = False
-            while True:
-                with self._lock:
-                    was_cancelled = execution_id in self._cancelled
-                if was_cancelled or (cancel_event is not None and cancel_event.is_set()):
-                    self._terminate(process)
-                    record.status = "cancelled"
-                    break
-                if time.monotonic() >= deadline:
-                    self._terminate(process)
-                    record.status = "timed_out"
-                    break
-                try:
-                    chunk = chunks.get(timeout=0.05)
-                except queue.Empty:
-                    chunk = b""
-                if chunk is None:
-                    stream_closed = True
-                elif chunk:
-                    output_size += len(chunk)
-                    if output_size > config.max_output_bytes:
-                        self._terminate(process)
-                        record.status = "output_limited"
-                        break
-                    decoded = chunk.decode("utf-8", errors="replace")
-                    output_parts.append(decoded)
-                    if on_output is not None:
-                        on_output(decoded)
-                if process.poll() is not None and stream_closed:
-                    break
-            if record.status == "running":
-                record.exit_code = process.wait(timeout=5)
-                record.status = "succeeded" if record.exit_code == 0 else "failed"
-            else:
-                record.exit_code = process.poll()
-            reader.join(timeout=1)
-            record.output = "".join(output_parts)
+                return execution_id in self._cancelled or (
+                    cancel_event is not None and cancel_event.is_set())
+
+        with self._lock:
+            self._processes.add(execution_id)
+        try:
+            scope = spawn_scope(argv, cwd=str(worktree), env=env)
+            result = execute_scope(
+                scope, kind="coding_agent", timeout=config.timeout_seconds,
+                max_output=config.max_output_bytes, success_status="succeeded",
+                cancelled=cancelled, process_observer=process_observer, on_output=on_output)
+            record.status, record.exit_code, record.output = (
+                result["status"], result["exit_code"], result["output"])
             if record.status != "succeeded":
                 record.error = "agent process did not complete successfully"
-        except Exception as exc:
-            if process is not None:
-                self._terminate(process)
+        except BaseException as exc:
             record.status = "failed"
             record.error = type(exc).__name__
             raise
         finally:
             record.finished_at = _now()
             with self._lock:
-                self._processes.pop(execution_id, None)
+                self._processes.discard(execution_id)
                 self._cancelled.discard(execution_id)
-            root_exit_observed = process is not None and process.poll() is not None
-            if process is not None and process_observer is not None:
-                process_observer("process_root_exited" if root_exit_observed else "process_root_exit_unobserved",
-                    {"kind":"coding_agent", "pid":process.pid, "exit_code":process.poll(),
-                     "process_tree_verified":False})
-        return {**asdict(record), "root_exit_observed": root_exit_observed}
-
-    @staticmethod
-    def _terminate(process: subprocess.Popen) -> None:
-        if process.poll() is not None:
-            return
-        try:
-            if os.name == "nt":
-                process.terminate()
-            else:
-                os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=3)
-        except Exception:
-            try:
-                if os.name == "nt":
-                    process.kill()
-                else:
-                    os.killpg(process.pid, signal.SIGKILL)
-            except Exception:
-                pass
-        try:
-            process.wait(timeout=3)
-        except Exception:
-            pass
+        return {**asdict(record), **result}
 
     def cancel(self, execution_id: str) -> bool:
+        # The execution thread owns scope termination and root reaping.
         with self._lock:
-            process = self._processes.get(execution_id)
-        if process is None:
-            return False
-        with self._lock:
+            if execution_id not in self._processes:
+                return False
             self._cancelled.add(execution_id)
-        self._terminate(process)
-        return True
+            return True
 
 
 def build_coding_agent_tool_router(runner: CodingAgentRunner,

@@ -48,7 +48,8 @@ class ExecutionJournalTests(unittest.TestCase):
             with self.assertRaises(ExecutionJournalBlocked):
                 self.journal.advance(op,"terminal_pending",terminal_action="complete")
             self.journal.observe(op,"process_root_exited",{"kind":"coding_agent","pid":123,
-                "exit_code":0,"process_tree_verified":False})
+                "exit_code":0,"process_tree_verified":False,"containment_kind":"posix_process_group",
+                "contained_scope_empty_observed":True,"scope_had_residual_processes":False,"output_stream_closed":True})
             self.journal.advance(op,"terminal_pending",terminal_action="complete")
             receipt = {**task_identity(),"status":"succeeded"}
             with self.assertRaises(ExecutionJournalBlocked):
@@ -63,12 +64,31 @@ class ExecutionJournalTests(unittest.TestCase):
         self.assertEqual(detail["terminal_status"],"succeeded")
         self.assertEqual([x["event"] for x in detail["history"]],
             ["claim_pending","claimed","workspace_intent","start_intent","runner_intent",
-             "process_root_spawned","process_root_exited","terminal_pending","settled"])
+             "process_root_spawned","process_root_exited","posix_process_group:clean_scope_observed","terminal_pending","settled"])
         self.assertNotIn("must-not-persist",json.dumps(detail))
         self.assertNotIn("private-workspace-path",json.dumps(detail))
         self.assertNotIn(b"must-not-persist",self.path.read_bytes())
         with self.make().worker_session():
             pass
+
+    def test_root_exit_with_residual_scope_never_allows_normal_terminal(self):
+        with self.journal.worker_session():
+            op = self.journal.begin_claim()
+            self.journal.bind_claim(op,task_identity())
+            for phase in ("workspace_intent","start_intent","runner_intent"):
+                self.journal.advance(op,phase)
+            self.journal.observe(op,"process_root_spawned",{"kind":"coding_agent","pid":123})
+            self.journal.observe(op,"process_root_exited",{"kind":"coding_agent","pid":123,
+                "exit_code":0,"process_tree_verified":False,"containment_kind":"windows_job_object",
+                "contained_scope_empty_observed":True,"scope_had_residual_processes":True,
+                "output_stream_closed":True})
+            for action in ("complete","fail"):
+                with self.assertRaises(ExecutionJournalBlocked):
+                    self.journal.advance(op,"terminal_pending",terminal_action=action)
+        detail = self.make().status(operation_id=op)["operation"]
+        self.assertEqual(detail["phase"],"runner_intent")
+        self.assertIn("windows_job_object:residual_processes_observed",
+                      [entry["event"] for entry in detail["history"]])
 
     def test_process_crash_preserves_claim_and_lock_is_exclusive(self):
         ready = Path(self.temp.name)/"ready"

@@ -281,9 +281,12 @@ class ExecutionJournal:
             if phase == "terminal_pending":
                 if terminal_action not in ("complete","fail","cancelled"):
                     raise ValueError("invalid terminal action")
-                if (row["task_type"] in ("coding","test") and terminal_action in ("complete","fail")
-                        and (row["phase"] != "runner_intent" or not row["root_exit_observed"])):
-                    raise ExecutionJournalBlocked("root process exit observation required before normal submission")
+                if row["task_type"] in ("coding","test") and terminal_action in ("complete","fail"):
+                    evidence = db.execute("""SELECT 1 FROM execution_history WHERE operation_id=?
+                        AND event IN ('windows_job_object:clean_scope_observed','posix_process_group:clean_scope_observed')""",
+                        (op,)).fetchone()
+                    if row["phase"] != "runner_intent" or not row["root_exit_observed"] or not evidence:
+                        raise ExecutionJournalBlocked("clean scoped process exit observation required before normal submission")
             elif terminal_action is not None:
                 raise ValueError("unexpected terminal action")
             db.execute("UPDATE execution_attempts SET phase=?,terminal_action=?,updated_at=? WHERE operation_id=?",
@@ -317,6 +320,22 @@ class ExecutionJournal:
                 db.execute("UPDATE execution_attempts SET root_exit_observed=?,root_exit_code=?,updated_at=? WHERE operation_id=?",
                            (int(exited),code,_now(),op))
             self._history(db,op,event)
+            if event != "process_root_spawned" and "containment_kind" in payload:
+                scope = payload["containment_kind"]
+                empty = payload.get("contained_scope_empty_observed")
+                residual = payload.get("scope_had_residual_processes")
+                drained = payload.get("output_stream_closed")
+                if (scope not in ("windows_job_object","posix_process_group")
+                        or type(empty) is not bool or (residual is not None and type(residual) is not bool)
+                        or type(drained) is not bool):
+                    raise ExecutionJournalBlocked("invalid process scope evidence")
+                if exited and empty and residual is False and drained:
+                    outcome = "clean_scope_observed"
+                elif residual is True:
+                    outcome = "residual_processes_observed"
+                else:
+                    outcome = "scope_uncertain"
+                self._history(db,op,f"{scope}:{outcome}")
 
     def settle(self, op, receipt):
         with self._write() as db:

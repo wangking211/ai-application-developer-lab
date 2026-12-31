@@ -80,7 +80,7 @@ class FakeCodingRunner:
         self.calls.append(kwargs)
         if kwargs.get("on_output"):
             kwargs["on_output"]("generated code output")
-        return {"status": self.status, "exit_code": 0 if self.status == "succeeded" else 1, "root_exit_observed":True}
+        return {"status": self.status, "exit_code": 0 if self.status == "succeeded" else 1, "root_exit_observed":True, "contained_scope_empty_observed":True, "scope_had_residual_processes":False, "output_stream_closed":True}
 
 
 class FakeSandboxRunner:
@@ -91,7 +91,7 @@ class FakeSandboxRunner:
         self.calls.append(kwargs)
         if kwargs.get("on_output"):
             kwargs["on_output"]("test output")
-        return {"status": "passed", "exit_code": 0, "root_exit_observed":True}
+        return {"status": "passed", "exit_code": 0, "root_exit_observed":True, "contained_scope_empty_observed":True, "scope_had_residual_processes":False, "output_stream_closed":True}
 
 
 class AgentNodeWorkerTests(unittest.TestCase):
@@ -218,8 +218,9 @@ class AgentNodeWorkerTests(unittest.TestCase):
             observe=kwargs["process_observer"]
             observe("process_root_spawned",{"kind":"coding_agent","pid":123})
             observe("process_root_exited",{"kind":"coding_agent","pid":123,"exit_code":0,
-                                           "process_tree_verified":False})
-            return {"status":"succeeded","root_exit_observed":True}
+                                           "process_tree_verified":False,"containment_kind":"posix_process_group",
+                                           "contained_scope_empty_observed":True,"scope_had_residual_processes":False,"output_stream_closed":True})
+            return {"status":"succeeded","root_exit_observed":True, "contained_scope_empty_observed":True, "scope_had_residual_processes":False, "output_stream_closed":True}
         self.worker.coding_runner.run=run
         def complete(**kwargs):
             pending=journal.status()["pending"][0]
@@ -238,8 +239,9 @@ class AgentNodeWorkerTests(unittest.TestCase):
             observe=kwargs["process_observer"]
             observe("process_root_spawned",{"kind":"coding_agent","pid":123})
             observe("process_root_exited",{"kind":"coding_agent","pid":123,"exit_code":0,
-                                           "process_tree_verified":False})
-            return {"status":"succeeded","root_exit_observed":True}
+                                           "process_tree_verified":False,"containment_kind":"posix_process_group",
+                                           "contained_scope_empty_observed":True,"scope_had_residual_processes":False,"output_stream_closed":True})
+            return {"status":"succeeded","root_exit_observed":True, "contained_scope_empty_observed":True, "scope_had_residual_processes":False, "output_stream_closed":True}
         self.worker.coding_runner.run=run
         self.api.complete=lambda **kwargs:{"status":"succeeded","execution_id":"wrong"}
         with journal.worker_session():
