@@ -120,6 +120,7 @@ class SoftwareReleaseGovernanceTests(unittest.TestCase):
         self.assertEqual(result["error_code"], "PermissionError")
 
     def test_release_approval_requires_passed_verification(self):
+        self.artifacts.mismatch = True
         failed = self.verify()
         with self.assertRaises(PermissionError):
             self.service.approve_candidate(
