@@ -241,6 +241,10 @@ class PostgresSoftwareReleaseService:
         }
         fingerprint_body = dict(candidate_body)
         fingerprint_body.pop("created_at")
+        fingerprint_build = dict(fingerprint_body["build_provenance"])
+        # Verification timestamps vary across safe retries; evidence identity does not.
+        fingerprint_build.pop("verified_at", None)
+        fingerprint_body["build_provenance"] = fingerprint_build
         fingerprint = _sha256(_canonical(fingerprint_body))
         candidate_key = _sha256("|".join((tenant_id, project_id, version)))
         candidate_id = "rc-" + candidate_key[:32]
