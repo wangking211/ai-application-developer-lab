@@ -120,8 +120,13 @@ class PostgresSoftwareRunDelivery:
                 SELECT reviewer_id,decision,comment,evidence_sha256,created_at
                 FROM software_run_reviews WHERE tenant_id=%s AND run_id=%s
             """, (tenant_id, run_id)).fetchone()
+            requester = conn.execute("""
+                SELECT requester_id FROM software_runs
+                WHERE tenant_id=%s AND run_id=%s
+            """, (tenant_id, run_id)).fetchone()
         result = dict(row)
         result["review"] = dict(review) if review else None
+        result["requester_id"] = requester["requester_id"] if requester else None
         with self.store._connect() as conn:
             publication = conn.execute("""
                 SELECT * FROM software_run_publications

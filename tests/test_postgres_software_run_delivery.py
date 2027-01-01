@@ -156,6 +156,9 @@ class SoftwareRunDeliveryTests(unittest.TestCase):
             tenant_id=self.tenant, run_id=self.run_id)
         self.assertEqual(publication["status"], "pull_request_open")
         self.assertEqual(publication["pull_request_number"], 42)
+        integration = self.delivery.get_integration(
+            tenant_id=self.tenant, run_id=self.run_id)
+        self.assertEqual(integration["requester_id"], "requester")
         self.assertEqual(
             self.delivery.publish_approved_run(tenant_id=self.tenant, run_id=self.run_id)["publication_id"],
             publication["publication_id"])
