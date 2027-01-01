@@ -164,6 +164,17 @@ class GitHubAppReadProvider:
             f"{self.api_root}/repos/{repository}/actions/runs?head_sha={commit_sha}&per_page=100")
         return data.get("workflow_runs") or []
 
+    def fetch_workflow_run(self, repository: str, workflow_run_id: int) -> dict:
+        """Fetch an Actions run as independent build provenance evidence."""
+        repository = self._repository(repository)
+        if type(workflow_run_id) is not int or workflow_run_id < 1:
+            raise ValueError("workflow_run_id must be a positive integer")
+        result = self._request(
+            f"{self.api_root}/repos/{repository}/actions/runs/{workflow_run_id}")
+        if not isinstance(result, dict):
+            raise RuntimeError("GitHub workflow run response is invalid")
+        return result
+
     def get_branch_protection(self, repository: str, branch: str) -> dict:
         repository = self._repository(repository)
         if not isinstance(branch, str) or not branch.strip() or "/" in branch and branch.startswith("-"):

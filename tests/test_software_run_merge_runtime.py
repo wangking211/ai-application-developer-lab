@@ -61,6 +61,7 @@ class SoftwareRunMergeRuntimeTests(unittest.TestCase):
         self.assertIsNot(self.runtime.read_provider._token_provider,
                          self.runtime.merge_provider._token_provider)
         self.assertIs(self.app.state.software_run_merge_runtime, self.runtime)
+        self.assertIs(self.app.state.software_release_service, self.runtime.release_service)
 
     def test_delivery_api_is_mounted_and_uses_host_auth_dependency(self):
         response = self.client.get(
@@ -75,6 +76,39 @@ class SoftwareRunMergeRuntimeTests(unittest.TestCase):
                   "reason": "Human approved the candidate.", "merge_method": "squash"})
         self.assertEqual(response.status_code, 403)
         self.assertIn("merge_approver", response.json()["detail"])
+
+    def test_release_candidate_route_is_mounted_and_fails_closed_before_merge(self):
+        response = self.client.post(
+            "/api/admin/software-runs/run-1/release-candidates",
+            json={
+                "tenant_id": "tenant-a",
+                "version": "1.0.0",
+                "channel": "stable",
+                "tag_name": "v1.0.0",
+                "build_provenance": {
+                    "workflow_run_id": 10,
+                    "workflow_url": "https://github.com/acme/app/actions/runs/10",
+                    "workflow_name": "build",
+                    "conclusion": "success",
+                    "source_sha": "b" * 40,
+                    "recipe_version": "v1",
+                },
+                "artifacts": [{
+                    "name": "app.tar.gz",
+                    "uri": "s3://release-bucket/app.tar.gz",
+                    "sha256": "c" * 64,
+                    "size_bytes": 10,
+                    "media_type": "application/gzip",
+                }],
+                "sbom": {
+                    "uri": "s3://release-bucket/sbom.json",
+                    "sha256": "d" * 64,
+                    "format": "spdx-json",
+                },
+                "release_notes": "Initial release.",
+            })
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("merged SoftwareRun", response.json()["detail"])
 
     def test_same_token_provider_callable_is_rejected(self):
         app = FastAPI()

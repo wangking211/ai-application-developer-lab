@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from typing import Literal
 
 
@@ -39,11 +39,48 @@ class MergeRequest(_ScopedRequest):
     merge_method: Literal["squash", "merge", "rebase"] = "squash"
 
 
+class ReleaseArtifactRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=200)
+    uri: str = Field(min_length=1, max_length=2048)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size_bytes: StrictInt = Field(gt=0)
+    media_type: str = Field(min_length=1, max_length=200)
+
+
+class ReleaseSBOMRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    uri: str = Field(min_length=1, max_length=2048)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    format: Literal["spdx-json", "cyclonedx-json"]
+
+
+class ReleaseBuildProvenanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workflow_run_id: StrictInt = Field(gt=0)
+    workflow_url: str = Field(min_length=1, max_length=2048)
+    workflow_name: str = Field(min_length=1, max_length=200)
+    conclusion: Literal["success"]
+    source_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    recipe_version: str = Field(min_length=1, max_length=120)
+
+
+class ReleaseCandidateRequest(_ScopedRequest):
+    version: str = Field(min_length=1, max_length=120)
+    channel: Literal["dev", "alpha", "beta", "rc", "stable"]
+    tag_name: str = Field(min_length=1, max_length=160)
+    build_provenance: ReleaseBuildProvenanceRequest
+    artifacts: list[ReleaseArtifactRequest] = Field(min_length=1, max_length=100)
+    sbom: ReleaseSBOMRequest
+    release_notes: str = Field(min_length=1, max_length=20000)
+
+
 def install_software_run_delivery_api(app: FastAPI, *, delivery,
                                       admin_authorizer, pr_lifecycle=None,
                                       remediation_service=None, merge_service=None,
+                                      release_service=None,
                                       prefix: str = "/api") -> None:
-    """Mount operator actions; no Agent Node credential can invoke these routes."""
+    """Mount tenant-scoped operator actions; Agent Nodes cannot approve or publish releases."""
     router = APIRouter(prefix=prefix)
 
     def authorize(principal, tenant_id):
@@ -186,6 +223,29 @@ def install_software_run_delivery_api(app: FastAPI, *, delivery,
         return invoke(lambda: merge_service.reconcile(
             tenant_id=tenant_id, run_id=run_id, merge_id=merge_id,
             reviewer=principal))
+
+    @router.post("/admin/software-runs/{run_id}/release-candidates")
+    def create_release_candidate(run_id: str, request: ReleaseCandidateRequest,
+                                 principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if release_service is None:
+            raise HTTPException(status_code=503, detail="release candidate service is not configured")
+        return invoke(lambda: release_service.create_candidate(
+            tenant_id=request.tenant_id, run_id=run_id,
+            version=request.version, channel=request.channel,
+            tag_name=request.tag_name,
+            build_provenance=request.build_provenance.model_dump(),
+            artifacts=[item.model_dump() for item in request.artifacts],
+            sbom=request.sbom.model_dump(), release_notes=request.release_notes))
+
+    @router.get("/admin/release-candidates/{candidate_id}")
+    def get_release_candidate(candidate_id: str, tenant_id: str,
+                              principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        if release_service is None:
+            raise HTTPException(status_code=503, detail="release candidate service is not configured")
+        return invoke(lambda: release_service.get_candidate(
+            tenant_id=tenant_id, candidate_id=candidate_id))
 
     @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")
     def release(run_id: str, request: ReleaseRequest,

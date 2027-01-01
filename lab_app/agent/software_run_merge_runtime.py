@@ -19,6 +19,7 @@ from lab_app.agent.github_pr_lifecycle import SoftwareRunPRLifecycle
 from lab_app.agent.github_pr_merge import SoftwareRunPRMergeService
 from lab_app.agent.github_sync import GitHubPullRequestSyncManager
 from lab_app.agent.software_run_delivery_api import install_software_run_delivery_api
+from lab_app.agent.software_release import PostgresSoftwareReleaseService
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,7 @@ class SoftwareRunMergeRuntime:
     sync_manager: GitHubPullRequestSyncManager
     pr_lifecycle: SoftwareRunPRLifecycle
     merge_service: SoftwareRunPRMergeService
+    release_service: PostgresSoftwareReleaseService
 
 
 def install_software_run_merge_runtime(
@@ -79,14 +81,18 @@ def install_software_run_merge_runtime(
         delivery=delivery, pr_lifecycle=pr_lifecycle,
         state_store=state_store, merge_provider=merge_provider,
         read_provider=read_provider)
+    release_service = PostgresSoftwareReleaseService(
+        delivery=delivery, state_store=state_store, build_provider=read_provider)
 
     install_software_run_delivery_api(
         app, delivery=delivery, admin_authorizer=admin_authorizer,
         pr_lifecycle=pr_lifecycle, remediation_service=remediation_service,
-        merge_service=merge_service, prefix=prefix)
+        merge_service=merge_service, release_service=release_service,
+        prefix=prefix)
     runtime = SoftwareRunMergeRuntime(
         read_provider=read_provider, merge_provider=merge_provider,
         sync_manager=sync_manager, pr_lifecycle=pr_lifecycle,
-        merge_service=merge_service)
+        merge_service=merge_service, release_service=release_service)
     app.state.software_run_merge_runtime = runtime
+    app.state.software_release_service = release_service
     return runtime

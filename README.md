@@ -437,3 +437,17 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - 说明：`docs/LAB-005I-05_Runtime_自动发现与适配.md`。
 
 后续继续建设版本化 Runtime Adapter 和真实 CLI smoke tests。
+
+
+### LAB-005I-03B-03B2H1：Release Candidate & Provenance Manifest
+
+- `lab_app/agent/software_release.py`：从已合并的 SoftwareRun 创建不可变 Release Candidate。
+- GitHub Actions 只读查询验证构建 Run 的 repository、run ID、completed/success 和 merge commit SHA。
+- Artifact Manifest 固定制品 URI、SHA-256、大小和 media type；SBOM 支持 SPDX JSON / CycloneDX JSON。
+- Semantic Versioning、`v{version}` tag、版本唯一性、原子幂等与 tenant-scoped 查询。
+- 管理 API：`POST /api/admin/software-runs/{run_id}/release-candidates`、`GET /api/admin/release-candidates/{candidate_id}`。
+- 运行时复用独立 Read App，不给 Agent Node 发布或部署凭据。
+
+说明：H1 只验证制品清单声明和构建来源，不下载制品重新计算摘要，也不发布 GitHub Release。制品字节校验、SBOM/安全策略与独立发布审批由 H2 完成，GitHub Release/tag 发布由 H3 完成。
+
+详见 `docs/LAB-005I-03B-03B2H1_Release_Candidate与Provenance_Manifest.md`。

@@ -77,6 +77,19 @@ class GitHubAppProviderTests(unittest.TestCase):
         self.assertIn("page=1", transport.calls[0]["url"])
         self.assertIn("page=2", transport.calls[1]["url"])
 
+    def test_fetch_workflow_run_reads_remote_build_provenance(self):
+        transport = FakeTransport([(200, {
+            "id": 123, "status": "completed", "conclusion": "success",
+            "head_sha": "a" * 40,
+            "repository": {"full_name": "acme/project"},
+        })])
+        provider = GitHubAppReadProvider(
+            installation_token_provider=lambda: "token", transport=transport)
+        result = provider.fetch_workflow_run("acme/project", 123)
+        self.assertEqual(result["head_sha"], "a" * 40)
+        self.assertIn("/actions/runs/123", transport.calls[0]["url"])
+        self.assertEqual(transport.calls[0]["method"], "GET")
+
     def test_review_thread_comment_overflow_fails_closed(self):
         transport = FakeTransport([(
             200, {"data": {"repository": {"pullRequest": {"reviewThreads": {
