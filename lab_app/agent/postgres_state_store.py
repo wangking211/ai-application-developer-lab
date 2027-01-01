@@ -150,6 +150,52 @@ class PostgresStateStore:
             raise KeyError("state record not found")
         return row["payload_json"]
 
+    def claim_once(self, *, tenant_id: str, namespace: str,
+                   record_id: str, payload: dict[str, Any],
+                   idempotency_key: str) -> tuple[bool, dict]:
+        """Atomically create an immutable idempotency claim without overwriting a prior claim."""
+        tenant_id = self._validate(tenant_id, "tenant_id")
+        namespace = self._validate(namespace, "namespace")
+        record_id = self._validate(record_id, "record_id")
+        idempotency_key = self._validate(idempotency_key, "idempotency_key")
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("state payload exceeds 2 MiB")
+        with self._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT s.record_id,s.payload_json FROM idempotency_records i
+                    JOIN state_records s USING(tenant_id,namespace,record_id)
+                    WHERE i.tenant_id=%s AND i.namespace=%s AND i.idempotency_key=%s
+                    FOR UPDATE
+                """, (tenant_id, namespace, idempotency_key)).fetchone()
+                if row:
+                    return False, row["payload_json"] if isinstance(
+                        row["payload_json"], dict) else json.loads(row["payload_json"])
+                conn.execute("""
+                    INSERT INTO state_records(tenant_id,namespace,record_id,payload_json)
+                    VALUES(%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING
+                """, (tenant_id, namespace, record_id, encoded))
+                inserted = conn.execute("""
+                    INSERT INTO idempotency_records
+                    (tenant_id,namespace,idempotency_key,record_id)
+                    VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING
+                    RETURNING record_id
+                """, (tenant_id, namespace, idempotency_key, record_id)).fetchone()
+                if not inserted:
+                    existing = conn.execute("""
+                        SELECT s.payload_json FROM idempotency_records i
+                        JOIN state_records s USING(tenant_id,namespace,record_id)
+                        WHERE i.tenant_id=%s AND i.namespace=%s AND i.idempotency_key=%s
+                    """, (tenant_id, namespace, idempotency_key)).fetchone()
+                    if not existing:
+                        raise RuntimeError("idempotency claim could not be resolved")
+                    value = existing["payload_json"]
+                    return False, value if isinstance(value, dict) else json.loads(value)
+                return True, payload
+
     def get_by_idempotency_key(self, *, tenant_id: str, namespace: str,
                                idempotency_key: str) -> tuple[str, dict] | None:
         with self._connect() as conn:

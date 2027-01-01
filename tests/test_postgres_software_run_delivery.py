@@ -117,6 +117,21 @@ class SoftwareRunDeliveryTests(unittest.TestCase):
         return {"user_id": user, "tenant_id": self.tenant,
                 "roles": ["code_reviewer"]}
 
+    def test_postgres_claim_once_is_create_only_and_idempotent(self):
+        tenant = "claim-" + uuid.uuid4().hex
+        claimed, first = self.store.claim_once(
+            tenant_id=tenant, namespace="merge-test",
+            record_id="operation-1", payload={"status": "pending"},
+            idempotency_key="merge-once")
+        self.assertTrue(claimed)
+        self.assertEqual(first["status"], "pending")
+        claimed_again, existing = self.store.claim_once(
+            tenant_id=tenant, namespace="merge-test",
+            record_id="operation-1", payload={"status": "merged"},
+            idempotency_key="merge-once")
+        self.assertFalse(claimed_again)
+        self.assertEqual(existing["status"], "pending")
+
     def test_successful_integration_quality_gate_review_and_cleanup(self):
         prepared = self.prepare()
         self.assertEqual(prepared["status"], "ready_for_test")
@@ -152,6 +167,18 @@ class SoftwareRunDeliveryTests(unittest.TestCase):
             run = conn.execute("SELECT status FROM software_runs WHERE tenant_id=%s AND run_id=%s",
                                (self.tenant, self.run_id)).fetchone()
         self.assertEqual(run["status"], "pull_request_open")
+
+    def test_merged_integration_workspace_can_be_released_explicitly(self):
+        self.prepare()
+        with self.store._connect() as conn:
+            conn.execute("""
+                UPDATE software_run_integrations SET status='merged'
+                WHERE tenant_id=%s AND run_id=%s
+            """, (self.tenant, self.run_id))
+        released = self.delivery.release_integration_workspace(
+            tenant_id=self.tenant, run_id=self.run_id)
+        self.assertTrue(released["workspace_json"]["released"])
+        self.assertEqual(self.manager.released, [(self.tenant, "integration-ws")])
 
     def test_conflict_is_durable_and_blocks_quality_gate(self):
         self.outcome = {"status": "conflict", "conflicts": [{"paths": ["a.py", "a.py"]}],

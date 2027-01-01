@@ -1,7 +1,8 @@
 import json
 import unittest
 
-from lab_app.agent.github_app_provider import GitHubAPIError, GitHubAppReadProvider
+from lab_app.agent.github_app_provider import (GitHubAPIError, GitHubAppReadProvider,
+                                                   GitHubAppMergeProvider)
 
 
 class FakeTransport:
@@ -88,6 +89,36 @@ class GitHubAppProviderTests(unittest.TestCase):
             installation_token_provider=lambda: "token", transport=transport)
         with self.assertRaises(RuntimeError):
             provider.list_review_threads("acme/project", 2)
+
+    def test_merge_provider_uses_sha_guard_and_only_merge_endpoint(self):
+        transport = FakeTransport([(200, {
+            "merged": True, "sha": "b" * 40, "message": "Pull Request successfully merged"})])
+        provider = GitHubAppMergeProvider(
+            installation_token_provider=lambda: "merge-only-token",
+            transport=transport)
+        result = provider.merge_pull_request(
+            "acme/project", 12, expected_head_sha="a" * 40,
+            merge_method="squash")
+        self.assertTrue(result["merged"])
+        self.assertEqual(result["merge_commit_sha"], "b" * 40)
+        call = transport.calls[0]
+        self.assertEqual(call["method"], "PUT")
+        self.assertTrue(call["url"].endswith("/repos/acme/project/pulls/12/merge"))
+        self.assertEqual(call["body"], {"sha": "a" * 40, "merge_method": "squash"})
+        self.assertEqual(call["headers"]["Authorization"], "Bearer merge-only-token")
+
+    def test_merge_provider_rejects_invalid_sha_and_method_before_network(self):
+        transport = FakeTransport([])
+        provider = GitHubAppMergeProvider(
+            installation_token_provider=lambda: "token", transport=transport)
+        with self.assertRaises(ValueError):
+            provider.merge_pull_request(
+                "acme/project", 12, expected_head_sha="short")
+        with self.assertRaises(ValueError):
+            provider.merge_pull_request(
+                "acme/project", 12, expected_head_sha="a" * 40,
+                merge_method="auto")
+        self.assertEqual(transport.calls, [])
 
     def test_rejects_bad_repo_and_sha_before_network(self):
         transport = FakeTransport([])

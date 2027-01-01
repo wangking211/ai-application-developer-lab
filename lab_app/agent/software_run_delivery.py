@@ -509,7 +509,7 @@ class PostgresSoftwareRunDelivery:
                 if row is None:
                     raise KeyError("SoftwareRun integration not found")
                 item = dict(row)
-                if item["status"] not in ("pull_request_open", "rejected"):
+                if item["status"] not in ("pull_request_open", "rejected", "merged"):
                     raise PermissionError("integration workspace is retained until a PR is opened or delivery is rejected")
                 workspace = item["workspace_json"]
                 if workspace and workspace.get("workspace_id"):

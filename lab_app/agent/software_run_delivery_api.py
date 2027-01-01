@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from typing import Literal
 
 
 class _ScopedRequest(BaseModel):
@@ -32,9 +33,15 @@ class ReviewFeedbackDecisionRequest(_ScopedRequest):
     comment: str = Field(default="", max_length=4000)
 
 
+class MergeRequest(_ScopedRequest):
+    confirm_merge: StrictBool
+    reason: str = Field(min_length=1, max_length=1000)
+    merge_method: Literal["squash", "merge", "rebase"] = "squash"
+
+
 def install_software_run_delivery_api(app: FastAPI, *, delivery,
                                       admin_authorizer, pr_lifecycle=None,
-                                      remediation_service=None,
+                                      remediation_service=None, merge_service=None,
                                       prefix: str = "/api") -> None:
     """Mount operator actions; no Agent Node credential can invoke these routes."""
     router = APIRouter(prefix=prefix)
@@ -158,6 +165,27 @@ def install_software_run_delivery_api(app: FastAPI, *, delivery,
                 reviewer=principal, approved=request.approved,
                 comment=request.comment)
         return invoke(decide)
+
+    @router.post("/admin/software-runs/{run_id}/delivery/merge")
+    def merge(run_id: str, request: MergeRequest,
+              principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if merge_service is None:
+            raise HTTPException(status_code=503, detail="PR merge service is not configured")
+        return invoke(lambda: merge_service.approve_and_merge(
+            tenant_id=request.tenant_id, run_id=run_id, reviewer=principal,
+            confirm_merge=request.confirm_merge, reason=request.reason,
+            merge_method=request.merge_method))
+
+    @router.post("/admin/software-runs/{run_id}/delivery/merge/{merge_id}/reconcile")
+    def reconcile_merge(run_id: str, merge_id: str, tenant_id: str,
+                        principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        if merge_service is None:
+            raise HTTPException(status_code=503, detail="PR merge service is not configured")
+        return invoke(lambda: merge_service.reconcile(
+            tenant_id=tenant_id, run_id=run_id, merge_id=merge_id,
+            reviewer=principal))
 
     @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")
     def release(run_id: str, request: ReleaseRequest,

@@ -172,3 +172,40 @@ class GitHubAppReadProvider:
         return self._request(
             f"{self.api_root}/repos/{repository}/branches/{quote(branch, safe='')}/protection")
 
+
+
+
+class GitHubAppMergeProvider(GitHubAppReadProvider):
+    """Dedicated least-privilege adapter for an explicitly approved PR merge.
+
+    Configure this installation-token supplier with pull_requests:write only
+    for repositories in scope. Agent Nodes must never receive this adapter.
+    All other write operations (push, review dismissal, deployment) are absent.
+    """
+
+    def merge_pull_request(self, repository: str, pr_number: int, *,
+                           expected_head_sha: str,
+                           merge_method: str = "squash") -> dict:
+        repository = self._repository(repository)
+        if type(pr_number) is not int or pr_number < 1:
+            raise ValueError("pr_number must be positive")
+        if not isinstance(expected_head_sha, str) or not re.fullmatch(
+                r"[0-9a-f]{40}", expected_head_sha):
+            raise ValueError("expected_head_sha must be a full lowercase SHA")
+        if merge_method not in {"squash", "merge", "rebase"}:
+            raise ValueError("merge_method is not supported")
+        result = self._request(
+            f"{self.api_root}/repos/{repository}/pulls/{pr_number}/merge",
+            method="PUT",
+            payload={"sha": expected_head_sha, "merge_method": merge_method},
+        )
+        if not isinstance(result, dict) or result.get("merged") is not True:
+            raise RuntimeError("GitHub did not confirm that the pull request was merged")
+        merge_sha = result.get("sha")
+        if not isinstance(merge_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", merge_sha):
+            raise RuntimeError("GitHub merge response omitted a verifiable merge SHA")
+        return {
+            "merged": True, "merge_commit_sha": merge_sha,
+            "message": str(result.get("message") or "")[:500],
+            "merge_method": merge_method,
+        }

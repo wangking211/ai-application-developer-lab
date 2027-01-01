@@ -117,6 +117,38 @@ class SQLiteStateStore:
             raise KeyError("state record not found")
         return json.loads(row["payload_json"])
 
+    def claim_once(self, *, tenant_id: str, namespace: str,
+                   record_id: str, payload: dict[str, Any],
+                   idempotency_key: str) -> tuple[bool, dict]:
+        """Atomically create an immutable idempotency claim without overwriting a prior claim."""
+        tenant_id = self._validate(tenant_id, "tenant_id")
+        namespace = self._validate(namespace, "namespace")
+        record_id = self._validate(record_id, "record_id")
+        idempotency_key = self._validate(idempotency_key, "idempotency_key")
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("state payload exceeds 2 MiB")
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""
+                SELECT s.payload_json FROM idempotency_records i
+                JOIN state_records s USING(tenant_id,namespace,record_id)
+                WHERE i.tenant_id=? AND i.namespace=? AND i.idempotency_key=?
+            """, (tenant_id, namespace, idempotency_key)).fetchone()
+            if row:
+                return False, json.loads(row["payload_json"])
+            db.execute("""
+                INSERT INTO state_records(tenant_id,namespace,record_id,payload_json)
+                VALUES(?,?,?,?)
+            """, (tenant_id, namespace, record_id, encoded))
+            db.execute("""
+                INSERT INTO idempotency_records
+                (tenant_id,namespace,idempotency_key,record_id) VALUES(?,?,?,?)
+            """, (tenant_id, namespace, idempotency_key, record_id))
+            return True, payload
+
     def get_by_idempotency_key(self, *, tenant_id: str, namespace: str,
                                idempotency_key: str) -> tuple[str, dict] | None:
         with self._lock, self._connect() as db:

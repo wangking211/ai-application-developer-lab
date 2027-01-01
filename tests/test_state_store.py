@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from lab_app.agent.state_store import SQLiteStateStore
@@ -56,6 +57,36 @@ class SQLiteStateStoreTests(unittest.TestCase):
             self.store.get(tenant_id="tenant-a", namespace="reviews", record_id="r1"),
             {"status": "approved"},
         )
+
+    def test_claim_once_never_overwrites_existing_operation(self):
+        claimed, first = self.store.claim_once(
+            tenant_id="tenant-a", namespace="merge",
+            record_id="operation-1", payload={"status": "pending"},
+            idempotency_key="merge-head-a")
+        self.assertTrue(claimed)
+        self.assertEqual(first["status"], "pending")
+        claimed_again, existing = self.store.claim_once(
+            tenant_id="tenant-a", namespace="merge",
+            record_id="operation-1", payload={"status": "merged"},
+            idempotency_key="merge-head-a")
+        self.assertFalse(claimed_again)
+        self.assertEqual(existing["status"], "pending")
+        self.store.put(tenant_id="tenant-a", namespace="merge",
+                       record_id="operation-1", payload={"status": "merged"})
+        self.assertEqual(self.store.get(
+            tenant_id="tenant-a", namespace="merge",
+            record_id="operation-1")["status"], "merged")
+
+    def test_concurrent_claim_once_has_exactly_one_winner(self):
+        def claim(index):
+            return self.store.claim_once(
+                tenant_id="tenant-a", namespace="merge",
+                record_id="operation-concurrent",
+                payload={"winner": index},
+                idempotency_key="merge-concurrent")[0]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(claim, range(8)))
+        self.assertEqual(sum(bool(x) for x in results), 1)
 
     def test_rejects_invalid_payload_and_oversized_record(self):
         with self.assertRaises(ValueError):
