@@ -470,3 +470,13 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 已完成 H3 设计：使用独立 Release App 创建并核验 Git tag / GitHub Release；tag 必须指向精确 merge commit；发布操作先持久化幂等声明；超时后先进行只读 reconciliation，不移动或覆盖已有 tag。Release App 与 Merge App 分权，H3 不包含部署。
 
 设计文档：`docs/LAB-005I-03B-03B2H3_GitHub_Release_Publishing与Reconciliation.md`。实现拆分为 H3A Provider、H3B 发布服务、H3C 恢复机制、H3D 管理 API/UI。
+
+
+### LAB-005I-03B-03B2H3A：GitHub Release App Provider
+
+- 新增 `GitHubAppReleaseProvider`：只允许创建 lightweight tag 和 GitHub Release；读取 tag/release 用于核验。
+- 使用独立 Release App installation token supplier，与 Read App / Merge App 严格分离。
+- tag 创建必须绑定完整 merge commit SHA；校验 GitHub 返回的 ref、object type 和 SHA。
+- Release 创建校验 tag、release ID、draft/prerelease 和 canonical URL；不上传二进制资产、不部署。
+- runtime 可选注入 Release App，兼容未配置 Release App 的既有环境；不向 Agent Node 暴露凭据。
+- 详见 `docs/LAB-005I-03B-03B2H3A_GitHub_Release_App_Provider.md`。

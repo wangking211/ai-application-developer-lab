@@ -58,10 +58,12 @@ class SoftwareRunMergeRuntimeTests(unittest.TestCase):
         self.delivery = FakeDelivery()
         self.read_tokens = lambda: "read-installation-token"
         self.merge_tokens = lambda: "merge-installation-token"
+        self.release_tokens = lambda: "release-installation-token"
         self.runtime = install_software_run_merge_runtime(
             self.app, delivery=self.delivery, state_store=self.state,
             read_installation_token_provider=self.read_tokens,
             merge_installation_token_provider=self.merge_tokens,
+            release_installation_token_provider=self.release_tokens,
             admin_authorizer=lambda: {
                 "user_id": "tenant-admin", "tenant_id": "tenant-a",
                 "tenant_ids": ["tenant-a"], "roles": ["admin"],
@@ -75,6 +77,12 @@ class SoftwareRunMergeRuntimeTests(unittest.TestCase):
         self.assertIsNot(self.runtime.read_provider, self.runtime.merge_provider)
         self.assertIsNot(self.runtime.read_provider._token_provider,
                          self.runtime.merge_provider._token_provider)
+        self.assertIsNotNone(self.runtime.release_provider)
+        self.assertIsNot(self.runtime.release_provider, self.runtime.merge_provider)
+        self.assertIsNot(self.runtime.release_provider._token_provider,
+                         self.runtime.merge_provider._token_provider)
+        self.assertIs(self.app.state.github_app_release_provider,
+                      self.runtime.release_provider)
         self.assertIs(self.app.state.software_run_merge_runtime, self.runtime)
         self.assertIs(self.app.state.software_release_service, self.runtime.release_service)
 
@@ -155,6 +163,26 @@ class SoftwareRunMergeRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(runtime.release_governance_service)
         self.assertIs(app.state.software_release_governance_service,
                       runtime.release_governance_service)
+
+    def test_release_token_provider_must_be_distinct_from_read_and_merge(self):
+        app = FastAPI()
+        with self.assertRaises(ValueError):
+            install_software_run_merge_runtime(
+                app, delivery=self.delivery, state_store=self.state,
+                read_installation_token_provider=self.read_tokens,
+                merge_installation_token_provider=self.merge_tokens,
+                release_installation_token_provider=self.merge_tokens,
+                admin_authorizer=lambda: {"user_id": "admin", "is_platform_admin": True})
+
+    def test_release_provider_is_optional_for_existing_runtime_installations(self):
+        app = FastAPI()
+        runtime = install_software_run_merge_runtime(
+            app, delivery=self.delivery, state_store=self.state,
+            read_installation_token_provider=self.read_tokens,
+            merge_installation_token_provider=self.merge_tokens,
+            admin_authorizer=lambda: {"user_id": "admin", "is_platform_admin": True})
+        self.assertIsNone(runtime.release_provider)
+        self.assertIsNone(app.state.github_app_release_provider)
 
     def test_same_token_provider_callable_is_rejected(self):
         app = FastAPI()

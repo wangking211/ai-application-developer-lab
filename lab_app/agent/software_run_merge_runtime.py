@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from lab_app.agent.github_app_provider import (
     GitHubAppMergeProvider,
     GitHubAppReadProvider,
+    GitHubAppReleaseProvider,
 )
 from lab_app.agent.github_pr_lifecycle import SoftwareRunPRLifecycle
 from lab_app.agent.github_pr_merge import SoftwareRunPRMergeService
@@ -32,6 +33,7 @@ class SoftwareRunMergeRuntime:
     merge_service: SoftwareRunPRMergeService
     release_service: PostgresSoftwareReleaseService
     release_governance_service: SoftwareReleaseGovernanceService | None
+    release_provider: GitHubAppReleaseProvider | None
 
 
 def install_software_run_merge_runtime(
@@ -41,6 +43,7 @@ def install_software_run_merge_runtime(
     read_installation_token_provider: Callable[[], str],
     merge_installation_token_provider: Callable[[], str],
     admin_authorizer,
+    release_installation_token_provider: Callable[[], str] | None = None,
     remediation_service=None,
     required_statuses_resolver=None,
     artifact_verifier=None,
@@ -61,6 +64,12 @@ def install_software_run_merge_runtime(
         raise ValueError("merge_installation_token_provider is required")
     if read_installation_token_provider is merge_installation_token_provider:
         raise ValueError("read and merge token providers must be separate callables")
+    if release_installation_token_provider is not None:
+        if not callable(release_installation_token_provider):
+            raise ValueError("release_installation_token_provider must be callable")
+        if release_installation_token_provider in (
+                read_installation_token_provider, merge_installation_token_provider):
+            raise ValueError("read, merge and release token providers must be separate callables")
     if not callable(admin_authorizer):
         raise ValueError("host admin_authorizer dependency is required")
     if not callable(getattr(delivery, "get_integration", None)):
@@ -77,6 +86,11 @@ def install_software_run_merge_runtime(
     # This provider has one write method only: the guarded GitHub PR merge.
     merge_provider = GitHubAppMergeProvider(
         installation_token_provider=merge_installation_token_provider)
+    release_provider = (
+        GitHubAppReleaseProvider(
+            installation_token_provider=release_installation_token_provider)
+        if release_installation_token_provider is not None else None
+    )
     sync_manager = GitHubPullRequestSyncManager(
         provider=read_provider, state_store=state_store)
     pr_lifecycle = SoftwareRunPRLifecycle(
@@ -113,8 +127,10 @@ def install_software_run_merge_runtime(
         read_provider=read_provider, merge_provider=merge_provider,
         sync_manager=sync_manager, pr_lifecycle=pr_lifecycle,
         merge_service=merge_service, release_service=release_service,
-        release_governance_service=release_governance_service)
+        release_governance_service=release_governance_service,
+        release_provider=release_provider)
     app.state.software_run_merge_runtime = runtime
     app.state.software_release_service = release_service
     app.state.software_release_governance_service = release_governance_service
+    app.state.github_app_release_provider = release_provider
     return runtime

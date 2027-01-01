@@ -186,6 +186,147 @@ class GitHubAppReadProvider:
 
 
 
+class GitHubAppReleaseProvider(GitHubAppReadProvider):
+    """Dedicated GitHub Release App adapter.
+
+    Its only write operations create a lightweight tag ref and a GitHub
+    Release. It deliberately exposes no update, delete, push, merge, workflow,
+    deployment or repository-administration operation. Configure its token
+    supplier from a separately permissioned Release App installation.
+    """
+
+    TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+    SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+    @classmethod
+    def _tag_name(cls, tag_name: str) -> str:
+        if (not isinstance(tag_name, str) or not cls.TAG_RE.fullmatch(tag_name)
+                or tag_name in {".", ".."} or ".." in tag_name
+                or tag_name.endswith(".") or tag_name.endswith(".lock")
+                or "@{" in tag_name):
+            raise ValueError("tag_name is not a safe immutable release tag")
+        return tag_name
+
+    @classmethod
+    def _target_sha(cls, target_commit_sha: str) -> str:
+        if not isinstance(target_commit_sha, str) or not cls.SHA_RE.fullmatch(target_commit_sha):
+            raise ValueError("target_commit_sha must be a full lowercase 40-character SHA")
+        return target_commit_sha
+
+    @staticmethod
+    def _not_found_as_none(call):
+        try:
+            return call()
+        except GitHubAPIError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def get_tag_ref(self, repository: str, tag_name: str) -> dict | None:
+        repository = self._repository(repository)
+        tag_name = self._tag_name(tag_name)
+        from urllib.parse import quote
+        data = self._not_found_as_none(lambda: self._request(
+            f"{self.api_root}/repos/{repository}/git/ref/tags/{quote(tag_name, safe='')}"))
+        if data is None:
+            return None
+        if not isinstance(data, dict):
+            raise RuntimeError("GitHub tag ref response is invalid")
+        obj = data.get("object") or {}
+        if not isinstance(obj, dict):
+            raise RuntimeError("GitHub tag object response is invalid")
+        return {
+            "ref": data.get("ref"),
+            "object_type": obj.get("type"),
+            "object_sha": obj.get("sha"),
+            "url": data.get("url"),
+        }
+
+    def create_tag_ref(self, repository: str, tag_name: str,
+                       target_commit_sha: str) -> dict:
+        repository = self._repository(repository)
+        tag_name = self._tag_name(tag_name)
+        target_commit_sha = self._target_sha(target_commit_sha)
+        result = self._request(
+            f"{self.api_root}/repos/{repository}/git/refs",
+            method="POST",
+            payload={"ref": f"refs/tags/{tag_name}", "sha": target_commit_sha},
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError("GitHub create-tag response is invalid")
+        obj = result.get("object") or {}
+        if (result.get("ref") != f"refs/tags/{tag_name}"
+                or not isinstance(obj, dict)
+                or obj.get("type") != "commit"
+                or obj.get("sha") != target_commit_sha):
+            raise RuntimeError("GitHub did not confirm the requested lightweight tag target")
+        return {
+            "ref": result["ref"], "object_type": obj["type"],
+            "object_sha": obj["sha"], "url": result.get("url"),
+        }
+
+    def get_release_by_tag(self, repository: str, tag_name: str) -> dict | None:
+        repository = self._repository(repository)
+        tag_name = self._tag_name(tag_name)
+        from urllib.parse import quote
+        data = self._not_found_as_none(lambda: self._request(
+            f"{self.api_root}/repos/{repository}/releases/tags/{quote(tag_name, safe='')}"))
+        if data is None:
+            return None
+        if not isinstance(data, dict):
+            raise RuntimeError("GitHub release response is invalid")
+        return self._release_snapshot(data)
+
+    @staticmethod
+    def _release_snapshot(data: dict) -> dict:
+        return {
+            "id": data.get("id"),
+            "tag_name": data.get("tag_name"),
+            "name": data.get("name"),
+            "html_url": data.get("html_url"),
+            "draft": data.get("draft"),
+            "prerelease": data.get("prerelease"),
+            "target_commitish": data.get("target_commitish"),
+        }
+
+    def create_release(self, repository: str, tag_name: str, *,
+                       target_commit_sha: str, name: str, body: str,
+                       prerelease: bool) -> dict:
+        repository = self._repository(repository)
+        tag_name = self._tag_name(tag_name)
+        target_commit_sha = self._target_sha(target_commit_sha)
+        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+            raise ValueError("release name must contain 1 to 200 characters")
+        if not isinstance(body, str) or not body.strip() or len(body) > 125000:
+            raise ValueError("release body must contain 1 to 125000 characters")
+        if type(prerelease) is not bool:
+            raise ValueError("prerelease must be a boolean")
+        data = self._request(
+            f"{self.api_root}/repos/{repository}/releases",
+            method="POST",
+            payload={
+                "tag_name": tag_name,
+                "target_commitish": target_commit_sha,
+                "name": name.strip(),
+                "body": body,
+                "draft": False,
+                "prerelease": prerelease,
+                "generate_release_notes": False,
+            },
+        )
+        if not isinstance(data, dict):
+            raise RuntimeError("GitHub create-release response is invalid")
+        snapshot = self._release_snapshot(data)
+        if (type(snapshot["id"]) is not int or snapshot["id"] < 1
+                or snapshot["tag_name"] != tag_name
+                or snapshot["draft"] is not False
+                or snapshot["prerelease"] is not prerelease
+                or not isinstance(snapshot["html_url"], str)
+                or not snapshot["html_url"].startswith("https://github.com/")):
+            raise RuntimeError("GitHub did not confirm the requested release metadata")
+        return snapshot
+
+
 class GitHubAppMergeProvider(GitHubAppReadProvider):
     """Dedicated least-privilege adapter for an explicitly approved PR merge.
 

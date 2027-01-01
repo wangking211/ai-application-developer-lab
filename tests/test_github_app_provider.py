@@ -2,7 +2,7 @@ import json
 import unittest
 
 from lab_app.agent.github_app_provider import (GitHubAPIError, GitHubAppReadProvider,
-                                                   GitHubAppMergeProvider)
+                                                   GitHubAppMergeProvider, GitHubAppReleaseProvider)
 
 
 class FakeTransport:
@@ -131,6 +131,86 @@ class GitHubAppProviderTests(unittest.TestCase):
             provider.merge_pull_request(
                 "acme/project", 12, expected_head_sha="a" * 40,
                 merge_method="auto")
+        self.assertEqual(transport.calls, [])
+
+    def test_release_provider_creates_lightweight_tag_and_release_with_release_app_token(self):
+        target = "a" * 40
+        transport = FakeTransport([
+            (201, {"ref": "refs/tags/v1.2.3",
+                   "object": {"type": "commit", "sha": target},
+                   "url": "https://api.github.com/repos/acme/project/git/refs/tags/v1.2.3"}),
+            (201, {"id": 77, "tag_name": "v1.2.3", "name": "v1.2.3",
+                   "html_url": "https://github.com/acme/project/releases/tag/v1.2.3",
+                   "draft": False, "prerelease": False, "target_commitish": target}),
+        ])
+        provider = GitHubAppReleaseProvider(
+            installation_token_provider=lambda: "release-only-token",
+            transport=transport)
+        tag = provider.create_tag_ref("acme/project", "v1.2.3", target)
+        release = provider.create_release(
+            "acme/project", "v1.2.3", target_commit_sha=target,
+            name="v1.2.3", body="Release notes", prerelease=False)
+        self.assertEqual(tag["object_sha"], target)
+        self.assertEqual(release["id"], 77)
+        self.assertEqual(transport.calls[0]["method"], "POST")
+        self.assertEqual(transport.calls[0]["body"], {
+            "ref": "refs/tags/v1.2.3", "sha": target})
+        self.assertEqual(transport.calls[1]["method"], "POST")
+        self.assertEqual(transport.calls[1]["body"]["target_commitish"], target)
+        self.assertEqual(transport.calls[1]["body"]["prerelease"], False)
+        self.assertEqual(transport.calls[0]["headers"]["Authorization"],
+                         "Bearer release-only-token")
+
+    def test_release_provider_reads_existing_tag_and_release(self):
+        target = "b" * 40
+        transport = FakeTransport([
+            (200, {"ref": "refs/tags/v2.0.0",
+                   "object": {"type": "commit", "sha": target}}),
+            (200, {"id": 88, "tag_name": "v2.0.0", "name": "v2.0.0",
+                   "html_url": "https://github.com/acme/project/releases/tag/v2.0.0",
+                   "draft": False, "prerelease": True, "target_commitish": target}),
+        ])
+        provider = GitHubAppReleaseProvider(
+            installation_token_provider=lambda: "token", transport=transport)
+        tag = provider.get_tag_ref("acme/project", "v2.0.0")
+        release = provider.get_release_by_tag("acme/project", "v2.0.0")
+        self.assertEqual(tag["object_sha"], target)
+        self.assertTrue(release["prerelease"])
+        self.assertIn("/git/ref/tags/v2.0.0", transport.calls[0]["url"])
+        self.assertIn("/releases/tags/v2.0.0", transport.calls[1]["url"])
+
+    def test_release_provider_maps_missing_tag_and_release_to_none(self):
+        transport = FakeTransport([
+            (404, {"message": "Not Found"}),
+            (404, {"message": "Not Found"}),
+        ])
+        provider = GitHubAppReleaseProvider(
+            installation_token_provider=lambda: "token", transport=transport)
+        self.assertIsNone(provider.get_tag_ref("acme/project", "v1.0.0"))
+        self.assertIsNone(provider.get_release_by_tag("acme/project", "v1.0.0"))
+
+    def test_release_provider_rejects_mismatched_tag_creation_response(self):
+        transport = FakeTransport([
+            (201, {"ref": "refs/tags/v1.0.0",
+                   "object": {"type": "commit", "sha": "b" * 40}}),
+        ])
+        provider = GitHubAppReleaseProvider(
+            installation_token_provider=lambda: "token", transport=transport)
+        with self.assertRaisesRegex(RuntimeError, "lightweight tag target"):
+            provider.create_tag_ref("acme/project", "v1.0.0", "a" * 40)
+
+    def test_release_provider_rejects_invalid_inputs_before_network(self):
+        transport = FakeTransport([])
+        provider = GitHubAppReleaseProvider(
+            installation_token_provider=lambda: "token", transport=transport)
+        with self.assertRaises(ValueError):
+            provider.create_tag_ref("acme/project", "../v1.0.0", "a" * 40)
+        with self.assertRaises(ValueError):
+            provider.create_tag_ref("acme/project", "v1.0.0", "short")
+        with self.assertRaises(ValueError):
+            provider.create_release(
+                "acme/project", "v1.0.0", target_commit_sha="a" * 40,
+                name="release", body="notes", prerelease="false")
         self.assertEqual(transport.calls, [])
 
     def test_rejects_bad_repo_and_sha_before_network(self):
