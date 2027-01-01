@@ -186,6 +186,17 @@ class PostgresSoftwareReleaseService:
             raise PermissionError("merge approval provenance is incomplete")
 
         project_id = _required_text(integration.get("project_id"), "project_id", 256)
+        requester_id = _required_text(integration.get("requester_id"), "requester_id", 256)
+        code_review = integration.get("review")
+        if (not isinstance(code_review, dict)
+                or code_review.get("decision") != "approved"):
+            raise PermissionError("an independently approved code review is required")
+        code_reviewer_id = _required_text(
+            code_review.get("reviewer_id"), "code_reviewer_id", 256)
+        merge_approver_id = _required_text(
+            receipt.get("merged_by"), "merge_approver_id", 256)
+        if len({requester_id, code_reviewer_id, merge_approver_id}) != 3:
+            raise PermissionError("requester, code reviewer and merge approver must be distinct")
         build = self._validate_build(
             build_provenance, repository=repository, merge_sha=merge_sha)
         remote_build = self.build_provider.fetch_workflow_run(
@@ -222,6 +233,11 @@ class PostgresSoftwareReleaseService:
             "channel": channel,
             "tag_name": tag_name,
             "state": "candidate",
+            "separation_of_duties": {
+                "requester_id": requester_id,
+                "code_reviewer_id": code_reviewer_id,
+                "merge_approver_id": merge_approver_id,
+            },
             "source": {
                 "provider": "github",
                 "repository": repository,

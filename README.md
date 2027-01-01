@@ -451,3 +451,15 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 说明：H1 只验证制品清单声明和构建来源，不下载制品重新计算摘要，也不发布 GitHub Release。制品字节校验、SBOM/安全策略与独立发布审批由 H2 完成，GitHub Release/tag 发布由 H3 完成。
 
 详见 `docs/LAB-005I-03B-03B2H1_Release_Candidate与Provenance_Manifest.md`。
+
+
+### LAB-005I-03B-03B2H2：制品验证与独立发布审批
+
+- `lab_app/agent/software_release_governance.py`：验证 Artifact/SBOM 实际摘要与大小、SBOM 结构和安全/许可证策略。
+- 每次验证写入独立不可变记录；失败记录保留，重试创建新 verification_id。
+- 独立 `release_approver` 审批，必须不同于 SoftwareRun requester、code reviewer 和 merge approver。
+- 审批绑定 candidate fingerprint 和 passed verification，原子幂等，不可覆盖。
+- Host runtime 通过 artifact_verifier、sbom_validator、release_policy_evaluator 三个可信适配器注入；未配置时接口 fail-closed 返回 503。
+- API：`POST /api/admin/release-candidates/{id}/verify`、`GET /api/admin/release-verifications/{id}`、`POST /api/admin/release-candidates/{id}/approve`。
+
+详见 `docs/LAB-005I-03B-03B2H2_Artifact_Verification与Independent_Release_Approval.md`。本阶段不发布 GitHub Release、不部署。

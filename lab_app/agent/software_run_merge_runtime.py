@@ -20,6 +20,7 @@ from lab_app.agent.github_pr_merge import SoftwareRunPRMergeService
 from lab_app.agent.github_sync import GitHubPullRequestSyncManager
 from lab_app.agent.software_run_delivery_api import install_software_run_delivery_api
 from lab_app.agent.software_release import PostgresSoftwareReleaseService
+from lab_app.agent.software_release_governance import SoftwareReleaseGovernanceService
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class SoftwareRunMergeRuntime:
     pr_lifecycle: SoftwareRunPRLifecycle
     merge_service: SoftwareRunPRMergeService
     release_service: PostgresSoftwareReleaseService
+    release_governance_service: SoftwareReleaseGovernanceService | None
 
 
 def install_software_run_merge_runtime(
@@ -41,6 +43,9 @@ def install_software_run_merge_runtime(
     admin_authorizer,
     remediation_service=None,
     required_statuses_resolver=None,
+    artifact_verifier=None,
+    sbom_validator=None,
+    release_policy_evaluator=None,
     prefix: str = "/api",
 ) -> SoftwareRunMergeRuntime:
     """Build and mount the complete PR lifecycle + human merge API.
@@ -83,16 +88,33 @@ def install_software_run_merge_runtime(
         read_provider=read_provider)
     release_service = PostgresSoftwareReleaseService(
         delivery=delivery, state_store=state_store, build_provider=read_provider)
+    governance_adapters = (artifact_verifier, sbom_validator, release_policy_evaluator)
+    if any(item is not None for item in governance_adapters) and not all(
+            callable(getattr(adapter, method, None)) for adapter, method in (
+                (artifact_verifier, "verify"),
+                (sbom_validator, "validate"),
+                (release_policy_evaluator, "evaluate"))):
+        raise ValueError("artifact_verifier, sbom_validator and release_policy_evaluator must be configured together")
+    release_governance_service = None
+    if all(item is not None for item in governance_adapters):
+        release_governance_service = SoftwareReleaseGovernanceService(
+            candidate_service=release_service, state_store=state_store,
+            artifact_verifier=artifact_verifier,
+            sbom_validator=sbom_validator,
+            policy_evaluator=release_policy_evaluator)
 
     install_software_run_delivery_api(
         app, delivery=delivery, admin_authorizer=admin_authorizer,
         pr_lifecycle=pr_lifecycle, remediation_service=remediation_service,
         merge_service=merge_service, release_service=release_service,
+        release_governance_service=release_governance_service,
         prefix=prefix)
     runtime = SoftwareRunMergeRuntime(
         read_provider=read_provider, merge_provider=merge_provider,
         sync_manager=sync_manager, pr_lifecycle=pr_lifecycle,
-        merge_service=merge_service, release_service=release_service)
+        merge_service=merge_service, release_service=release_service,
+        release_governance_service=release_governance_service)
     app.state.software_run_merge_runtime = runtime
     app.state.software_release_service = release_service
+    app.state.software_release_governance_service = release_governance_service
     return runtime

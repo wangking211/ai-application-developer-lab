@@ -34,6 +34,21 @@ class FakeDelivery:
         }
 
 
+class FakeArtifactVerifier:
+    def verify(self, **kwargs):
+        return {"sha256": kwargs["expected_sha256"], "size_bytes": kwargs.get("expected_size_bytes") or 10}
+
+
+class FakeSBOMValidator:
+    def validate(self, **kwargs):
+        return {"valid": True, "package_count": 1}
+
+
+class FakeReleasePolicy:
+    def evaluate(self, **kwargs):
+        return {"passed": True, "policy_version": "test-v1", "findings": []}
+
+
 @unittest.skipUnless(FASTAPI_AVAILABLE, "FastAPI optional dependency is not installed")
 class SoftwareRunMergeRuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -109,6 +124,37 @@ class SoftwareRunMergeRuntimeTests(unittest.TestCase):
             })
         self.assertEqual(response.status_code, 403)
         self.assertIn("merged SoftwareRun", response.json()["detail"])
+
+    def test_release_verification_route_requires_trusted_adapters(self):
+        response = self.client.post(
+            "/api/admin/release-candidates/rc-123/verify",
+            json={"tenant_id": "tenant-a"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("adapters", response.json()["detail"])
+
+    def test_governance_adapters_must_be_configured_as_a_complete_set(self):
+        app = FastAPI()
+        with self.assertRaises(ValueError):
+            install_software_run_merge_runtime(
+                app, delivery=self.delivery, state_store=self.state,
+                read_installation_token_provider=self.read_tokens,
+                merge_installation_token_provider=self.merge_tokens,
+                admin_authorizer=lambda: {"user_id": "admin", "is_platform_admin": True},
+                artifact_verifier=FakeArtifactVerifier())
+
+    def test_governance_service_is_wired_when_all_adapters_are_injected(self):
+        app = FastAPI()
+        runtime = install_software_run_merge_runtime(
+            app, delivery=self.delivery, state_store=self.state,
+            read_installation_token_provider=self.read_tokens,
+            merge_installation_token_provider=self.merge_tokens,
+            admin_authorizer=lambda: {"user_id": "admin", "is_platform_admin": True},
+            artifact_verifier=FakeArtifactVerifier(),
+            sbom_validator=FakeSBOMValidator(),
+            release_policy_evaluator=FakeReleasePolicy())
+        self.assertIsNotNone(runtime.release_governance_service)
+        self.assertIs(app.state.software_release_governance_service,
+                      runtime.release_governance_service)
 
     def test_same_token_provider_callable_is_rejected(self):
         app = FastAPI()

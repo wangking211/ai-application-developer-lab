@@ -75,10 +75,21 @@ class ReleaseCandidateRequest(_ScopedRequest):
     release_notes: str = Field(min_length=1, max_length=20000)
 
 
+class ReleaseVerificationRequest(_ScopedRequest):
+    pass
+
+
+class ReleaseApprovalRequest(_ScopedRequest):
+    verification_id: str = Field(min_length=1, max_length=256)
+    confirm_approval: StrictBool
+    reason: str = Field(min_length=1, max_length=1000)
+
+
 def install_software_run_delivery_api(app: FastAPI, *, delivery,
                                       admin_authorizer, pr_lifecycle=None,
                                       remediation_service=None, merge_service=None,
                                       release_service=None,
+                                      release_governance_service=None,
                                       prefix: str = "/api") -> None:
     """Mount tenant-scoped operator actions; Agent Nodes cannot approve or publish releases."""
     router = APIRouter(prefix=prefix)
@@ -245,6 +256,44 @@ def install_software_run_delivery_api(app: FastAPI, *, delivery,
         if release_service is None:
             raise HTTPException(status_code=503, detail="release candidate service is not configured")
         return invoke(lambda: release_service.get_candidate(
+            tenant_id=tenant_id, candidate_id=candidate_id))
+
+    @router.post("/admin/release-candidates/{candidate_id}/verify")
+    def verify_release_candidate(candidate_id: str, request: ReleaseVerificationRequest,
+                                 principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if release_governance_service is None:
+            raise HTTPException(status_code=503, detail="release verification adapters are not configured")
+        return invoke(lambda: release_governance_service.verify_candidate(
+            tenant_id=request.tenant_id, candidate_id=candidate_id))
+
+    @router.get("/admin/release-verifications/{verification_id}")
+    def get_release_verification(verification_id: str, tenant_id: str,
+                                 principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        if release_governance_service is None:
+            raise HTTPException(status_code=503, detail="release verification adapters are not configured")
+        return invoke(lambda: release_governance_service.get_verification(
+            tenant_id=tenant_id, verification_id=verification_id))
+
+    @router.post("/admin/release-candidates/{candidate_id}/approve")
+    def approve_release_candidate(candidate_id: str, request: ReleaseApprovalRequest,
+                                  principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if release_governance_service is None:
+            raise HTTPException(status_code=503, detail="release governance is not configured")
+        return invoke(lambda: release_governance_service.approve_candidate(
+            tenant_id=request.tenant_id, candidate_id=candidate_id,
+            verification_id=request.verification_id, reviewer=principal,
+            confirm_approval=request.confirm_approval, reason=request.reason))
+
+    @router.get("/admin/release-candidates/{candidate_id}/approval")
+    def get_release_approval(candidate_id: str, tenant_id: str,
+                             principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        if release_governance_service is None:
+            raise HTTPException(status_code=503, detail="release governance is not configured")
+        return invoke(lambda: release_governance_service.get_approval(
             tenant_id=tenant_id, candidate_id=candidate_id))
 
     @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")

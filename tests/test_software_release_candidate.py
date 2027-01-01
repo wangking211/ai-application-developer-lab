@@ -16,6 +16,8 @@ class FakeDelivery:
     def __init__(self, status="merged"):
         self.integration = {
             "project_id": "project-a",
+            "requester_id": "requester",
+            "review": {"reviewer_id": "code-reviewer", "decision": "approved"},
             "status": status,
             "publication": {
                 "provider": "github",
