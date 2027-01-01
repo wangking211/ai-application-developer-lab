@@ -463,3 +463,10 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - API：`POST /api/admin/release-candidates/{id}/verify`、`GET /api/admin/release-verifications/{id}`、`POST /api/admin/release-candidates/{id}/approve`。
 
 详见 `docs/LAB-005I-03B-03B2H2_Artifact_Verification与Independent_Release_Approval.md`。本阶段不发布 GitHub Release、不部署。
+
+
+### LAB-005I-03B-03B2H3：GitHub Release 发布与恢复设计
+
+已完成 H3 设计：使用独立 Release App 创建并核验 Git tag / GitHub Release；tag 必须指向精确 merge commit；发布操作先持久化幂等声明；超时后先进行只读 reconciliation，不移动或覆盖已有 tag。Release App 与 Merge App 分权，H3 不包含部署。
+
+设计文档：`docs/LAB-005I-03B-03B2H3_GitHub_Release_Publishing与Reconciliation.md`。实现拆分为 H3A Provider、H3B 发布服务、H3C 恢复机制、H3D 管理 API/UI。
