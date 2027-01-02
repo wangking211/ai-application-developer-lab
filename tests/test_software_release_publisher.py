@@ -61,6 +61,7 @@ class ReleaseProvider:
         self.release = None
         self.calls = []
         self.tamper_tag_after_release = False
+        self.fail_release_read = False
 
     def get_tag_ref(self, repository, tag_name):
         self.calls.append(("get_tag", repository, tag_name))
@@ -78,6 +79,8 @@ class ReleaseProvider:
 
     def get_release_by_tag(self, repository, tag_name):
         self.calls.append(("get_release", repository, tag_name))
+        if self.fail_release_read:
+            raise RuntimeError("simulated provider read failure")
         return self.release
 
     def create_release(self, repository, tag_name, *, target_commit_sha,
@@ -174,6 +177,19 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "metadata conflicts"):
             self.publish()
         self.assertFalse(any(call[0] == "create_release" for call in self.provider.calls))
+
+    def test_publication_status_exposes_latest_verified_phase(self):
+        self.provider.fail_release_read = True
+        with self.assertRaisesRegex(RuntimeError, "simulated provider read failure"):
+            self.publish()
+        operation_id = "rp-" + hashlib.sha256(
+            "|".join(("tenant-a", "rc-123", "c" * 64)).encode()
+        ).hexdigest()[:32]
+        status = self.publisher.get_publication(
+            tenant_id="tenant-a", operation_id=operation_id)
+        self.assertEqual(status["status"], "tag_verified")
+        self.assertEqual(status["latest_phase"], "tag-verified")
+        self.assertGreaterEqual(status["event_count"], 1)
 
     def test_publisher_rechecks_tag_after_release_creation(self):
         self.provider.tamper_tag_after_release = True
