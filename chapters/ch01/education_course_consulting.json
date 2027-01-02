@@ -1,0 +1,38 @@
+{
+  "scenario_name": "Synthetic education course consultation assistant",
+  "business_context": "A fictional education provider receives repeated questions about course content, schedules, target learners and enrollment steps. High-impact contractual and account changes remain with staff.",
+  "user_roles": ["prospective learner", "course advisor", "content administrator"],
+  "current_process": [
+    "Prospective learner sends a question through the public website.",
+    "An advisor searches course documents and manually drafts a reply.",
+    "The advisor checks current schedule and enrollment rules in the business system.",
+    "The advisor replies or transfers contractual and refund questions to an authorized specialist."
+  ],
+  "proposed_process": [
+    "The assistant classifies the question and retrieves only approved public course materials.",
+    "The assistant drafts an answer with source references and marks missing evidence.",
+    "A deterministic service checks current schedule and enrollment status.",
+    "An advisor reviews uncertain or high-impact answers before sending."
+  ],
+  "inputs": ["Public course descriptions and approved FAQs", "Question text supplied by the prospective learner", "Current schedule returned by an authorized business API"],
+  "outputs": ["Answer draft with source references", "Evidence sufficiency indicator", "Human handoff reason when evidence is missing or risk is high"],
+  "success_metrics": [
+    {"name": "Average first response time", "baseline": 30, "target": 10, "unit": "minutes", "measurement_method": "Measure median time between inquiry receipt and first useful response over a fixed pilot window."},
+    {"name": "Advisor manual lookup time", "baseline": 8, "target": 4, "unit": "minutes per inquiry", "measurement_method": "Sample and compare advisor active handling time before and during the pilot."},
+    {"name": "Unsupported answer rate", "baseline": 5, "target": 1, "unit": "percent", "measurement_method": "Human-review a stratified sample and count answers without supporting approved evidence."}
+  ],
+  "risks": [
+    {"risk": "Assistant invents course details", "impact": "Prospective learners receive misleading information.", "control": "Require approved-source references and abstain when evidence is missing.", "owner": "Course content owner"},
+    {"risk": "Private learner data appears in the prompt context", "impact": "Unauthorized disclosure of personal information.", "control": "Use public course content only; apply server-side identity and access filtering.", "owner": "Application security owner"},
+    {"risk": "Assistant makes refund or contractual commitments", "impact": "Unapproved business commitments and disputes.", "control": "Route refund, contract and enrollment-status changes to an authorized human workflow.", "owner": "Course operations lead"}
+  ],
+  "ai_fit": {
+    "digitizable_input": true,
+    "high_frequency": true,
+    "verifiable_output": true,
+    "controlled_failure_consequence": true,
+    "lawful_data_source": true
+  },
+  "non_goals": ["The assistant does not approve refunds or interpret contracts.", "The assistant does not change enrollment, payment or learner records.", "The assistant does not replace the authorized course advisor."],
+  "human_handoff_conditions": ["Question asks for refund, contract interpretation or legal commitment.", "Approved course sources conflict or do not contain sufficient evidence.", "A learner requests a change to personal, enrollment or payment records."]
+}
