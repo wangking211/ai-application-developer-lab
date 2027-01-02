@@ -174,9 +174,9 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
                 tenant_id=self.tenant, namespace="release-publication",
                 lease_key=lease_key, owner_id=owner, ttl_seconds=30)
         workers = [
-            (self.store, "runtime-a"),
-            (other_store, "runtime-b"),
-        ] * 4
+            (self.store if index % 2 == 0 else other_store, f"runtime-{index}")
+            for index in range(8)
+        ]
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(acquire, workers))
         self.assertEqual(sum(item is not None for item in results), 1)
