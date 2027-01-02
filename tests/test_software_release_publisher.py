@@ -33,13 +33,26 @@ class GovernanceService:
             "tenant_id": "tenant-a", "candidate_id": "rc-123",
             "candidate_content_sha256": "a" * 64,
             "approval_sha256": "c" * 64,
+            "verification_id": "rv-123",
             "approver_id": "release-approver",
+        }
+
+        self.verification = {
+            "tenant_id": "tenant-a", "verification_id": "rv-123",
+            "candidate_id": "rc-123",
+            "candidate_content_sha256": "a" * 64,
+            "status": "passed",
         }
 
     def get_approval(self, *, tenant_id, candidate_id):
         if tenant_id != "tenant-a" or candidate_id != "rc-123":
             raise KeyError("approval not found")
         return self.approval
+
+    def get_verification(self, *, tenant_id, verification_id):
+        if tenant_id != "tenant-a" or verification_id != "rv-123":
+            raise KeyError("verification not found")
+        return self.verification
 
 
 class ReleaseProvider:
@@ -162,6 +175,36 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
     def test_release_approval_must_match_current_candidate_fingerprint(self):
         self.governance.approval["candidate_content_sha256"] = "f" * 64
         with self.assertRaisesRegex(PermissionError, "matching independent"):
+            self.publish()
+        self.assertEqual(self.provider.calls, [])
+
+    def test_publisher_rejects_failed_verification_before_github_calls(self):
+        self.governance.verification["status"] = "failed"
+        with self.assertRaisesRegex(PermissionError, "matching passed release verification"):
+            self.publish()
+        self.assertEqual(self.provider.calls, [])
+
+    def test_publisher_rejects_verification_for_another_candidate(self):
+        self.governance.verification["candidate_id"] = "rc-other"
+        with self.assertRaisesRegex(PermissionError, "matching passed release verification"):
+            self.publish()
+        self.assertEqual(self.provider.calls, [])
+
+    def test_publisher_rejects_stale_verification_fingerprint(self):
+        self.governance.verification["candidate_content_sha256"] = "f" * 64
+        with self.assertRaisesRegex(PermissionError, "matching passed release verification"):
+            self.publish()
+        self.assertEqual(self.provider.calls, [])
+
+    def test_publisher_rejects_cross_tenant_verification(self):
+        self.governance.verification["tenant_id"] = "tenant-other"
+        with self.assertRaisesRegex(PermissionError, "matching passed release verification"):
+            self.publish()
+        self.assertEqual(self.provider.calls, [])
+
+    def test_publisher_requires_approval_verification_reference(self):
+        self.governance.approval.pop("verification_id")
+        with self.assertRaisesRegex(PermissionError, "must reference a verification record"):
             self.publish()
         self.assertEqual(self.provider.calls, [])
 
