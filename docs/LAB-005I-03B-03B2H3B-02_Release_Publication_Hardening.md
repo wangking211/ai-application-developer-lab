@@ -61,11 +61,22 @@ This branch hardens the existing H3B Publisher without replacing H3A Provider, H
 - Create-tag / create-release response-loss tests verify read-after-write reconciliation rather than blind duplicate creation.
 - A recovered operation can still reach `published`; the earlier failure evidence remains append-only.
 
+### H3B-02F — Publisher authorization regression matrix
+
+Added explicit tests for:
+- publisher tenant membership mismatch;
+- malformed roles claim;
+- blank trusted publisher identity;
+- platform-admin cross-tenant authorization;
+- existing separation-of-duties and release_publisher role checks.
+
+All denied authorization paths assert that no GitHub Provider call is made.
+
 ## Not yet completed
 
 - H3B-02D: SQLite/PostgreSQL fenced lease, renewal before Provider calls, single-writer contention and stale-owner protection (implemented; integration validation pending).
 - H3B-02E: provider failure classification, safe immutable recovery evidence and lost-response reconciliation tests (implemented; CI validation pending).
-- H3B-02F: broader principal, role, tenant and audit regression matrix.
+- H3B-02F: publisher identity, role, tenant membership, platform-admin and separation-of-duties regression matrix (implemented; CI validation pending).
 - H3B-02G: PostgreSQL multi-runtime integration tests.
 - H3B-02H: full Fake Provider and non-production GitHub E2E acceptance.
 
