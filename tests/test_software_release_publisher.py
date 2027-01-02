@@ -256,6 +256,12 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
                 tenant_id="tenant-a", candidate_id="rc-123",
                 actor=actor, confirm_publish=True, reason="Approved.")
 
+    def test_publish_aborts_before_github_when_lease_renewal_is_lost(self):
+        self.store.renew_lease = lambda **kwargs: False
+        with self.assertRaisesRegex(RuntimeError, "lease was lost"):
+            self.publish()
+        self.assertEqual(self.provider.calls, [])
+
     def test_publish_rejects_when_another_worker_holds_candidate_lease(self):
         lease = self.store.acquire_lease(
             tenant_id="tenant-a",
