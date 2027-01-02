@@ -40,6 +40,7 @@ class SoftwareReleasePublisher:
             (state_store, "get", "state_store.get"),
             (state_store, "list", "state_store.list"),
             (state_store, "acquire_lease", "state_store.acquire_lease"),
+            (state_store, "renew_lease", "state_store.renew_lease"),
             (state_store, "release_lease", "state_store.release_lease"),
             (release_provider, "get_tag_ref", "release_provider.get_tag_ref"),
             (release_provider, "get_release_by_tag", "release_provider.get_release_by_tag"),
