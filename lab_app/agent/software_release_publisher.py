@@ -37,6 +37,7 @@ class SoftwareReleasePublisher:
             (governance_service, "get_verification", "governance_service.get_verification"),
             (state_store, "claim_once", "state_store.claim_once"),
             (state_store, "get", "state_store.get"),
+            (state_store, "list", "state_store.list"),
             (release_provider, "get_tag_ref", "release_provider.get_tag_ref"),
             (release_provider, "get_release_by_tag", "release_provider.get_release_by_tag"),
             (release_provider, "create_tag_ref", "release_provider.create_tag_ref"),
@@ -74,15 +75,33 @@ class SoftwareReleasePublisher:
         operation = self.state_store.get(
             tenant_id=tenant_id, namespace=self.OPERATION_NAMESPACE,
             record_id=operation_id)
-        for phase in ("published", "tag-conflict", "release-conflict"):
-            try:
-                event = self.state_store.get(
-                    tenant_id=tenant_id, namespace=self.EVENT_NAMESPACE,
-                    record_id=f"{operation_id}:{phase}")
-                return event.get("payload") or operation
-            except KeyError:
-                continue
-        return operation
+        stored = self.state_store.list(
+            tenant_id=tenant_id, namespace=self.EVENT_NAMESPACE, limit=1000)
+        events = []
+        for item in stored:
+            record = item.get("payload") or {}
+            if record.get("tenant_id") == tenant_id and record.get("operation_id") == operation_id:
+                events.append(record)
+        events.sort(key=lambda item: item.get("recorded_at", ""))
+        phase_status = {
+            "tag-verified": "tag_verified",
+            "release-verified": "release_verified",
+            "published": "published",
+            "tag-conflict": "blocked",
+            "release-conflict": "blocked",
+            "needs-reconciliation": "needs_reconciliation",
+            "provider-rejected": "provider_rejected",
+        }
+        latest_phase = events[-1].get("phase") if events else None
+        status = phase_status.get(latest_phase, operation.get("status", "publishing"))
+        # Return a safe projection; event payloads remain immutable in storage.
+        return {
+            **operation,
+            "status": status,
+            "latest_phase": latest_phase,
+            "event_count": len(events),
+            "updated_at": events[-1].get("recorded_at") if events else operation.get("created_at"),
+        }
 
     def publish(self, *, tenant_id: str, candidate_id: str,
                 actor: dict, confirm_publish: bool, reason: str) -> dict:
