@@ -234,6 +234,34 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
         self.assertEqual(event["payload"]["http_status"], 403)
         self.assertNotIn("sensitive provider response", str(event))
 
+    def test_provider_rate_limit_is_marked_for_reconciliation(self):
+        class RateLimitError(RuntimeError):
+            status = 429
+        self.provider.get_tag_ref = lambda *args: (_ for _ in ()).throw(
+            RateLimitError("rate limited"))
+        with self.assertRaises(RateLimitError):
+            self.publish()
+        operation_id = "rp-" + hashlib.sha256(
+            "|".join(("tenant-a", "rc-123", "c" * 64)).encode()
+        ).hexdigest()[:32]
+        status = self.publisher.get_publication(
+            tenant_id="tenant-a", operation_id=operation_id)
+        self.assertEqual(status["status"], "needs_reconciliation")
+
+    def test_provider_validation_failure_is_marked_rejected(self):
+        class ValidationError(RuntimeError):
+            status = 422
+        self.provider.get_tag_ref = lambda *args: (_ for _ in ()).throw(
+            ValidationError("invalid request"))
+        with self.assertRaises(ValidationError):
+            self.publish()
+        operation_id = "rp-" + hashlib.sha256(
+            "|".join(("tenant-a", "rc-123", "c" * 64)).encode()
+        ).hexdigest()[:32]
+        status = self.publisher.get_publication(
+            tenant_id="tenant-a", operation_id=operation_id)
+        self.assertEqual(status["status"], "provider_rejected")
+
     def test_publisher_rechecks_tag_after_release_creation(self):
         self.provider.tamper_tag_after_release = True
         with self.assertRaisesRegex(PermissionError, "no longer points"):
