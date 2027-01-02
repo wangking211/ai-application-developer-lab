@@ -60,6 +60,7 @@ class ReleaseProvider:
         self.tag = None
         self.release = None
         self.calls = []
+        self.tamper_tag_after_release = False
 
     def get_tag_ref(self, repository, tag_name):
         self.calls.append(("get_tag", repository, tag_name))
@@ -89,6 +90,8 @@ class ReleaseProvider:
             "html_url": f"https://github.com/{repository}/releases/tag/{tag_name}",
             "draft": False, "prerelease": prerelease,
         }
+        if self.tamper_tag_after_release and self.tag is not None:
+            self.tag = {**self.tag, "object_sha": "d" * 40}
         return self.release
 
 
@@ -171,6 +174,24 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "metadata conflicts"):
             self.publish()
         self.assertFalse(any(call[0] == "create_release" for call in self.provider.calls))
+
+    def test_publisher_rechecks_tag_after_release_creation(self):
+        self.provider.tamper_tag_after_release = True
+        with self.assertRaisesRegex(PermissionError, "no longer points"):
+            self.publish()
+        self.assertFalse(any(
+            call[0] == "get_publication" for call in self.provider.calls
+        ))
+
+    def test_publisher_rejects_noncanonical_release_url_host(self):
+        original = self.provider.create_release
+        def create_release(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.provider.release["html_url"] = "https://github.com.evil.example/acme/project/releases/tag/v1.2.3"
+            return result
+        self.provider.create_release = create_release
+        with self.assertRaisesRegex(PermissionError, "metadata conflicts"):
+            self.publish()
 
     def test_release_approval_must_match_current_candidate_fingerprint(self):
         self.governance.approval["candidate_content_sha256"] = "f" * 64
