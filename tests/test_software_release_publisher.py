@@ -187,9 +187,29 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
         ).hexdigest()[:32]
         status = self.publisher.get_publication(
             tenant_id="tenant-a", operation_id=operation_id)
-        self.assertEqual(status["status"], "tag_verified")
-        self.assertEqual(status["latest_phase"], "tag-verified")
+        self.assertEqual(status["status"], "needs_reconciliation")
+        self.assertEqual(status["latest_phase"], "needs-reconciliation")
         self.assertGreaterEqual(status["event_count"], 1)
+
+    def test_provider_permission_failure_is_recorded_as_rejected(self):
+        class ForbiddenError(RuntimeError):
+            status = 403
+        self.provider.get_tag_ref = lambda *args: (_ for _ in ()).throw(
+            ForbiddenError("sensitive provider response must not be persisted"))
+        with self.assertRaises(ForbiddenError):
+            self.publish()
+        operation_id = "rp-" + hashlib.sha256(
+            "|".join(("tenant-a", "rc-123", "c" * 64)).encode()
+        ).hexdigest()[:32]
+        status = self.publisher.get_publication(
+            tenant_id="tenant-a", operation_id=operation_id)
+        self.assertEqual(status["status"], "provider_rejected")
+        event = self.store.get(
+            tenant_id="tenant-a",
+            namespace=SoftwareReleasePublisher.EVENT_NAMESPACE,
+            record_id=f"{operation_id}:provider-rejected")
+        self.assertEqual(event["payload"]["http_status"], 403)
+        self.assertNotIn("sensitive provider response", str(event))
 
     def test_publisher_rechecks_tag_after_release_creation(self):
         self.provider.tamper_tag_after_release = True
