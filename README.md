@@ -502,3 +502,14 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - 已发布资源发生丢失或变化时标记 drifted，不自动重建、不移动 Tag。
 - 新增 API：`POST /api/admin/release-publications/{operation_id}/reconcile`、`GET /api/admin/release-reconciliations/{reconciliation_id}`。
 - 详见 `docs/LAB-005I-03B-03B2H3C_Publication_Reconciliation.md`。
+
+
+### LAB-005I-03B-03B2H3B-02：Release Publication Hardening（进行中）
+
+- H3B-02A：Publisher 独立读取并核验 Approval 引用的 H2 Verification，要求 verification_id、tenant、candidate、fingerprint 与 passed 状态完全匹配。
+- H3B-02B：GitHub Release 创建/读取后再次核验 Tag ref、lightweight commit object 与 merge SHA；Release URL 使用严格 canonical host/path 校验。
+- H3B-02C：发布查询根据已持久化的不可变阶段事件派生当前状态。
+- 测试已增加验证记录不匹配、Tag 漂移、伪造 GitHub URL 和阶段状态场景。
+- H3B-02D～02H：并发租约、异常恢复、权限审计、PostgreSQL 多实例与端到端验收仍待完成。
+
+文档：`docs/LAB-005I-03B-03B2H3B-02_Release_Publication_Hardening.md`。当前代码已推送至功能分支，尚未宣称测试通过；需在 CI/本地运行完整测试后再合并。
