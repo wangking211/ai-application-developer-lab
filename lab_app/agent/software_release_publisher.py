@@ -281,7 +281,7 @@ class SoftwareReleasePublisher:
                 tag = self._provider_call(lease, "get_tag_ref", repository, tag_name)
                 if tag is None or tag.get("object_type") != "commit" or tag.get("object_sha") != merge_sha:
                     raise
-            tag = self.release_provider.get_tag_ref(repository, tag_name)
+            tag = self._provider_call(lease, "get_tag_ref", repository, tag_name)
         if (not isinstance(tag, dict) or tag.get("ref") != f"refs/tags/{tag_name}"
                 or tag.get("object_type") != "commit"
                 or tag.get("object_sha") != merge_sha):
@@ -309,7 +309,7 @@ class SoftwareReleasePublisher:
                 release = self._provider_call(lease, "get_release_by_tag", repository, tag_name)
                 if release is None:
                     raise
-            release = self.release_provider.get_release_by_tag(repository, tag_name)
+            release = self._provider_call(lease, "get_release_by_tag", repository, tag_name)
         # Re-read the Git ref after Release creation. The ref is the
         # authoritative proof of the release's source commit; target_commitish
         # in a Release payload is not sufficient evidence.
