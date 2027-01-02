@@ -112,6 +112,16 @@ class SQLiteStateStoreTests(unittest.TestCase):
             tenant_id="tenant-a", namespace="release", lease_key="candidate-1",
             owner_id="worker-c", ttl_seconds=30))
 
+    def test_concurrent_fenced_lease_has_exactly_one_winner(self):
+        def acquire(index):
+            return self.store.acquire_lease(
+                tenant_id="tenant-a", namespace="release",
+                lease_key="candidate-concurrent",
+                owner_id=f"worker-{index}", ttl_seconds=30)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(acquire, range(8)))
+        self.assertEqual(sum(item is not None for item in results), 1)
+
     def test_lease_renewal_and_release_require_current_fencing_token(self):
         lease = self.store.acquire_lease(
             tenant_id="tenant-a", namespace="release", lease_key="candidate-2",
