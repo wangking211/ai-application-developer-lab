@@ -105,6 +105,15 @@ python -m lab_app.agent.governance_demo --mcp
 ```
 统一治理本地业务工具、ACL 知识检索和固定 MCP 绑定，补齐独立审批、单一执行 ID、用户级幂等冲突检查、次数预算、输入输出上限和元数据轨迹。详见 `docs/LAB-004H_统一工具治理与安全执行.md`。当前仍为进程内教学实现，未接入真实 LLM Team 或公网 API。
 
+## 教材 V8.0 与配套实验映射
+
+教材第 1—15 章的实验覆盖、现有 LAB 复用关系、章节实验验收标准及主干整合规则见：
+`docs/V8.0_教材章节与实验映射及Main整合规范.md`。
+
+教材章节号（CHxx）与工程 LAB 编号（LAB-xxx）采用双层编号；一个工程 LAB 可支撑多个章节，
+避免重复建设。教材实验按 Batch A（基础与模型工程）、Batch B（知识与 Agent）、
+Batch C（质量、部署与综合项目）分批完善，并通过独立 PR 合入 main。
+
 ## 目录
 - `chapters/ch01` ... `chapters/ch15`：章节实验指导
 - `common/`：基础工具、工作流与评测
