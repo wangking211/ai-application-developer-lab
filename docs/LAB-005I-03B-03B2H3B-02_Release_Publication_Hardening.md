@@ -72,12 +72,18 @@ Added explicit tests for:
 
 All denied authorization paths assert that no GitHub Provider call is made.
 
+### H3B-02G — PostgreSQL multi-runtime and crash-recovery coverage
+
+- PostgreSQL integration tests now race distinct owner IDs across separate `PostgresStateStore` instances against the same tenant/candidate lease.
+- Tests assert exactly one winner, fencing token increments after expiry, and a crashed/stale owner cannot release the successor's lease.
+- The tests run under the existing PostgreSQL 16 GitHub Actions service container when CI executes.
+
 ## Not yet completed
 
 - H3B-02D: SQLite/PostgreSQL fenced lease, renewal before Provider calls, single-writer contention and stale-owner protection (implemented; integration validation pending).
 - H3B-02E: provider failure classification, safe immutable recovery evidence and lost-response reconciliation tests (implemented; CI validation pending).
 - H3B-02F: publisher identity, role, tenant membership, platform-admin and separation-of-duties regression matrix (implemented; CI validation pending).
-- H3B-02G: PostgreSQL multi-runtime integration tests.
+- H3B-02G: PostgreSQL multi-runtime lease contention and expired-owner crash recovery integration tests (implemented; CI validation pending).
 - H3B-02H: full Fake Provider and non-production GitHub E2E acceptance.
 
 ## Validation status
