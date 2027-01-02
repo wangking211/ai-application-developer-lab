@@ -256,6 +256,24 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
                 tenant_id="tenant-a", candidate_id="rc-123",
                 actor=actor, confirm_publish=True, reason="Approved.")
 
+    def test_publish_rejects_when_another_worker_holds_candidate_lease(self):
+        lease = self.store.acquire_lease(
+            tenant_id="tenant-a",
+            namespace=SoftwareReleasePublisher.LEASE_NAMESPACE,
+            lease_key="rc-123", owner_id="other-worker", ttl_seconds=60)
+        self.assertIsNotNone(lease)
+        with self.assertRaisesRegex(RuntimeError, "already in progress"):
+            self.publish()
+        self.assertEqual(self.provider.calls, [])
+
+    def test_publish_releases_lease_after_provider_failure(self):
+        self.provider.fail_release_read = True
+        with self.assertRaisesRegex(RuntimeError, "simulated provider read failure"):
+            self.publish()
+        self.provider.fail_release_read = False
+        result = self.publish()
+        self.assertEqual(result["status"], "published")
+
     def test_publish_requires_explicit_confirmation(self):
         with self.assertRaises(ValueError):
             self.publisher.publish(
