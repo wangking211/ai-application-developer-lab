@@ -43,6 +43,10 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Run chapter exercise tests (CH01)
         run: python -m unittest chapters.ch01.test_validate_scenario -v
+      - name: Run chapter exercise tests (CH02-CH03)
+        run: |
+          python -m unittest chapters.ch02.test_ch02 -v
+          python -m unittest chapters.ch03.test_ch03 -v
       - name: Run demo
         run: python demos/run_all.py
   live-multi-node-pipeline:
