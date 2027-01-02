@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 
 def _canonical(value: dict) -> str:
@@ -233,12 +234,35 @@ class SoftwareReleasePublisher:
                 if release is None:
                     raise
             release = self.release_provider.get_release_by_tag(repository, tag_name)
+        # Re-read the Git ref after Release creation. The ref is the
+        # authoritative proof of the release's source commit; target_commitish
+        # in a Release payload is not sufficient evidence.
+        final_tag = self.release_provider.get_tag_ref(repository, tag_name)
+        if (not isinstance(final_tag, dict)
+                or final_tag.get("ref") != f"refs/tags/{tag_name}"
+                or final_tag.get("object_type") != "commit"
+                or final_tag.get("object_sha") != merge_sha):
+            self._event(tenant_id=tenant_id, operation_id=operation_id,
+                        phase="tag-conflict", payload={
+                            "status": "blocked",
+                            "reason": "tag changed or became unverifiable during publication",
+                            "observed_tag": final_tag})
+            raise PermissionError("Git tag no longer points to the approved merge commit")
+
+        release_url = release.get("html_url") if isinstance(release, dict) else None
+        parsed_release_url = urlsplit(release_url) if isinstance(release_url, str) else None
+        expected_release_path = f"/{repository}/releases/"
         if (not isinstance(release, dict) or release.get("tag_name") != tag_name
                 or release.get("draft") is not False
                 or release.get("prerelease") is not prerelease
-                or type(release.get("id")) is not int
-                or not isinstance(release.get("html_url"), str)
-                or not release["html_url"].startswith("https://github.com/")):
+                or type(release.get("id")) is not int or release.get("id") < 1
+                or parsed_release_url is None
+                or parsed_release_url.scheme != "https"
+                or parsed_release_url.hostname != "github.com"
+                or parsed_release_url.username is not None
+                or parsed_release_url.password is not None
+                or not parsed_release_url.path.startswith(expected_release_path)
+                or parsed_release_url.query or parsed_release_url.fragment):
             self._event(tenant_id=tenant_id, operation_id=operation_id,
                         phase="release-conflict", payload={
                             "status": "blocked", "reason": "existing GitHub Release metadata conflicts",
