@@ -313,7 +313,7 @@ class SoftwareReleasePublisher:
         # Re-read the Git ref after Release creation. The ref is the
         # authoritative proof of the release's source commit; target_commitish
         # in a Release payload is not sufficient evidence.
-        final_tag = self.release_provider.get_tag_ref(repository, tag_name)
+        final_tag = self._provider_call(lease, "get_tag_ref", repository, tag_name)
         if (not isinstance(final_tag, dict)
                 or final_tag.get("ref") != f"refs/tags/{tag_name}"
                 or final_tag.get("object_type") != "commit"
