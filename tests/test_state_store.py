@@ -88,6 +88,46 @@ class SQLiteStateStoreTests(unittest.TestCase):
             results = list(pool.map(claim, range(8)))
         self.assertEqual(sum(bool(x) for x in results), 1)
 
+    def test_fenced_lease_has_single_owner_and_monotonic_token(self):
+        first = self.store.acquire_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-1",
+            owner_id="worker-a", ttl_seconds=30)
+        self.assertIsNotNone(first)
+        self.assertEqual(first["fencing_token"], 1)
+        self.assertIsNone(self.store.acquire_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-1",
+            owner_id="worker-b", ttl_seconds=30))
+        self.assertTrue(self.store.release_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-1",
+            owner_id="worker-a", fencing_token=first["fencing_token"]))
+        second = self.store.acquire_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-1",
+            owner_id="worker-b", ttl_seconds=30)
+        self.assertIsNotNone(second)
+        self.assertEqual(second["fencing_token"], 2)
+        self.assertFalse(self.store.release_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-1",
+            owner_id="worker-a", fencing_token=first["fencing_token"]))
+        self.assertIsNone(self.store.acquire_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-1",
+            owner_id="worker-c", ttl_seconds=30))
+
+    def test_lease_renewal_and_release_require_current_fencing_token(self):
+        lease = self.store.acquire_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-2",
+            owner_id="worker-a", ttl_seconds=30)
+        self.assertTrue(self.store.renew_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-2",
+            owner_id="worker-a", fencing_token=lease["fencing_token"],
+            ttl_seconds=60))
+        self.assertFalse(self.store.renew_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-2",
+            owner_id="worker-b", fencing_token=lease["fencing_token"],
+            ttl_seconds=60))
+        self.assertFalse(self.store.release_lease(
+            tenant_id="tenant-a", namespace="release", lease_key="candidate-2",
+            owner_id="worker-b", fencing_token=lease["fencing_token"]))
+
     def test_rejects_invalid_payload_and_oversized_record(self):
         with self.assertRaises(ValueError):
             self.store.put(tenant_id="tenant-a", namespace="x",
