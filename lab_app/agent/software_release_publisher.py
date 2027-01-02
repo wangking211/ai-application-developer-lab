@@ -127,7 +127,7 @@ class SoftwareReleasePublisher:
             tenant_id=tenant_id, verification_id=verification_id)
         if (not isinstance(verification, dict)
                 or verification.get("tenant_id") != tenant_id
-                or verification.get("verification_id", verification_id) != verification_id
+                or verification.get("verification_id") != verification_id
                 or verification.get("candidate_id") != candidate_id
                 or verification.get("candidate_content_sha256") != candidate.get("content_sha256")
                 or verification.get("status") != "passed"):
