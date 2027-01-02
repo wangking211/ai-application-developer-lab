@@ -1,0 +1,11 @@
+{
+  "note": "All prices below are fictional teaching values. Replace with verified provider prices before real budgeting.",
+  "scenarios": [
+    {"name":"budget_fits","context_window":8192,"system_chars":1800,"history_chars":4200,"retrieval_chars":5000,"max_output_tokens":1200,"safety_margin_tokens":500,"chars_per_token":2.0},
+    {"name":"budget_overflow","context_window":4096,"system_chars":4000,"history_chars":6000,"retrieval_chars":9000,"max_output_tokens":1800,"safety_margin_tokens":500,"chars_per_token":2.0}
+  ],
+  "models": [
+    {"name":"teaching-model-small","input_tokens":4000,"output_tokens":800,"input_price_per_million":0.5,"output_price_per_million":1.5,"daily_calls":1000,"days":30},
+    {"name":"teaching-model-large","input_tokens":4000,"output_tokens":800,"input_price_per_million":2.0,"output_price_per_million":6.0,"daily_calls":1000,"days":30}
+  ]
+}
