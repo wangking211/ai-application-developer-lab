@@ -1,2 +1,3 @@
-# Optional test client dependency for Starlette/FastAPI HTTP integration tests.
+# Starlette's current TestClient uses httpx2; retain httpx for older supported versions.
 httpx2>=1.0
+httpx>=0.27,<1.0
