@@ -107,6 +107,21 @@ class SoftwareReleasePublisher:
             "updated_at": observed[-1][0] if observed else operation.get("created_at"),
         }
 
+    def _provider_call(self, lease: dict, method_name: str, *args, **kwargs):
+        """Renew the fenced lease immediately before each GitHub API operation."""
+        renewed = self.state_store.renew_lease(
+            tenant_id=lease["tenant_id"],
+            namespace=self.LEASE_NAMESPACE,
+            lease_key=lease["lease_key"],
+            owner_id=lease["owner_id"],
+            fencing_token=lease["fencing_token"],
+            ttl_seconds=self.LEASE_TTL_SECONDS,
+        )
+        if not renewed:
+            raise RuntimeError("release publication lease was lost; refusing further GitHub operations")
+        method = getattr(self.release_provider, method_name)
+        return method(*args, **kwargs)
+
     LEASE_NAMESPACE = "software_release_publication_leases"
     LEASE_TTL_SECONDS = 900
 
@@ -133,7 +148,7 @@ class SoftwareReleasePublisher:
         try:
             return self._publish_with_lease(
                 tenant_id=tenant_id, candidate_id=candidate_id,
-                actor=actor, confirm_publish=confirm_publish, reason=reason)
+                actor=actor, confirm_publish=confirm_publish, reason=reason, lease=lease)
         finally:
             self.state_store.release_lease(
                 tenant_id=tenant_id,
@@ -145,7 +160,7 @@ class SoftwareReleasePublisher:
 
     def _publish_with_lease(self, *, tenant_id: str, candidate_id: str,
                             actor: dict, confirm_publish: bool,
-                            reason: str) -> dict:
+                            reason: str, lease: dict) -> dict:
         tenant_id = _text(tenant_id, "tenant_id", 256)
         candidate_id = _text(candidate_id, "candidate_id", 256)
         reason = _text(reason, "reason", 1000)
@@ -256,10 +271,10 @@ class SoftwareReleasePublisher:
         except KeyError:
             pass
 
-        tag = self.release_provider.get_tag_ref(repository, tag_name)
+        tag = self._provider_call(lease, "get_tag_ref", repository, tag_name)
         if tag is None:
             try:
-                self.release_provider.create_tag_ref(repository, tag_name, merge_sha)
+                self._provider_call(lease, "create_tag_ref", repository, tag_name, merge_sha)
             except Exception:
                 # Creation may have succeeded remotely while the response was lost.
                 tag = self.release_provider.get_tag_ref(repository, tag_name)
@@ -280,10 +295,10 @@ class SoftwareReleasePublisher:
                         "ref": tag.get("ref"), "object_type": tag.get("object_type"),
                         "object_sha": tag.get("object_sha")})
 
-        release = self.release_provider.get_release_by_tag(repository, tag_name)
+        release = self._provider_call(lease, "get_release_by_tag", repository, tag_name)
         if release is None:
             try:
-                self.release_provider.create_release(
+                self._provider_call(lease, "create_release",
                     repository, tag_name, target_commit_sha=merge_sha,
                     name=f"{candidate.get('project_id', repository)} {version}",
                     body=candidate.get("release_notes") or "",
