@@ -34,7 +34,11 @@ This branch hardens the existing H3B Publisher without replacing H3A Provider, H
 ## Files changed
 
 - `lab_app/agent/software_release_publisher.py`
+- `lab_app/agent/state_store.py`
+- `lab_app/agent/postgres_state_store.py`
 - `tests/test_software_release_publisher.py`
+- `tests/test_state_store.py`
+- `tests/test_postgres_webhook_queue.py`
 
 ### H3B-02D — Fenced publication lease
 
