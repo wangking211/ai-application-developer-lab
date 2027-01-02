@@ -513,7 +513,8 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - H3B-02E：GitHub Provider 异常分类为 needs-reconciliation / provider-rejected；只记录安全错误元数据；测试创建请求响应丢失后的远端核对恢复。
 - H3B-02F：扩展 Publisher 身份、角色、租户成员关系、平台管理员和职责分离权限回归测试。
 - H3B-02G：增加 PostgreSQL 独立 StateStore 实例并发争抢、过期租约接管和旧 owner fencing 集成测试。
+- H3B-02H：补充 Fake Provider 的 422/429、传输失败、创建响应丢失、Tag 漂移等故障矩阵；真实 Release App E2E 仍需专用测试凭据与人工批准。
 - 测试已增加验证记录不匹配、Tag 漂移、伪造 GitHub URL 和阶段状态场景。
-- H3B-02H：Fake Provider 完整故障注入与非生产 GitHub Release App E2E 验收仍待完成。
+- 真实非生产 GitHub Release App E2E：需配置专用最小权限凭据和受控测试仓库后验收。
 
 文档：`docs/LAB-005I-03B-03B2H3B-02_Release_Publication_Hardening.md`。当前代码已推送至功能分支，尚未宣称测试通过；需在 CI/本地运行完整测试后再合并。
