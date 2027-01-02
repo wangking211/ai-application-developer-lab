@@ -18,10 +18,21 @@ LAB_TEST_POSTGRES_DSN='postgresql://lab:<password>@localhost:5432/lab_test' \
   python -m unittest discover -s tests -p 'test_postgres_webhook_queue.py' -v
 ```
 
-The workflow also exposes `workflow_dispatch` so maintainers can manually run
-acceptance against the feature branch before merge. In GitHub Actions, select
-`Python tests`, choose the exact feature branch, and run the workflow; inspect
-the `Release publication hardening (SQLite + PostgreSQL)` job.
+The workflow exposes `workflow_dispatch`. GitHub requires a manually
+dispatched workflow file to exist on the repository's default branch before
+the manual trigger is available. Since this workflow change is currently on
+the feature branch, do not assume it can be manually dispatched before the
+workflow file reaches the default branch.
+
+Before merge, the expected trigger is the PR's `pull_request` event targeting
+`main`. Confirm Actions is enabled for the repository and inspect the PR
+Checks tab for the `Release publication hardening (SQLite + PostgreSQL)`
+job. If no run is created, investigate repository Actions settings and workflow
+event/branch filters; do not treat an empty run list as a pass.
+
+After the workflow file exists on the default branch, maintainers can select
+`Python tests` in GitHub Actions, choose the exact feature branch, and run
+`workflow_dispatch`.
 
 The job must finish green on the exact PR head SHA. A run on an earlier commit
 does not validate later changes. Record the workflow URL, head SHA, conclusion,
