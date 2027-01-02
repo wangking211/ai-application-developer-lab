@@ -165,6 +165,42 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
             lease_key=lease_key, owner_id=winner["owner_id"],
             fencing_token=winner["fencing_token"]))
 
+    def test_fenced_lease_serializes_separate_state_store_instances(self):
+        other_store = PostgresStateStore(DSN)
+        lease_key = "multi-runtime-" + uuid.uuid4().hex
+        def acquire(item):
+            store, owner = item
+            return store.acquire_lease(
+                tenant_id=self.tenant, namespace="release-publication",
+                lease_key=lease_key, owner_id=owner, ttl_seconds=30)
+        workers = [
+            (self.store, "runtime-a"),
+            (other_store, "runtime-b"),
+        ] * 4
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(acquire, workers))
+        self.assertEqual(sum(item is not None for item in results), 1)
+
+    def test_expired_lease_can_be_taken_over_after_worker_crash(self):
+        lease_key = "crash-recovery-" + uuid.uuid4().hex
+        first = self.store.acquire_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id="crashed-worker", ttl_seconds=30)
+        with self.store._connect() as conn:
+            conn.execute("""
+                UPDATE distributed_leases
+                SET expires_at=clock_timestamp() - interval '1 second'
+                WHERE tenant_id=%s AND namespace=%s AND lease_key=%s
+            """, (self.tenant, "release-publication", lease_key))
+        successor = self.store.acquire_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id="recovery-worker", ttl_seconds=30)
+        self.assertEqual(successor["fencing_token"], first["fencing_token"] + 1)
+        self.assertFalse(self.store.release_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id="crashed-worker",
+            fencing_token=first["fencing_token"]))
+
     def test_fenced_publication_lease_renewal_is_owner_scoped(self):
         lease_key = "candidate-" + uuid.uuid4().hex
         lease = self.store.acquire_lease(
