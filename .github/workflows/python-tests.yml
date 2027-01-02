@@ -5,6 +5,39 @@ on:
   pull_request:
     branches: [main]
 jobs:
+  release-publication-hardening:
+    name: Release publication hardening (SQLite + PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: lab
+          POSTGRES_PASSWORD: lab-test-password
+          POSTGRES_DB: lab_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lab -d lab_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      LAB_TEST_POSTGRES_DSN: postgresql://lab:lab-test-password@localhost:5432/lab_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install application and PostgreSQL integration dependencies
+        run: pip install -r requirements.txt -r requirements-test.txt -r requirements-github.txt
+      - name: Verify release publisher policy, provider recovery and fenced lease behavior
+        run: |
+          python -m unittest discover -s tests -p 'test_software_release_publisher.py' -v
+          python -m unittest discover -s tests -p 'test_state_store.py' -v
+      - name: Verify PostgreSQL webhook queue and multi-runtime fenced lease integration
+        run: python -m unittest discover -s tests -p 'test_postgres_webhook_queue.py' -v
   test:
     runs-on: ubuntu-latest
     services:
