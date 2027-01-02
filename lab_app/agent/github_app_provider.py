@@ -327,6 +327,49 @@ class GitHubAppReleaseProvider(GitHubAppReadProvider):
         return snapshot
 
 
+class AllowlistedGitHubAppReleaseProvider(GitHubAppReleaseProvider):
+    """Release-only adapter that rejects repositories outside a trusted allowlist.
+
+    The allowlist must be supplied by trusted server bootstrap configuration,
+    never by an Agent request or repository content. This wrapper deliberately
+    retains only the four Tag/Release operations exposed by its parent.
+    """
+
+    def __init__(self, *, allowed_repositories: set[str], **kwargs):
+        if not isinstance(allowed_repositories, (set, frozenset)) or not allowed_repositories:
+            raise ValueError("a non-empty trusted release repository allowlist is required")
+        normalized = set()
+        for repository in allowed_repositories:
+            normalized.add(self._repository(repository))
+        self._allowed_repositories = frozenset(normalized)
+        super().__init__(**kwargs)
+
+    def _allowed_repository(self, repository: str) -> str:
+        repository = self._repository(repository)
+        if repository not in self._allowed_repositories:
+            raise PermissionError("GitHub Release App is not installed for this repository")
+        return repository
+
+    def get_tag_ref(self, repository: str, tag_name: str) -> dict | None:
+        return super().get_tag_ref(self._allowed_repository(repository), tag_name)
+
+    def create_tag_ref(self, repository: str, tag_name: str,
+                       target_commit_sha: str) -> dict:
+        return super().create_tag_ref(
+            self._allowed_repository(repository), tag_name, target_commit_sha)
+
+    def get_release_by_tag(self, repository: str, tag_name: str) -> dict | None:
+        return super().get_release_by_tag(self._allowed_repository(repository), tag_name)
+
+    def create_release(self, repository: str, tag_name: str, *,
+                       target_commit_sha: str, name: str, body: str,
+                       prerelease: bool) -> dict:
+        return super().create_release(
+            self._allowed_repository(repository), tag_name,
+            target_commit_sha=target_commit_sha, name=name, body=body,
+            prerelease=prerelease)
+
+
 class GitHubAppMergeProvider(GitHubAppReadProvider):
     """Dedicated least-privilege adapter for an explicitly approved PR merge.
 
