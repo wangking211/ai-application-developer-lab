@@ -78,13 +78,18 @@ All denied authorization paths assert that no GitHub Provider call is made.
 - Tests assert exactly one winner, fencing token increments after expiry, and a crashed/stale owner cannot release the successor's lease.
 - The tests run under the existing PostgreSQL 16 GitHub Actions service container when CI executes.
 
+### H3B-02H — Fake Provider fault matrix and live acceptance boundary
+
+- Fake Provider coverage includes successful publish, idempotent retry, conflicting Tag/Release metadata, Tag drift, non-canonical host, lease contention/loss, 401/403-style rejection, 422 validation rejection, 429 rate limiting, transport failure, and lost Tag/Release create responses.
+- A real non-production GitHub Release App E2E run is intentionally not simulated. It requires an explicitly configured test repository, least-privilege Release App installation, controlled test candidate and operator-approved test publication.
+
 ## Not yet completed
 
 - H3B-02D: SQLite/PostgreSQL fenced lease, renewal before Provider calls, single-writer contention and stale-owner protection (implemented; integration validation pending).
 - H3B-02E: provider failure classification, safe immutable recovery evidence and lost-response reconciliation tests (implemented; CI validation pending).
 - H3B-02F: publisher identity, role, tenant membership, platform-admin and separation-of-duties regression matrix (implemented; CI validation pending).
 - H3B-02G: PostgreSQL multi-runtime lease contention and expired-owner crash recovery integration tests (implemented; CI validation pending).
-- H3B-02H: full Fake Provider and non-production GitHub E2E acceptance.
+- H3B-02H: Fake Provider fault matrix (implemented; CI validation pending). Real non-production GitHub Release App E2E remains pending dedicated credentials and operator approval.
 
 ## Validation status
 
