@@ -66,8 +66,15 @@ class SoftwareReleaseReconciliationService:
         tag = self.release_provider.get_tag_ref(repository, tag_name)
         release = self.release_provider.get_release_by_tag(repository, tag_name)
         if tag is None:
-            status = "drifted" if was_published else "tag_missing"
-            reason = "published tag is missing" if was_published else "tag is not present; explicit publisher retry is required"
+            if was_published:
+                status = "drifted"
+                reason = "published tag is missing"
+            elif release is not None:
+                status = "blocked"
+                reason = "a GitHub Release exists without its required tag; operator investigation is required"
+            else:
+                status = "tag_missing"
+                reason = "tag is not present; explicit publisher retry is required"
         elif (tag.get("ref") != f"refs/tags/{tag_name}"
               or tag.get("object_type") != "commit"
               or tag.get("object_sha") != target_sha):

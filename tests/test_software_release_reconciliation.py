@@ -97,6 +97,12 @@ class SoftwareReleaseReconciliationTests(unittest.TestCase):
         self.assertEqual(result["status"], "tag_missing")
         self.assertEqual([x[0] for x in self.provider.calls], ["get_tag", "get_release"])
 
+    def test_orphan_release_without_tag_is_blocked_not_retryable(self):
+        self.provider.release = self.valid_release()
+        result = self.reconcile()
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("without its required tag", result["reason"])
+
     def test_tag_without_release_is_reported_as_release_missing(self):
         self.provider.tag = self.valid_tag()
         result = self.reconcile()
