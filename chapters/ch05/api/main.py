@@ -3,12 +3,12 @@ import logging
 import re
 import time
 import uuid
-from fastapi import FastAPI, Query, Request, Response
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .models import ConsultationCreate, ConsultationCreated, ErrorDetail, ErrorResponse, Pagination
-from .service import ConsultationService, DuplicateRequestError
+from .service import ConsultationService, DuplicateIdempotencyKeyError
 
 logger = logging.getLogger("ch05.api")
 app = FastAPI(
@@ -18,6 +18,7 @@ app = FastAPI(
 )
 service = ConsultationService()
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 def new_request_id() -> str:
@@ -58,12 +59,12 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     )
 
 
-@app.exception_handler(DuplicateRequestError)
-async def duplicate_error_handler(request: Request, exc: DuplicateRequestError):
+@app.exception_handler(DuplicateIdempotencyKeyError)
+async def duplicate_error_handler(request: Request, exc: DuplicateIdempotencyKeyError):
     return JSONResponse(
         status_code=409,
-        content=error_payload(request.state.request_id, "DUPLICATE_REQUEST",
-                              "A consultation with this request ID already exists."),
+        content=error_payload(request.state.request_id, "DUPLICATE_IDEMPOTENCY_KEY",
+                              "This idempotency key has already been used."),
     )
 
 
@@ -83,11 +84,20 @@ async def health():
 
 
 @app.post("/api/v1/consultations", response_model=ConsultationCreated, status_code=201)
-async def create_consultation(payload: ConsultationCreate, request: Request, response: Response):
+async def create_consultation(
+    payload: ConsultationCreate,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    if idempotency_key is not None and not IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
+        return JSONResponse(
+            status_code=422,
+            content=error_payload(request.state.request_id, "INVALID_IDEMPOTENCY_KEY",
+                                  "Idempotency-Key must be 1-128 safe characters."),
+        )
     item = service.create(
-        request.state.request_id, payload.question.strip(), payload.course_code.strip()
+        request.state.request_id, payload.question, payload.course_code, idempotency_key
     )
-    response.headers["X-Request-ID"] = request.state.request_id
     return ConsultationCreated(item=item, request_id=request.state.request_id)
 
 
