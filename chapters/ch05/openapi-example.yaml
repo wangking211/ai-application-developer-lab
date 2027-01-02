@@ -16,9 +16,16 @@ paths:
       parameters:
         - in: header
           name: X-Request-ID
+          description: Trace correlation only; not an idempotency key.
           schema:
             type: string
             maxLength: 64
+        - in: header
+          name: Idempotency-Key
+          description: Optional key to prevent duplicate resource creation.
+          schema:
+            type: string
+            maxLength: 128
       requestBody:
         required: true
         content:
@@ -32,7 +39,7 @@ paths:
                 course_code: {type: string, maxLength: 40}
       responses:
         "201": {description: Consultation created}
-        "409": {description: Duplicate request ID}
+        "409": {description: Duplicate idempotency key}
         "422": {description: Validation error}
     get:
       summary: List consultations
