@@ -74,12 +74,15 @@ class ServiceTests(unittest.TestCase):
     def test_logs_request_id_without_question(self):
         stream = StringIO()
         logger = logging.getLogger("ch04.test.redaction")
+        previous_level = logger.level
+        logger.setLevel(logging.INFO)
         handler = logging.StreamHandler(stream)
         logger.addHandler(handler)
         try:
             create_consultation_draft(ConsultationRequest("r-private", "私密问题内容"), logger=logger)
         finally:
             logger.removeHandler(handler)
+            logger.setLevel(previous_level)
         output = stream.getvalue()
         self.assertIn("r-private", output)
         self.assertNotIn("私密问题内容", output)
