@@ -35,7 +35,7 @@ async def request_context(request: Request, call_next):
     response.headers["X-Request-ID"] = request_id
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     logger.info("http_request request_id=%s method=%s path=%s status=%s elapsed_ms=%s",
-                request_id, request.method, request.url.path, response.status_code, elapsed_ms)
+                request_id, request.method, getattr(request.scope.get("route"), "path", "<unmatched>"), response.status_code, elapsed_ms)
     return response
 
 
@@ -70,9 +70,10 @@ async def duplicate_error_handler(request: Request, exc: DuplicateIdempotencyKey
 
 @app.exception_handler(Exception)
 async def unexpected_error_handler(request: Request, exc: Exception):
-    logger.exception("unhandled_error request_id=%s", request.state.request_id)
+    logger.error("unhandled_error request_id=%s", request.state.request_id)
     return JSONResponse(
         status_code=500,
+        headers={"X-Request-ID": request.state.request_id},
         content=error_payload(request.state.request_id, "INTERNAL_ERROR",
                               "An unexpected server error occurred."),
     )

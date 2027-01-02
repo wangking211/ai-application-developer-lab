@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from chapters.ch05.api.main import app, service
@@ -90,6 +91,22 @@ class ConsultationApiTests(unittest.TestCase):
         response = self.client.get("/api/v1/consultations?page=0")
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json()["error"]["code"], "VALIDATION_ERROR")
+
+    def test_unexpected_error_is_redacted_and_correlated(self):
+        client = TestClient(app, raise_server_exceptions=False)
+        with patch.object(service, "create", side_effect=RuntimeError("sensitive sentinel")):
+            with self.assertLogs("ch05.api", level="ERROR") as logs:
+                response = client.post(
+                    "/api/v1/consultations",
+                    headers={"X-Request-ID": "trace-500"},
+                    json={"question": "合成问题"},
+                )
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.headers["X-Request-ID"], "trace-500")
+        self.assertEqual(response.json()["request_id"], "trace-500")
+        self.assertEqual(response.json()["error"]["code"], "INTERNAL_ERROR")
+        self.assertNotIn("sensitive sentinel", response.text)
+        self.assertNotIn("sensitive sentinel", "\n".join(logs.output))
 
     def test_page_size_over_limit_is_rejected(self):
         response = self.client.get("/api/v1/consultations?page_size=101")
