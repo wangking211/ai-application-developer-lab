@@ -35,6 +35,7 @@ jobs:
         run: pip install -r requirements.txt -r requirements-test.txt -r requirements-github.txt
       - name: Verify release publisher policy, provider recovery and fenced lease behavior
         run: |
+          python -m unittest discover -s tests -p 'test_github_app_provider.py' -v
           python -m unittest discover -s tests -p 'test_software_release_publisher.py' -v
           python -m unittest discover -s tests -p 'test_state_store.py' -v
       - name: Verify PostgreSQL webhook queue and multi-runtime fenced lease integration
