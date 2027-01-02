@@ -517,6 +517,7 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - H3B-03A：在 GitHub Actions 增加独立发布硬化验收 Job，分别运行 Publisher、SQLite 和 PostgreSQL 定向测试。
 - CI 配置 workflow_dispatch；手动触发需工作流文件先存在默认分支，合并前应依赖 PR pull_request 事件验收。
 - H3B-03A/03B：新增生产化验收 Runbook，明确最小权限 GitHub App、专用测试仓库、真实发布验证步骤、负向用例和签字证据。
+- H3B-03B-01：新增专用 GitHub Release App 最小权限配置规范；实现 AllowlistedGitHubAppReleaseProvider，拒绝非白名单仓库并补充 Provider 边界测试，纳入专项 CI。
 - 测试已增加验证记录不匹配、Tag 漂移、伪造 GitHub URL 和阶段状态场景。
 - 真实非生产 GitHub Release App E2E：需配置专用最小权限凭据和受控测试仓库后验收。
 
