@@ -48,10 +48,19 @@ This branch hardens the existing H3B Publisher without replacing H3A Provider, H
 
 **Limit:** GitHub's Tag/Release APIs do not accept an external fencing token. The lease serializes cooperating publisher instances and is renewed before each request, but cannot cancel an already in-flight HTTP request if a process is paused beyond lease expiry. Keep Provider HTTP timeouts bounded below the 900-second lease TTL; non-production concurrency/crash tests remain required.
 
+### H3B-02E — Provider failure classification and recovery evidence
+
+- Every GitHub Provider call now passes through the lease-renewing adapter.
+- HTTP 408/409/425/429 and 5xx failures, plus transport/unknown failures, record an immutable `needs-reconciliation` phase.
+- Other explicit HTTP failures record `provider-rejected`.
+- Failure evidence records only provider method, exception type and HTTP status; raw provider messages and possible secret-bearing response text are not persisted.
+- Create-tag / create-release response-loss tests verify read-after-write reconciliation rather than blind duplicate creation.
+- A recovered operation can still reach `published`; the earlier failure evidence remains append-only.
+
 ## Not yet completed
 
 - H3B-02D: SQLite/PostgreSQL fenced lease, renewal before Provider calls, single-writer contention and stale-owner protection (implemented; integration validation pending).
-- H3B-02E: systematic provider failure classification, needs-reconciliation event creation and crash injection.
+- H3B-02E: provider failure classification, safe immutable recovery evidence and lost-response reconciliation tests (implemented; CI validation pending).
 - H3B-02F: broader principal, role, tenant and audit regression matrix.
 - H3B-02G: PostgreSQL multi-runtime integration tests.
 - H3B-02H: full Fake Provider and non-production GitHub E2E acceptance.
