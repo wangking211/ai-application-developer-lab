@@ -83,6 +83,18 @@ class PostgresStateStore:
                 )
             """)
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS distributed_leases (
+                    tenant_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    lease_key TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    fencing_token BIGINT NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (tenant_id, namespace, lease_key)
+                )
+            """)
+            conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_github_worker_heartbeat_seen
                 ON github_worker_heartbeats(last_seen_at DESC)
             """)
@@ -225,6 +237,88 @@ class PostgresStateStore:
                 WHERE tenant_id=%s AND namespace=%s AND record_id=%s
             """, (tenant_id, namespace, record_id))
             return row.rowcount == 1
+
+    def acquire_lease(self, *, tenant_id: str, namespace: str,
+                      lease_key: str, owner_id: str,
+                      ttl_seconds: int) -> dict | None:
+        tenant_id = self._validate(tenant_id, "tenant_id")
+        namespace = self._validate(namespace, "namespace")
+        lease_key = self._validate(lease_key, "lease_key")
+        owner_id = self._validate(owner_id, "owner_id")
+        if type(ttl_seconds) is not int or ttl_seconds < 5 or ttl_seconds > 3600:
+            raise ValueError("ttl_seconds must be between 5 and 3600")
+        with self._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    INSERT INTO distributed_leases
+                    (tenant_id,namespace,lease_key,owner_id,fencing_token,expires_at)
+                    VALUES(%s,%s,%s,%s,1,clock_timestamp() + (%s * interval '1 second'))
+                    ON CONFLICT(tenant_id,namespace,lease_key) DO UPDATE SET
+                      owner_id=EXCLUDED.owner_id,
+                      fencing_token=CASE
+                        WHEN distributed_leases.owner_id=EXCLUDED.owner_id
+                         AND distributed_leases.expires_at>clock_timestamp()
+                        THEN distributed_leases.fencing_token
+                        ELSE distributed_leases.fencing_token + 1
+                      END,
+                      expires_at=clock_timestamp() + (%s * interval '1 second'),
+                      updated_at=clock_timestamp()
+                    WHERE distributed_leases.expires_at<=clock_timestamp()
+                       OR distributed_leases.owner_id=EXCLUDED.owner_id
+                    RETURNING owner_id,fencing_token,
+                              extract(epoch FROM expires_at) AS expires_at
+                """, (tenant_id, namespace, lease_key, owner_id,
+                      ttl_seconds, ttl_seconds)).fetchone()
+                if row is None:
+                    return None
+                return {"tenant_id": tenant_id, "namespace": namespace,
+                        "lease_key": lease_key, "owner_id": row["owner_id"],
+                        "fencing_token": row["fencing_token"],
+                        "expires_at": float(row["expires_at"])}
+
+    def renew_lease(self, *, tenant_id: str, namespace: str,
+                    lease_key: str, owner_id: str,
+                    fencing_token: int, ttl_seconds: int) -> bool:
+        tenant_id = self._validate(tenant_id, "tenant_id")
+        namespace = self._validate(namespace, "namespace")
+        lease_key = self._validate(lease_key, "lease_key")
+        owner_id = self._validate(owner_id, "owner_id")
+        if type(fencing_token) is not int or fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+        if type(ttl_seconds) is not int or ttl_seconds < 5 or ttl_seconds > 3600:
+            raise ValueError("ttl_seconds must be between 5 and 3600")
+        with self._connect() as conn:
+            row = conn.execute("""
+                UPDATE distributed_leases
+                SET expires_at=clock_timestamp() + (%s * interval '1 second'),
+                    updated_at=clock_timestamp()
+                WHERE tenant_id=%s AND namespace=%s AND lease_key=?
+                  AND owner_id=%s AND fencing_token=%s
+                  AND expires_at>clock_timestamp()
+                RETURNING fencing_token
+            """.replace("lease_key=?", "lease_key=%s"),
+                (ttl_seconds, tenant_id, namespace, lease_key,
+                 owner_id, fencing_token)).fetchone()
+        return row is not None
+
+    def release_lease(self, *, tenant_id: str, namespace: str,
+                      lease_key: str, owner_id: str,
+                      fencing_token: int) -> bool:
+        tenant_id = self._validate(tenant_id, "tenant_id")
+        namespace = self._validate(namespace, "namespace")
+        lease_key = self._validate(lease_key, "lease_key")
+        owner_id = self._validate(owner_id, "owner_id")
+        if type(fencing_token) is not int or fencing_token < 1:
+            raise ValueError("fencing_token must be positive")
+        with self._connect() as conn:
+            row = conn.execute("""
+                DELETE FROM distributed_leases
+                WHERE tenant_id=%s AND namespace=%s AND lease_key=%s
+                  AND owner_id=%s AND fencing_token=%s
+                RETURNING fencing_token
+            """, (tenant_id, namespace, lease_key, owner_id,
+                  fencing_token)).fetchone()
+        return row is not None
 
     def claim_webhook_event(self, *, tenant_id: str, worker_id: str,
                             lease_seconds: int, max_attempts: int) -> dict | None:
