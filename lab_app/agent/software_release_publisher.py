@@ -33,6 +33,7 @@ class SoftwareReleasePublisher:
         for obj, method, label in (
             (candidate_service, "get_candidate", "candidate_service"),
             (governance_service, "get_approval", "governance_service"),
+            (governance_service, "get_verification", "governance_service.get_verification"),
             (state_store, "claim_once", "state_store.claim_once"),
             (state_store, "get", "state_store.get"),
             (release_provider, "get_tag_ref", "release_provider.get_tag_ref"),
@@ -96,6 +97,22 @@ class SoftwareReleasePublisher:
             raise PermissionError("release candidate tenant does not match")
         approval = self.governance_service.get_approval(
             tenant_id=tenant_id, candidate_id=candidate_id)
+        # Re-validate the exact H2 verification referenced by the approval.
+        # Publisher is a separate trust boundary; do not trust only the
+        # approval record's claimed candidate fingerprint.
+        verification_id = approval.get("verification_id")
+        if not isinstance(verification_id, str) or not verification_id.strip():
+            raise PermissionError("release approval must reference a verification record")
+        verification = self.governance_service.get_verification(
+            tenant_id=tenant_id, verification_id=verification_id)
+        if (not isinstance(verification, dict)
+                or verification.get("tenant_id") != tenant_id
+                or verification.get("verification_id", verification_id) != verification_id
+                or verification.get("candidate_id") != candidate_id
+                or verification.get("candidate_content_sha256") != candidate.get("content_sha256")
+                or verification.get("status") != "passed"):
+            raise PermissionError("a matching passed release verification is required")
+
         if (approval.get("candidate_id") != candidate_id
                 or approval.get("tenant_id") != tenant_id
                 or approval.get("candidate_content_sha256") != candidate.get("content_sha256")
