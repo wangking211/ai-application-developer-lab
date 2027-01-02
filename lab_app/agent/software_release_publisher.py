@@ -75,14 +75,6 @@ class SoftwareReleasePublisher:
         operation = self.state_store.get(
             tenant_id=tenant_id, namespace=self.OPERATION_NAMESPACE,
             record_id=operation_id)
-        stored = self.state_store.list(
-            tenant_id=tenant_id, namespace=self.EVENT_NAMESPACE, limit=1000)
-        events = []
-        for item in stored:
-            record = item.get("payload") or {}
-            if record.get("tenant_id") == tenant_id and record.get("operation_id") == operation_id:
-                events.append(record)
-        events.sort(key=lambda item: item.get("recorded_at", ""))
         phase_status = {
             "tag-verified": "tag_verified",
             "release-verified": "release_verified",
@@ -92,15 +84,24 @@ class SoftwareReleasePublisher:
             "needs-reconciliation": "needs_reconciliation",
             "provider-rejected": "provider_rejected",
         }
-        latest_phase = events[-1].get("phase") if events else None
-        status = phase_status.get(latest_phase, operation.get("status", "publishing"))
-        # Return a safe projection; event payloads remain immutable in storage.
+        observed = []
+        for phase, status in phase_status.items():
+            try:
+                event = self.state_store.get(
+                    tenant_id=tenant_id, namespace=self.EVENT_NAMESPACE,
+                    record_id=f"{operation_id}:{phase}")
+                observed.append((event.get("recorded_at", ""), phase, status))
+            except KeyError:
+                continue
+        observed.sort(key=lambda item: item[0])
+        latest_phase = observed[-1][1] if observed else None
+        status = observed[-1][2] if observed else operation.get("status", "publishing")
         return {
             **operation,
             "status": status,
             "latest_phase": latest_phase,
-            "event_count": len(events),
-            "updated_at": events[-1].get("recorded_at") if events else operation.get("created_at"),
+            "event_count": len(observed),
+            "updated_at": observed[-1][0] if observed else operation.get("created_at"),
         }
 
     def publish(self, *, tenant_id: str, candidate_id: str,
