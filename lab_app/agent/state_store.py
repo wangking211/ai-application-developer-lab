@@ -255,10 +255,12 @@ class SQLiteStateStore:
             raise ValueError("fencing_token must be positive")
         with self._lock, self._connect() as db:
             cursor = db.execute("""
-                DELETE FROM distributed_leases
+                UPDATE distributed_leases
+                SET expires_at=?,updated_at=CURRENT_TIMESTAMP
                 WHERE tenant_id=? AND namespace=? AND lease_key=?
-                  AND owner_id=? AND fencing_token=?
-            """, (tenant_id, namespace, lease_key, owner_id, fencing_token))
+                  AND owner_id=? AND fencing_token=? AND expires_at>?
+            """, (time.time(), tenant_id, namespace, lease_key,
+                  owner_id, fencing_token, time.time()))
         return cursor.rowcount == 1
 
     def delete(self, *, tenant_id: str, namespace: str, record_id: str) -> bool:
