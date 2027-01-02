@@ -2,7 +2,8 @@ import json
 import unittest
 
 from lab_app.agent.github_app_provider import (GitHubAPIError, GitHubAppReadProvider,
-                                                   GitHubAppMergeProvider, GitHubAppReleaseProvider)
+                                                   GitHubAppMergeProvider, GitHubAppReleaseProvider,
+                                                   AllowlistedGitHubAppReleaseProvider)
 
 
 class FakeTransport:
@@ -238,6 +239,58 @@ class GitHubAppProviderTests(unittest.TestCase):
             installation_token_provider=lambda: "", transport=FakeTransport([]))
         with self.assertRaises(RuntimeError):
             provider.fetch_pr("acme/project", 1)
+
+
+class AllowlistedReleaseProviderTests(unittest.TestCase):
+    def test_rejects_repository_outside_trusted_allowlist_before_http(self):
+        transport = FakeTransport([])
+        provider = AllowlistedGitHubAppReleaseProvider(
+            installation_token_provider=lambda: "token",
+            transport=transport,
+            allowed_repositories={"acme/lab005-release-acceptance"},
+        )
+        with self.assertRaisesRegex(PermissionError, "not installed for this repository"):
+            provider.get_tag_ref("acme/production", "0.0.0-test")
+        self.assertEqual(transport.calls, [])
+
+    def test_rejects_empty_or_malformed_allowlist(self):
+        with self.assertRaisesRegex(ValueError, "non-empty trusted"):
+            AllowlistedGitHubAppReleaseProvider(
+                installation_token_provider=lambda: "token",
+                transport=FakeTransport([]),
+                allowed_repositories=set(),
+            )
+        with self.assertRaisesRegex(ValueError, "safe owner/name"):
+            AllowlistedGitHubAppReleaseProvider(
+                installation_token_provider=lambda: "token",
+                transport=FakeTransport([]),
+                allowed_repositories={"acme/../production"},
+            )
+
+    def test_allowlisted_repository_can_read_tag(self):
+        transport = FakeTransport([(200, {
+            "ref": "refs/tags/0.0.0-test",
+            "object": {"type": "commit", "sha": "a" * 40},
+        })])
+        provider = AllowlistedGitHubAppReleaseProvider(
+            installation_token_provider=lambda: "token",
+            transport=transport,
+            allowed_repositories={"acme/lab005-release-acceptance"},
+        )
+        result = provider.get_tag_ref("acme/lab005-release-acceptance", "0.0.0-test")
+        self.assertEqual(result["object_sha"], "a" * 40)
+        self.assertIn("/repos/acme/lab005-release-acceptance/", transport.calls[0]["url"])
+
+    def test_release_adapter_does_not_expose_unsupported_mutations(self):
+        provider = AllowlistedGitHubAppReleaseProvider(
+            installation_token_provider=lambda: "token",
+            transport=FakeTransport([]),
+            allowed_repositories={"acme/lab005-release-acceptance"},
+        )
+        for name in ("update_tag_ref", "delete_tag_ref", "push_branch",
+                     "merge_pull_request", "upload_release_asset",
+                     "create_deployment", "dispatch_workflow"):
+            self.assertFalse(hasattr(provider, name), name)
 
 
 if __name__ == "__main__":
