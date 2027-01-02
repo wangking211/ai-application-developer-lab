@@ -36,9 +36,21 @@ This branch hardens the existing H3B Publisher without replacing H3A Provider, H
 - `lab_app/agent/software_release_publisher.py`
 - `tests/test_software_release_publisher.py`
 
+### H3B-02D — Fenced publication lease
+
+- SQLite and PostgreSQL state stores now expose acquire / renew / release lease operations.
+- Lease identity is tenant + namespace + candidate ID.
+- A monotonic fencing token is retained across release and reacquisition; releasing a lease expires its row rather than deleting it, so the token cannot reset.
+- Publisher uses a unique owner ID, refuses a concurrent active owner, and renews the lease before every GitHub Provider read/write.
+- If renewal fails, the publisher fails closed and performs no further GitHub calls.
+- SQLite tests cover single owner, renewal ownership, monotonic fencing and stale-owner release rejection.
+- PostgreSQL integration tests cover concurrent claim winner, monotonic takeover and owner-scoped renewal.
+
+**Limit:** GitHub's Tag/Release APIs do not accept an external fencing token. The lease serializes cooperating publisher instances and is renewed before each request, but cannot cancel an already in-flight HTTP request if a process is paused beyond lease expiry. Keep Provider HTTP timeouts bounded below the 900-second lease TTL; non-production concurrency/crash tests remain required.
+
 ## Not yet completed
 
-- H3B-02D: database-backed operation lease / fencing and multi-instance single-writer protection.
+- H3B-02D: SQLite/PostgreSQL fenced lease, renewal before Provider calls, single-writer contention and stale-owner protection (implemented; integration validation pending).
 - H3B-02E: systematic provider failure classification, needs-reconciliation event creation and crash injection.
 - H3B-02F: broader principal, role, tenant and audit regression matrix.
 - H3B-02G: PostgreSQL multi-runtime integration tests.
