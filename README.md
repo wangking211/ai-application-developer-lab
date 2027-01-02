@@ -510,6 +510,7 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - H3B-02B：GitHub Release 创建/读取后再次核验 Tag ref、lightweight commit object 与 merge SHA；Release URL 使用严格 canonical host/path 校验。
 - H3B-02C：发布查询根据已持久化的不可变阶段事件派生当前状态。
 - H3B-02D：SQLite/PostgreSQL 增加 tenant-scoped fenced lease；发布过程在每次 GitHub Provider 调用前续租，租约丢失时 fail-closed；保留单调递增 fencing token。
+- H3B-02E：GitHub Provider 异常分类为 needs-reconciliation / provider-rejected；只记录安全错误元数据；测试创建请求响应丢失后的远端核对恢复。
 - 测试已增加验证记录不匹配、Tag 漂移、伪造 GitHub URL 和阶段状态场景。
 - H3B-02D～02H：并发租约、异常恢复、权限审计、PostgreSQL 多实例与端到端验收仍待完成。
 
