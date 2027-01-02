@@ -277,7 +277,7 @@ class SoftwareReleasePublisher:
                 self._provider_call(lease, "create_tag_ref", repository, tag_name, merge_sha)
             except Exception:
                 # Creation may have succeeded remotely while the response was lost.
-                tag = self.release_provider.get_tag_ref(repository, tag_name)
+                tag = self._provider_call(lease, "get_tag_ref", repository, tag_name)
                 if tag is None or tag.get("object_type") != "commit" or tag.get("object_sha") != merge_sha:
                     raise
             tag = self.release_provider.get_tag_ref(repository, tag_name)
@@ -305,7 +305,7 @@ class SoftwareReleasePublisher:
                     prerelease=prerelease)
             except Exception:
                 # On timeout/conflict, never blindly create again: reconcile first.
-                release = self.release_provider.get_release_by_tag(repository, tag_name)
+                release = self._provider_call(lease, "get_release_by_tag", repository, tag_name)
                 if release is None:
                     raise
             release = self.release_provider.get_release_by_tag(repository, tag_name)
