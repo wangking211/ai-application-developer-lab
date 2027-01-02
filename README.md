@@ -515,6 +515,7 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - H3B-02G：增加 PostgreSQL 独立 StateStore 实例并发争抢、过期租约接管和旧 owner fencing 集成测试。
 - H3B-02H：补充 Fake Provider 的 422/429、传输失败、创建响应丢失、Tag 漂移等故障矩阵；真实 Release App E2E 仍需专用测试凭据与人工批准。
 - H3B-03A：在 GitHub Actions 增加独立发布硬化验收 Job，分别运行 Publisher、SQLite 和 PostgreSQL 定向测试。
+- CI 支持 workflow_dispatch，可由维护者在 GitHub Actions 选择功能分支手动触发专项验收。
 - H3B-03A/03B：新增生产化验收 Runbook，明确最小权限 GitHub App、专用测试仓库、真实发布验证步骤、负向用例和签字证据。
 - 测试已增加验证记录不匹配、Tag 漂移、伪造 GitHub URL 和阶段状态场景。
 - 真实非生产 GitHub Release App E2E：需配置专用最小权限凭据和受控测试仓库后验收。
