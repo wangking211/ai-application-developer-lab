@@ -85,11 +85,17 @@ class ReleaseApprovalRequest(_ScopedRequest):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class ReleasePublishRequest(_ScopedRequest):
+    confirm_publish: StrictBool
+    reason: str = Field(min_length=1, max_length=1000)
+
+
 def install_software_run_delivery_api(app: FastAPI, *, delivery,
                                       admin_authorizer, pr_lifecycle=None,
                                       remediation_service=None, merge_service=None,
                                       release_service=None,
                                       release_governance_service=None,
+                                      release_publisher=None,
                                       prefix: str = "/api") -> None:
     """Mount tenant-scoped operator actions; Agent Nodes cannot approve or publish releases."""
     router = APIRouter(prefix=prefix)
@@ -295,6 +301,26 @@ def install_software_run_delivery_api(app: FastAPI, *, delivery,
             raise HTTPException(status_code=503, detail="release governance is not configured")
         return invoke(lambda: release_governance_service.get_approval(
             tenant_id=tenant_id, candidate_id=candidate_id))
+
+    @router.post("/admin/release-candidates/{candidate_id}/publish")
+    def publish_release_candidate(candidate_id: str, request: ReleasePublishRequest,
+                                  principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if release_publisher is None:
+            raise HTTPException(status_code=503, detail="GitHub Release publisher is not configured")
+        return invoke(lambda: release_publisher.publish(
+            tenant_id=request.tenant_id, candidate_id=candidate_id,
+            actor=principal, confirm_publish=request.confirm_publish,
+            reason=request.reason))
+
+    @router.get("/admin/release-publications/{operation_id}")
+    def get_release_publication(operation_id: str, tenant_id: str,
+                                principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        if release_publisher is None:
+            raise HTTPException(status_code=503, detail="GitHub Release publisher is not configured")
+        return invoke(lambda: release_publisher.get_publication(
+            tenant_id=tenant_id, operation_id=operation_id))
 
     @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")
     def release(run_id: str, request: ReleaseRequest,

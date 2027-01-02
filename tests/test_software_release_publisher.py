@@ -1,0 +1,187 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from lab_app.agent.software_release_publisher import SoftwareReleasePublisher
+from lab_app.agent.state_store import SQLiteStateStore
+
+
+class CandidateService:
+    def __init__(self):
+        self.candidate = {
+            "candidate_id": "rc-123", "tenant_id": "tenant-a",
+            "project_id": "project-x", "version": "1.2.3",
+            "channel": "stable", "tag_name": "v1.2.3",
+            "content_sha256": "a" * 64,
+            "source": {
+                "repository": "acme/project",
+                "merge_commit_sha": "b" * 40,
+            },
+            "release_notes": "Verified release notes.",
+        }
+
+    def get_candidate(self, *, tenant_id, candidate_id):
+        if tenant_id != "tenant-a" or candidate_id != "rc-123":
+            raise KeyError("candidate not found")
+        return self.candidate
+
+
+class GovernanceService:
+    def __init__(self):
+        self.approval = {
+            "tenant_id": "tenant-a", "candidate_id": "rc-123",
+            "candidate_content_sha256": "a" * 64,
+            "approval_sha256": "c" * 64,
+            "approver_id": "release-approver",
+        }
+
+    def get_approval(self, *, tenant_id, candidate_id):
+        if tenant_id != "tenant-a" or candidate_id != "rc-123":
+            raise KeyError("approval not found")
+        return self.approval
+
+
+class ReleaseProvider:
+    def __init__(self):
+        self.tag = None
+        self.release = None
+        self.calls = []
+
+    def get_tag_ref(self, repository, tag_name):
+        self.calls.append(("get_tag", repository, tag_name))
+        return self.tag
+
+    def create_tag_ref(self, repository, tag_name, target_commit_sha):
+        self.calls.append(("create_tag", repository, tag_name, target_commit_sha))
+        if self.tag is not None:
+            raise RuntimeError("tag already exists")
+        self.tag = {
+            "ref": f"refs/tags/{tag_name}", "object_type": "commit",
+            "object_sha": target_commit_sha,
+        }
+        return self.tag
+
+    def get_release_by_tag(self, repository, tag_name):
+        self.calls.append(("get_release", repository, tag_name))
+        return self.release
+
+    def create_release(self, repository, tag_name, *, target_commit_sha,
+                       name, body, prerelease):
+        self.calls.append(("create_release", repository, tag_name, target_commit_sha))
+        if self.release is not None:
+            raise RuntimeError("release already exists")
+        self.release = {
+            "id": 99, "tag_name": tag_name, "name": name,
+            "html_url": f"https://github.com/{repository}/releases/tag/{tag_name}",
+            "draft": False, "prerelease": prerelease,
+        }
+        return self.release
+
+
+class SoftwareReleasePublisherTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = SQLiteStateStore(Path(self.temp.name) / "publisher.db")
+        self.candidates = CandidateService()
+        self.governance = GovernanceService()
+        self.provider = ReleaseProvider()
+        self.publisher = SoftwareReleasePublisher(
+            candidate_service=self.candidates,
+            governance_service=self.governance,
+            state_store=self.store, release_provider=self.provider)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def actor(self):
+        return {
+            "user_id": "publisher-1", "tenant_id": "tenant-a",
+            "tenant_ids": ["tenant-a"], "roles": ["release_publisher"],
+        }
+
+    def publish(self):
+        return self.publisher.publish(
+            tenant_id="tenant-a", candidate_id="rc-123",
+            actor=self.actor(), confirm_publish=True,
+            reason="Approved release window.")
+
+    def test_publish_creates_exact_tag_and_release_and_records_immutable_result(self):
+        result = self.publish()
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(result["target_commit_sha"], "b" * 40)
+        self.assertEqual(result["tag_name"], "v1.2.3")
+        self.assertFalse(result["prerelease"])
+        self.assertEqual(result["release_id"], 99)
+        self.assertIn(("create_tag", "acme/project", "v1.2.3", "b" * 40),
+                      self.provider.calls)
+        self.assertIn(("create_release", "acme/project", "v1.2.3", "b" * 40),
+                      self.provider.calls)
+        persisted = self.publisher.get_publication(
+            tenant_id="tenant-a", operation_id=result["operation_id"])
+        self.assertEqual(persisted["status"], "published")
+
+    def test_retry_reconciles_existing_remote_release_without_duplicate_create(self):
+        first = self.publish()
+        create_calls = [call for call in self.provider.calls
+                        if call[0] in {"create_tag", "create_release"}]
+        second = self.publish()
+        self.assertEqual(second["operation_id"], first["operation_id"])
+        self.assertEqual(
+            [call for call in self.provider.calls
+             if call[0] in {"create_tag", "create_release"}], create_calls)
+
+    def test_existing_tag_pointing_to_other_commit_is_never_moved(self):
+        self.provider.tag = {
+            "ref": "refs/tags/v1.2.3", "object_type": "commit",
+            "object_sha": "d" * 40,
+        }
+        with self.assertRaisesRegex(PermissionError, "will not be moved"):
+            self.publish()
+        self.assertFalse(any(call[0] == "create_tag" for call in self.provider.calls))
+
+    def test_existing_release_with_conflicting_prerelease_metadata_is_blocked(self):
+        self.provider.tag = {
+            "ref": "refs/tags/v1.2.3", "object_type": "commit",
+            "object_sha": "b" * 40,
+        }
+        self.provider.release = {
+            "id": 5, "tag_name": "v1.2.3", "html_url": "https://github.com/acme/project/releases/5",
+            "draft": False, "prerelease": True,
+        }
+        with self.assertRaisesRegex(PermissionError, "metadata conflicts"):
+            self.publish()
+        self.assertFalse(any(call[0] == "create_release" for call in self.provider.calls))
+
+    def test_release_approval_must_match_current_candidate_fingerprint(self):
+        self.governance.approval["candidate_content_sha256"] = "f" * 64
+        with self.assertRaisesRegex(PermissionError, "matching independent"):
+            self.publish()
+        self.assertEqual(self.provider.calls, [])
+
+    def test_publisher_must_be_distinct_from_release_approver_and_have_role(self):
+        actor = self.actor()
+        actor["user_id"] = "release-approver"
+        with self.assertRaisesRegex(PermissionError, "different from the release approver"):
+            self.publisher.publish(
+                tenant_id="tenant-a", candidate_id="rc-123",
+                actor=actor, confirm_publish=True, reason="Approved.")
+        actor = self.actor()
+        actor["roles"] = ["admin"]
+        with self.assertRaisesRegex(PermissionError, "release_publisher"):
+            self.publisher.publish(
+                tenant_id="tenant-a", candidate_id="rc-123",
+                actor=actor, confirm_publish=True, reason="Approved.")
+
+    def test_publish_requires_explicit_confirmation(self):
+        with self.assertRaises(ValueError):
+            self.publisher.publish(
+                tenant_id="tenant-a", candidate_id="rc-123",
+                actor=self.actor(), confirm_publish=False, reason="Approved.")
+        self.assertEqual(self.provider.calls, [])
+
+    def test_prerelease_channel_sets_github_prerelease_flag(self):
+        self.candidates.candidate["channel"] = "rc"
+        self.candidates.candidate["version"] = "1.3.0-rc.1"
+        self.candidates.candidate["tag_name"] = "v1.3.0-rc.1"
+        result = self.publish()
+        self.assertTrue(result["prerelease"])

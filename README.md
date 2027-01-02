@@ -480,3 +480,15 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - Release 创建校验 tag、release ID、draft/prerelease 和 canonical URL；不上传二进制资产、不部署。
 - runtime 可选注入 Release App，兼容未配置 Release App 的既有环境；不向 Agent Node 暴露凭据。
 - 详见 `docs/LAB-005I-03B-03B2H3A_GitHub_Release_App_Provider.md`。
+
+
+### LAB-005I-03B-03B2H3B：GitHub Release 发布编排
+
+- 新增 `SoftwareReleasePublisher`，仅允许具有 `release_publisher` 权限的独立人员发布已完成 H2 验证和审批的候选版本。
+- 发布操作先持久化幂等声明，再创建/核对 Git Tag 和 GitHub Release。
+- Tag 必须是 lightweight tag，并精确指向已审批的 merge commit SHA；已有 Tag 不一致时拒绝移动。
+- 超时后先读取 GitHub 远端状态进行 reconciliation，不盲目重复创建。
+- 发布过程采用 append-only operation/event 记录，保存 tag-verified、release-verified、published 或冲突证据。
+- 新增 API：`POST /api/admin/release-candidates/{candidate_id}/publish`、`GET /api/admin/release-publications/{operation_id}`。
+- Release Publisher 仅在独立 Release App 与完整 H2 governance adapters 均配置后启用。
+- 详见 `docs/LAB-005I-03B-03B2H3B_Durable_GitHub_Release_Publication.md`。

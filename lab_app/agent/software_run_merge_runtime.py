@@ -22,6 +22,7 @@ from lab_app.agent.github_sync import GitHubPullRequestSyncManager
 from lab_app.agent.software_run_delivery_api import install_software_run_delivery_api
 from lab_app.agent.software_release import PostgresSoftwareReleaseService
 from lab_app.agent.software_release_governance import SoftwareReleaseGovernanceService
+from lab_app.agent.software_release_publisher import SoftwareReleasePublisher
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class SoftwareRunMergeRuntime:
     release_service: PostgresSoftwareReleaseService
     release_governance_service: SoftwareReleaseGovernanceService | None
     release_provider: GitHubAppReleaseProvider | None
+    release_publisher: SoftwareReleasePublisher | None
 
 
 def install_software_run_merge_runtime(
@@ -117,20 +119,31 @@ def install_software_run_merge_runtime(
             sbom_validator=sbom_validator,
             policy_evaluator=release_policy_evaluator)
 
+    release_publisher = None
+    if release_provider is not None and release_governance_service is not None:
+        release_publisher = SoftwareReleasePublisher(
+            candidate_service=release_service,
+            governance_service=release_governance_service,
+            state_store=state_store,
+            release_provider=release_provider)
+
     install_software_run_delivery_api(
         app, delivery=delivery, admin_authorizer=admin_authorizer,
         pr_lifecycle=pr_lifecycle, remediation_service=remediation_service,
         merge_service=merge_service, release_service=release_service,
         release_governance_service=release_governance_service,
+        release_publisher=release_publisher,
         prefix=prefix)
     runtime = SoftwareRunMergeRuntime(
         read_provider=read_provider, merge_provider=merge_provider,
         sync_manager=sync_manager, pr_lifecycle=pr_lifecycle,
         merge_service=merge_service, release_service=release_service,
         release_governance_service=release_governance_service,
-        release_provider=release_provider)
+        release_provider=release_provider,
+        release_publisher=release_publisher)
     app.state.software_run_merge_runtime = runtime
     app.state.software_release_service = release_service
     app.state.software_release_governance_service = release_governance_service
     app.state.github_app_release_provider = release_provider
+    app.state.software_release_publisher = release_publisher
     return runtime

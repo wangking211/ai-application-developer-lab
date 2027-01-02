@@ -184,6 +184,31 @@ class SoftwareRunMergeRuntimeTests(unittest.TestCase):
         self.assertIsNone(runtime.release_provider)
         self.assertIsNone(app.state.github_app_release_provider)
 
+    def test_release_publisher_is_wired_only_when_release_app_and_governance_are_configured(self):
+        app = FastAPI()
+        runtime = install_software_run_merge_runtime(
+            app, delivery=self.delivery, state_store=self.state,
+            read_installation_token_provider=self.read_tokens,
+            merge_installation_token_provider=self.merge_tokens,
+            release_installation_token_provider=self.release_tokens,
+            admin_authorizer=lambda: {"user_id": "admin", "is_platform_admin": True},
+            artifact_verifier=FakeArtifactVerifier(),
+            sbom_validator=FakeSBOMValidator(),
+            release_policy_evaluator=FakeReleasePolicy())
+        self.assertIsNotNone(runtime.release_provider)
+        self.assertIsNotNone(runtime.release_governance_service)
+        self.assertIsNotNone(runtime.release_publisher)
+        self.assertIs(app.state.software_release_publisher,
+                      runtime.release_publisher)
+
+    def test_publish_api_fails_closed_without_release_publisher(self):
+        response = self.client.post(
+            "/api/admin/release-candidates/rc-123/publish",
+            json={"tenant_id": "tenant-a", "confirm_publish": True,
+                  "reason": "Approved release."})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("publisher is not configured", response.json()["detail"])
+
     def test_same_token_provider_callable_is_rejected(self):
         app = FastAPI()
         shared = lambda: "shared-token"
