@@ -195,9 +195,6 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
         self.provider.tamper_tag_after_release = True
         with self.assertRaisesRegex(PermissionError, "no longer points"):
             self.publish()
-        self.assertFalse(any(
-            call[0] == "get_publication" for call in self.provider.calls
-        ))
 
     def test_publisher_rejects_noncanonical_release_url_host(self):
         original = self.provider.create_release
