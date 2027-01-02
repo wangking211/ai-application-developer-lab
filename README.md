@@ -512,7 +512,8 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - H3B-02D：SQLite/PostgreSQL 增加 tenant-scoped fenced lease；发布过程在每次 GitHub Provider 调用前续租，租约丢失时 fail-closed；保留单调递增 fencing token。
 - H3B-02E：GitHub Provider 异常分类为 needs-reconciliation / provider-rejected；只记录安全错误元数据；测试创建请求响应丢失后的远端核对恢复。
 - H3B-02F：扩展 Publisher 身份、角色、租户成员关系、平台管理员和职责分离权限回归测试。
+- H3B-02G：增加 PostgreSQL 独立 StateStore 实例并发争抢、过期租约接管和旧 owner fencing 集成测试。
 - 测试已增加验证记录不匹配、Tag 漂移、伪造 GitHub URL 和阶段状态场景。
-- H3B-02G～02H：PostgreSQL 多实例运行验证、Fake Provider 与非生产 GitHub E2E 验收仍待完成。
+- H3B-02H：Fake Provider 完整故障注入与非生产 GitHub Release App E2E 验收仍待完成。
 
 文档：`docs/LAB-005I-03B-03B2H3B-02_Release_Publication_Hardening.md`。当前代码已推送至功能分支，尚未宣称测试通过；需在 CI/本地运行完整测试后再合并。
