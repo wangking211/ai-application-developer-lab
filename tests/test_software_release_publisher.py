@@ -62,6 +62,8 @@ class ReleaseProvider:
         self.calls = []
         self.tamper_tag_after_release = False
         self.fail_release_read = False
+        self.lose_tag_create_response = False
+        self.lose_release_create_response = False
 
     def get_tag_ref(self, repository, tag_name):
         self.calls.append(("get_tag", repository, tag_name))
@@ -75,6 +77,9 @@ class ReleaseProvider:
             "ref": f"refs/tags/{tag_name}", "object_type": "commit",
             "object_sha": target_commit_sha,
         }
+        if self.lose_tag_create_response:
+            self.lose_tag_create_response = False
+            raise RuntimeError("simulated tag create response loss")
         return self.tag
 
     def get_release_by_tag(self, repository, tag_name):
@@ -95,6 +100,9 @@ class ReleaseProvider:
         }
         if self.tamper_tag_after_release and self.tag is not None:
             self.tag = {**self.tag, "object_sha": "d" * 40}
+        if self.lose_release_create_response:
+            self.lose_release_create_response = False
+            raise RuntimeError("simulated release create response loss")
         return self.release
 
 
@@ -124,6 +132,21 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
             tenant_id="tenant-a", candidate_id="rc-123",
             actor=self.actor(), confirm_publish=True,
             reason="Approved release window.")
+
+    def test_publish_recovers_when_tag_create_response_is_lost(self):
+        self.provider.lose_tag_create_response = True
+        result = self.publish()
+        self.assertEqual(result["status"], "published")
+        self.assertTrue(any(call[0] == "create_tag" for call in self.provider.calls))
+        self.assertTrue(any(call[0] == "get_tag" for call in self.provider.calls))
+
+    def test_publish_recovers_when_release_create_response_is_lost(self):
+        self.provider.lose_release_create_response = True
+        result = self.publish()
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(result["release_id"], 99)
+        self.assertGreaterEqual(
+            sum(call[0] == "get_release" for call in self.provider.calls), 2)
 
     def test_publish_creates_exact_tag_and_release_and_records_immutable_result(self):
         result = self.publish()
