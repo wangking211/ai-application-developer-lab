@@ -72,13 +72,15 @@ class SoftwareReleasePublisher:
         operation = self.state_store.get(
             tenant_id=tenant_id, namespace=self.OPERATION_NAMESPACE,
             record_id=operation_id)
-        try:
-            completed = self.state_store.get(
-                tenant_id=tenant_id, namespace=self.EVENT_NAMESPACE,
-                record_id=f"{operation_id}:published")
-            return completed.get("payload") or operation
-        except KeyError:
-            return operation
+        for phase in ("published", "tag-conflict", "release-conflict"):
+            try:
+                event = self.state_store.get(
+                    tenant_id=tenant_id, namespace=self.EVENT_NAMESPACE,
+                    record_id=f"{operation_id}:{phase}")
+                return event.get("payload") or operation
+            except KeyError:
+                continue
+        return operation
 
     def publish(self, *, tenant_id: str, candidate_id: str,
                 actor: dict, confirm_publish: bool, reason: str) -> dict:

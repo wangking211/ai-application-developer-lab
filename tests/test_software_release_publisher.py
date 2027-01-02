@@ -1,3 +1,4 @@
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -138,6 +139,12 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "will not be moved"):
             self.publish()
         self.assertFalse(any(call[0] == "create_tag" for call in self.provider.calls))
+        operation_id = "rp-" + hashlib.sha256(
+            "|".join(("tenant-a", "rc-123", "c" * 64)).encode()
+        ).hexdigest()[:32]
+        status = self.publisher.get_publication(
+            tenant_id="tenant-a", operation_id=operation_id)
+        self.assertEqual(status["status"], "blocked")
 
     def test_existing_release_with_conflicting_prerelease_metadata_is_blocked(self):
         self.provider.tag = {
