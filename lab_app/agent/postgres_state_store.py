@@ -292,11 +292,11 @@ class PostgresStateStore:
                 UPDATE distributed_leases
                 SET expires_at=clock_timestamp() + (%s * interval '1 second'),
                     updated_at=clock_timestamp()
-                WHERE tenant_id=%s AND namespace=%s AND lease_key=?
+                WHERE tenant_id=%s AND namespace=%s AND lease_key=%s
                   AND owner_id=%s AND fencing_token=%s
                   AND expires_at>clock_timestamp()
                 RETURNING fencing_token
-            """.replace("lease_key=?", "lease_key=%s"),
+            """,
                 (ttl_seconds, tenant_id, namespace, lease_key,
                  owner_id, fencing_token)).fetchone()
         return row is not None
@@ -312,9 +312,11 @@ class PostgresStateStore:
             raise ValueError("fencing_token must be positive")
         with self._connect() as conn:
             row = conn.execute("""
-                DELETE FROM distributed_leases
+                UPDATE distributed_leases
+                SET expires_at=clock_timestamp(),updated_at=clock_timestamp()
                 WHERE tenant_id=%s AND namespace=%s AND lease_key=%s
                   AND owner_id=%s AND fencing_token=%s
+                  AND expires_at>clock_timestamp()
                 RETURNING fencing_token
             """, (tenant_id, namespace, lease_key, owner_id,
                   fencing_token)).fetchone()
