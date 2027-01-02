@@ -198,8 +198,19 @@ class SoftwareRunMergeRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(runtime.release_provider)
         self.assertIsNotNone(runtime.release_governance_service)
         self.assertIsNotNone(runtime.release_publisher)
+        self.assertIsNotNone(runtime.release_reconciliation_service)
         self.assertIs(app.state.software_release_publisher,
                       runtime.release_publisher)
+        self.assertIs(app.state.software_release_reconciliation_service,
+                      runtime.release_reconciliation_service)
+
+    def test_reconciliation_api_fails_closed_without_release_publisher(self):
+        response = self.client.post(
+            "/api/admin/release-publications/rp-123/reconcile",
+            json={"tenant_id": "tenant-a"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("reconciliation is not configured",
+                      response.json()["detail"])
 
     def test_publish_api_fails_closed_without_release_publisher(self):
         response = self.client.post(

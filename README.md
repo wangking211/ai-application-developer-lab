@@ -492,3 +492,13 @@ Windows/macOS 目标系统仍需真实部署验收；WinSW 二进制由管理员
 - 新增 API：`POST /api/admin/release-candidates/{candidate_id}/publish`、`GET /api/admin/release-publications/{operation_id}`。
 - Release Publisher 仅在独立 Release App 与完整 H2 governance adapters 均配置后启用。
 - 详见 `docs/LAB-005I-03B-03B2H3B_Durable_GitHub_Release_Publication.md`。
+
+
+### LAB-005I-03B-03B2H3C：发布状态核对与恢复
+
+- 新增 `SoftwareReleaseReconciliationService`，只读核对持久化发布操作与 GitHub 远端 Tag/Release。
+- 状态区分：tag_missing、release_missing、blocked、published、drifted。
+- 当 GitHub 已完成发布但本地完成回执丢失时，根据远端证据恢复发布回执，不重复创建资源。
+- 已发布资源发生丢失或变化时标记 drifted，不自动重建、不移动 Tag。
+- 新增 API：`POST /api/admin/release-publications/{operation_id}/reconcile`、`GET /api/admin/release-reconciliations/{reconciliation_id}`。
+- 详见 `docs/LAB-005I-03B-03B2H3C_Publication_Reconciliation.md`。

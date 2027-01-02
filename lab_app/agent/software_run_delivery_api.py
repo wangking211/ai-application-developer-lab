@@ -90,12 +90,17 @@ class ReleasePublishRequest(_ScopedRequest):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class ReleaseReconciliationRequest(_ScopedRequest):
+    pass
+
+
 def install_software_run_delivery_api(app: FastAPI, *, delivery,
                                       admin_authorizer, pr_lifecycle=None,
                                       remediation_service=None, merge_service=None,
                                       release_service=None,
                                       release_governance_service=None,
                                       release_publisher=None,
+                                      release_reconciliation_service=None,
                                       prefix: str = "/api") -> None:
     """Mount tenant-scoped operator actions; Agent Nodes cannot approve or publish releases."""
     router = APIRouter(prefix=prefix)
@@ -321,6 +326,27 @@ def install_software_run_delivery_api(app: FastAPI, *, delivery,
             raise HTTPException(status_code=503, detail="GitHub Release publisher is not configured")
         return invoke(lambda: release_publisher.get_publication(
             tenant_id=tenant_id, operation_id=operation_id))
+
+    @router.post("/admin/release-publications/{operation_id}/reconcile")
+    def reconcile_release_publication(operation_id: str,
+                                      request: ReleaseReconciliationRequest,
+                                      principal=Depends(admin_authorizer)):
+        authorize(principal, request.tenant_id)
+        if release_reconciliation_service is None:
+            raise HTTPException(status_code=503, detail="release reconciliation is not configured")
+        actor = principal.get("sub") or principal.get("user_id") or ""
+        return invoke(lambda: release_reconciliation_service.reconcile(
+            tenant_id=request.tenant_id, operation_id=operation_id,
+            requested_by=actor))
+
+    @router.get("/admin/release-reconciliations/{reconciliation_id}")
+    def get_release_reconciliation(reconciliation_id: str, tenant_id: str,
+                                   principal=Depends(admin_authorizer)):
+        authorize(principal, tenant_id)
+        if release_reconciliation_service is None:
+            raise HTTPException(status_code=503, detail="release reconciliation is not configured")
+        return invoke(lambda: release_reconciliation_service.get_reconciliation(
+            tenant_id=tenant_id, reconciliation_id=reconciliation_id))
 
     @router.post("/admin/software-runs/{run_id}/delivery/release-workspace")
     def release(run_id: str, request: ReleaseRequest,
