@@ -39,6 +39,13 @@ does not validate later changes. Record the workflow URL, head SHA, conclusion,
 and test summary in the PR before considering merge.
 
 ## 3. Dedicated non-production GitHub test environment
+Before creating the App, follow
+`docs/LAB-005I-03B-03B2H3B-03B-01_GitHub_Release_App_Setup.md` for the exact
+permission and credential boundary. The runtime must use
+`AllowlistedGitHubAppReleaseProvider` with an operator-configured exact
+repository allowlist; this does not replace verifying the App installation's
+own selected-repository restriction in GitHub Settings.
+
 
 Create or designate a disposable GitHub repository, for example
 `<organization>/lab005-release-acceptance`. Do not use a customer repository
