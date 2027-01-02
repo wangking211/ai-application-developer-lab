@@ -86,6 +86,19 @@ Never commit a real `.env`, PEM, JWT, or installation token. Never place
 credentials in workflow YAML, command-line arguments, Agent prompts, test
 fixtures, or screenshots.
 
+### Implemented repository allowlist adapter
+
+The branch now includes `AllowlistedGitHubAppReleaseProvider`. It requires a
+non-empty trusted set of exact `owner/name` repositories, rejects an
+out-of-scope repository before any HTTP request, and retains only the
+Tag/Release read/create surface. Unit tests cover empty/malformed allowlists,
+out-of-scope rejection, allowed Tag reads, and the absence of unsupported
+mutation methods.
+
+This adapter is a defense-in-depth boundary. It does not prove that the
+GitHub App installation itself is restricted to one repository; the operator
+must still verify the installation selection in GitHub Settings.
+
 ## 5. Runtime safeguards required before live E2E
 
 The publisher bootstrap must fail closed unless all of the following are true:
@@ -146,7 +159,7 @@ auditable evidence.
 | Dedicated test repository exists | Not verified |
 | App restricted to one test repository | Not verified |
 | Trusted JWT/token bootstrap | Not yet verified in this branch |
-| Runtime repository allowlist | Must be verified/implemented |
+| Runtime repository allowlist | Implemented in `AllowlistedGitHubAppReleaseProvider`; bootstrap wiring and runtime test pending |
 | CI green on exact PR head | Not verified |
 | Live Tag + Release E2E | Not run |
 
