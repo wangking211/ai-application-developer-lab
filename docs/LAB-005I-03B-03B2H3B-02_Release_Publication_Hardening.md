@@ -1,0 +1,61 @@
+# LAB-005I-03B-03B2H3B-02 — Release Publication Hardening
+
+## Scope
+
+This branch hardens the existing H3B Publisher without replacing H3A Provider, H2 Governance, the durable StateStore or the current API wiring.
+
+## Implemented in this branch
+
+### H3B-02A — Independent verification binding
+
+- Publisher now requires the governance adapter to expose `get_verification`.
+- The approval must reference a non-empty `verification_id`.
+- Publisher reloads that exact verification under the requested tenant.
+- It requires exact verification ID, tenant, candidate, candidate fingerprint and `status=passed`.
+- These checks occur before the first GitHub Provider call.
+- Added negative tests for missing verification reference, failed verification, cross-candidate, cross-tenant and stale fingerprint.
+
+### H3B-02B — Read-after-publish tag integrity and URL validation
+
+- Publisher re-reads the Git tag after Release creation/lookup.
+- The final ref must still be the exact lightweight commit ref and point to the approved merge SHA.
+- A changed or unverifiable Tag blocks publication.
+- Release URL validation now parses the URL and requires HTTPS, exact `github.com` hostname, no userinfo, no query/fragment and a path scoped to the expected repository's Releases.
+- Release ID must be a positive integer.
+- Added tests for tag drift after Release creation and hostile lookalike GitHub URL host.
+
+### H3B-02C — Derived publication phase status
+
+- `get_publication` derives the visible status from immutable phase records rather than returning only the initial operation claim.
+- Supported projections include `tag_verified`, `release_verified`, `published`, `blocked`, `needs_reconciliation` and `provider_rejected`.
+- Phase lookups are bounded to known event IDs; no unbounded event scan is required.
+- Added a test for exposing the latest verified phase after a provider read failure.
+
+## Files changed
+
+- `lab_app/agent/software_release_publisher.py`
+- `tests/test_software_release_publisher.py`
+
+## Not yet completed
+
+- H3B-02D: database-backed operation lease / fencing and multi-instance single-writer protection.
+- H3B-02E: systematic provider failure classification, needs-reconciliation event creation and crash injection.
+- H3B-02F: broader principal, role, tenant and audit regression matrix.
+- H3B-02G: PostgreSQL multi-runtime integration tests.
+- H3B-02H: full Fake Provider and non-production GitHub E2E acceptance.
+
+## Validation status
+
+The GitHub connector confirms the branch commits and file contents. No GitHub Actions run was returned for the latest push commit in the available workflow-run lookup. Therefore tests are **not claimed as executed or passed** in this report. Run locally:
+
+```bash
+python -m unittest tests.test_software_release_publisher -v
+python -m unittest tests.test_software_run_merge_runtime -v
+python -m unittest discover -s tests -v
+```
+
+PostgreSQL tests and a real non-production GitHub Release App test remain separate acceptance requirements.
+
+## Safety boundary
+
+H3B remains a release-only service. This work does not add Tag move/delete, branch push, PR merge, GitHub Actions write, binary asset upload or deployment capability.
