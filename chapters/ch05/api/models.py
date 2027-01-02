@@ -4,12 +4,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class ConsultationCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     question: str = Field(min_length=1, max_length=500)
     course_code: str = Field(default="GENERAL", min_length=1, max_length=40)
 
 
 class ConsultationItem(BaseModel):
+    consultation_id: str
     request_id: str
     question_preview: str
     course_code: str
