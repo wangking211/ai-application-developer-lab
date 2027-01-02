@@ -121,7 +121,33 @@ class SoftwareReleasePublisher:
         if not renewed:
             raise RuntimeError("release publication lease was lost; refusing further GitHub operations")
         method = getattr(self.release_provider, method_name)
-        return method(*args, **kwargs)
+        try:
+            return method(*args, **kwargs)
+        except Exception as exc:
+            status_code = getattr(exc, "status", None)
+            retryable_status = status_code in {408, 409, 425, 429} or (
+                isinstance(status_code, int) and status_code >= 500)
+            phase = "needs-reconciliation" if retryable_status or status_code is None else "provider-rejected"
+            operation_id = lease.get("operation_id")
+            if operation_id:
+                try:
+                    self.state_store.get(
+                        tenant_id=lease["tenant_id"],
+                        namespace=self.EVENT_NAMESPACE,
+                        record_id=f"{operation_id}:{phase}")
+                except KeyError:
+                    self._event(
+                        tenant_id=lease["tenant_id"],
+                        operation_id=operation_id,
+                        phase=phase,
+                        payload={
+                            "status": "needs_reconciliation" if phase == "needs-reconciliation" else "provider_rejected",
+                            "provider_method": method_name,
+                            "error_type": type(exc).__name__,
+                            "http_status": status_code if isinstance(status_code, int) else None,
+                        },
+                    )
+            raise
 
     LEASE_NAMESPACE = "software_release_publication_leases"
     LEASE_TTL_SECONDS = 900
@@ -260,6 +286,8 @@ class SoftwareReleasePublisher:
                     or existing.get("target_commit_sha") != merge_sha):
                 raise RuntimeError("publication operation identity conflicts with immutable prior claim")
             operation = existing
+
+        lease["operation_id"] = operation_id
 
         # A previously completed operation is returned only after its immutable
         # completion event is found. Otherwise every retry reconciles GitHub.
