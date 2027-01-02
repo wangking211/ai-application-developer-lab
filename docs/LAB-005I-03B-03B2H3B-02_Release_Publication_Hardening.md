@@ -91,6 +91,22 @@ All denied authorization paths assert that no GitHub Provider call is made.
 - H3B-02G: PostgreSQL multi-runtime lease contention and expired-owner crash recovery integration tests (implemented; CI validation pending).
 - H3B-02H: Fake Provider fault matrix (implemented; CI validation pending). Real non-production GitHub Release App E2E remains pending dedicated credentials and operator approval.
 
+### H3B-03A — Dedicated CI acceptance gate
+
+The existing `.github/workflows/python-tests.yml` now includes a focused
+`release-publication-hardening` job in addition to the repository-wide test job.
+
+It provisions PostgreSQL 16 and runs:
+- `test_software_release_publisher.py` for approval binding, authorization,
+  publication idempotency, provider failure classification and recovery.
+- `test_state_store.py` for SQLite persistence, lease ownership, renewal,
+  monotonic fencing and concurrency.
+- `test_postgres_webhook_queue.py` for PostgreSQL queue behavior, multi-store
+  lease contention, takeover after expiry and stale-owner rejection.
+
+This job is a repeatable CI gate, not evidence of a successful run. A green
+GitHub Actions result is still required before merging.
+
 ## Validation status
 
 The GitHub connector confirms the branch commits and file contents. No GitHub Actions run was returned for the latest push commit in the available workflow-run lookup. Therefore tests are **not claimed as executed or passed** in this report. Run locally:
