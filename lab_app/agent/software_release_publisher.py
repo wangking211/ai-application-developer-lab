@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -38,6 +39,8 @@ class SoftwareReleasePublisher:
             (state_store, "claim_once", "state_store.claim_once"),
             (state_store, "get", "state_store.get"),
             (state_store, "list", "state_store.list"),
+            (state_store, "acquire_lease", "state_store.acquire_lease"),
+            (state_store, "release_lease", "state_store.release_lease"),
             (release_provider, "get_tag_ref", "release_provider.get_tag_ref"),
             (release_provider, "get_release_by_tag", "release_provider.get_release_by_tag"),
             (release_provider, "create_tag_ref", "release_provider.create_tag_ref"),
@@ -104,8 +107,45 @@ class SoftwareReleasePublisher:
             "updated_at": observed[-1][0] if observed else operation.get("created_at"),
         }
 
+    LEASE_NAMESPACE = "software_release_publication_leases"
+    LEASE_TTL_SECONDS = 900
+
     def publish(self, *, tenant_id: str, candidate_id: str,
                 actor: dict, confirm_publish: bool, reason: str) -> dict:
+        """Serialize publication attempts for one immutable tenant candidate.
+
+        The state-store lease is shared by SQLite/PostgreSQL runtimes. A unique
+        owner ID and monotonic fencing token prevent a stale process from
+        releasing a lease acquired by a later owner.
+        """
+        tenant_id = _text(tenant_id, "tenant_id", 256)
+        candidate_id = _text(candidate_id, "candidate_id", 256)
+        owner_id = "publisher-" + uuid.uuid4().hex
+        lease = self.state_store.acquire_lease(
+            tenant_id=tenant_id,
+            namespace=self.LEASE_NAMESPACE,
+            lease_key=candidate_id,
+            owner_id=owner_id,
+            ttl_seconds=self.LEASE_TTL_SECONDS,
+        )
+        if lease is None:
+            raise RuntimeError("release publication is already in progress for this candidate")
+        try:
+            return self._publish_with_lease(
+                tenant_id=tenant_id, candidate_id=candidate_id,
+                actor=actor, confirm_publish=confirm_publish, reason=reason)
+        finally:
+            self.state_store.release_lease(
+                tenant_id=tenant_id,
+                namespace=self.LEASE_NAMESPACE,
+                lease_key=candidate_id,
+                owner_id=owner_id,
+                fencing_token=lease["fencing_token"],
+            )
+
+    def _publish_with_lease(self, *, tenant_id: str, candidate_id: str,
+                            actor: dict, confirm_publish: bool,
+                            reason: str) -> dict:
         tenant_id = _text(tenant_id, "tenant_id", 256)
         candidate_id = _text(candidate_id, "candidate_id", 256)
         reason = _text(reason, "reason", 1000)
