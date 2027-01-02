@@ -1,2 +1,2 @@
-# Optional test client dependency for Starlette/FastAPI HTTP integration tests.
-httpx2>=1.0
+# HTTP client required by Starlette/FastAPI TestClient integration tests.
+httpx>=0.27,<1.0
