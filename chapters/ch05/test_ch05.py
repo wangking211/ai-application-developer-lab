@@ -7,6 +7,7 @@ from chapters.ch05.api.main import app, service
 class ConsultationApiTests(unittest.TestCase):
     def setUp(self):
         service._items.clear()
+        service._idempotency_keys.clear()
         self.client = TestClient(app)
 
     def test_health_endpoint(self):
@@ -35,12 +36,30 @@ class ConsultationApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotEqual(response.headers["X-Request-ID"], "bad id with spaces")
 
-    def test_duplicate_request_id_returns_409(self):
+    def test_reused_trace_request_id_does_not_block_new_resource(self):
         payload = {"question": "课程介绍", "course_code": "AI101"}
-        self.client.post("/api/v1/consultations", headers={"X-Request-ID": "duplicate-1"}, json=payload)
-        response = self.client.post("/api/v1/consultations", headers={"X-Request-ID": "duplicate-1"}, json=payload)
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()["error"]["code"], "DUPLICATE_REQUEST")
+        first = self.client.post("/api/v1/consultations", headers={"X-Request-ID": "trace-1"}, json=payload)
+        second = self.client.post("/api/v1/consultations", headers={"X-Request-ID": "trace-1"}, json=payload)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertNotEqual(first.json()["item"]["consultation_id"], second.json()["item"]["consultation_id"])
+
+    def test_duplicate_idempotency_key_returns_409(self):
+        payload = {"question": "课程介绍", "course_code": "AI101"}
+        headers = {"Idempotency-Key": "idem-001"}
+        first = self.client.post("/api/v1/consultations", headers=headers, json=payload)
+        second = self.client.post("/api/v1/consultations", headers=headers, json=payload)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 409)
+        self.assertEqual(second.json()["error"]["code"], "DUPLICATE_IDEMPOTENCY_KEY")
+
+    def test_invalid_idempotency_key_returns_422(self):
+        response = self.client.post(
+            "/api/v1/consultations",
+            headers={"Idempotency-Key": "bad key"},
+            json={"question": "课程介绍"},
+        )
+        self.assertEqual(response.status_code, 422)
 
     def test_empty_question_returns_standard_422(self):
         response = self.client.post("/api/v1/consultations", json={"question": "   "})
