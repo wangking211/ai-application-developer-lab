@@ -140,6 +140,46 @@ class PostgresWebhookQueueIntegrationTests(unittest.TestCase):
                 tenant_id=self.tenant, namespace="github_webhook_events",
                 record_id=self.delivery)
 
+    def test_fenced_publication_lease_has_one_concurrent_winner(self):
+        lease_key = "candidate-" + uuid.uuid4().hex
+        def acquire(owner):
+            return self.store.acquire_lease(
+                tenant_id=self.tenant, namespace="release-publication",
+                lease_key=lease_key, owner_id=owner, ttl_seconds=30)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(acquire, [f"worker-{i}" for i in range(8)]))
+        winners = [item for item in results if item is not None]
+        self.assertEqual(len(winners), 1)
+        winner = winners[0]
+        self.assertTrue(self.store.release_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id=winner["owner_id"],
+            fencing_token=winner["fencing_token"]))
+        successor = self.store.acquire_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id="successor", ttl_seconds=30)
+        self.assertIsNotNone(successor)
+        self.assertEqual(successor["fencing_token"], winner["fencing_token"] + 1)
+        self.assertFalse(self.store.release_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id=winner["owner_id"],
+            fencing_token=winner["fencing_token"]))
+
+    def test_fenced_publication_lease_renewal_is_owner_scoped(self):
+        lease_key = "candidate-" + uuid.uuid4().hex
+        lease = self.store.acquire_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id="owner-a", ttl_seconds=30)
+        self.assertIsNotNone(lease)
+        self.assertTrue(self.store.renew_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id="owner-a",
+            fencing_token=lease["fencing_token"], ttl_seconds=60))
+        self.assertFalse(self.store.renew_lease(
+            tenant_id=self.tenant, namespace="release-publication",
+            lease_key=lease_key, owner_id="owner-b",
+            fencing_token=lease["fencing_token"], ttl_seconds=60))
+
     def test_state_store_is_tenant_scoped_and_idempotent(self):
         self.assertEqual(
             self.store.get_by_idempotency_key(
