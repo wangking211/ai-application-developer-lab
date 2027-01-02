@@ -36,6 +36,10 @@ class CapabilityTests(unittest.TestCase):
         case = Case("X", "grounded", "official date is June", "official date is May", "unsupported")
         self.assertEqual(classify(case), "unsupported")
 
+    def test_explicit_cannot_confirm_is_abstention(self):
+        case = Case("Y", "unknown", "", "I cannot confirm the schedule.", "abstain")
+        self.assertEqual(classify(case), "abstain")
+
 
 if __name__ == "__main__":
     unittest.main()
