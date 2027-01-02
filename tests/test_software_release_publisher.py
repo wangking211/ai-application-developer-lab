@@ -299,6 +299,47 @@ class SoftwareReleasePublisherTests(unittest.TestCase):
                 tenant_id="tenant-a", candidate_id="rc-123",
                 actor=actor, confirm_publish=True, reason="Approved.")
 
+    def test_publisher_rejects_actor_without_tenant_membership(self):
+        actor = self.actor()
+        actor["tenant_ids"] = ["tenant-b"]
+        with self.assertRaisesRegex(PermissionError, "not authorized for this tenant"):
+            self.publisher.publish(
+                tenant_id="tenant-a", candidate_id="rc-123",
+                actor=actor, confirm_publish=True, reason="Approved.")
+        self.assertEqual(self.provider.calls, [])
+
+    def test_publisher_rejects_malformed_roles_claim(self):
+        actor = self.actor()
+        actor["roles"] = "release_publisher"
+        with self.assertRaisesRegex(PermissionError, "roles are invalid"):
+            self.publisher.publish(
+                tenant_id="tenant-a", candidate_id="rc-123",
+                actor=actor, confirm_publish=True, reason="Approved.")
+        self.assertEqual(self.provider.calls, [])
+
+    def test_platform_admin_can_publish_across_tenant_scope(self):
+        actor = {
+            "user_id": "platform-release-admin",
+            "is_platform_admin": True,
+            "roles": [],
+            "tenant_ids": [],
+        }
+        result = self.publisher.publish(
+            tenant_id="tenant-a", candidate_id="rc-123",
+            actor=actor, confirm_publish=True, reason="Platform release approval.")
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(result["published_by"], "platform-release-admin")
+
+    def test_publisher_rejects_blank_trusted_identity(self):
+        actor = self.actor()
+        actor["user_id"] = " "
+        actor.pop("sub", None)
+        with self.assertRaisesRegex(PermissionError, "trusted publisher identity"):
+            self.publisher.publish(
+                tenant_id="tenant-a", candidate_id="rc-123",
+                actor=actor, confirm_publish=True, reason="Approved.")
+        self.assertEqual(self.provider.calls, [])
+
     def test_publish_aborts_before_github_when_lease_renewal_is_lost(self):
         self.store.renew_lease = lambda **kwargs: False
         with self.assertRaisesRegex(RuntimeError, "lease was lost"):
